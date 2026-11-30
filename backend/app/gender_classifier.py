@@ -35,9 +35,16 @@ _REVISION = 'db1222153bd60337e900be22add7af180452adc0'
 # The model's vote across a speaker's windows must be at least this sure
 # before it overrides the pitch heuristic; anything lower is not a signal.
 _MIN_CONFIDENCE = 0.70
+# A window whose own vote is a near coin-flip (|p - 0.5| below this) is noise
+# — music, effects, crosstalk — not evidence. It is dropped before averaging
+# so one contaminated window cannot drag a clean vote toward the floor, and a
+# speaker whose every window is contaminated gets an honest "unsure".
+_MIN_WINDOW_MARGIN = 0.15
 # A short window (half a second of speech) is already enough; more is not
 # needed — the vote over a handful is effectively the speaker's real voice.
-_MAX_WINDOWS_PER_SPEAKER = 6
+# Collected across the film, so a speaker heard under the opening BGM still
+# contributes cleaner windows from later scenes.
+_MAX_WINDOWS_PER_SPEAKER = 12
 
 _lock = threading.Lock()
 _model: Any = None  # ECAPA_gender, lazy-loaded once per process
@@ -122,6 +129,13 @@ def classify_speaker_windows(
     ]
     if not prepared:
         return None
+    # Batching needs one length per window, and a single short window would
+    # shrink every other window down with it. Prefer windows of at least one
+    # second — closer to what the model was trained on — and only fall back to
+    # sub-second ones when the speaker has nothing longer.
+    long_enough = [window for window in prepared if len(window) >= sample_rate]
+    if long_enough:
+        prepared = long_enough
     try:
         model = _get_model()
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -132,7 +146,11 @@ def classify_speaker_windows(
         ]).to(device)
         with torch.no_grad():
             probabilities = torch.softmax(model(batch), dim=1)[:, 1]
-        female_probability = float(np.mean(probabilities.cpu().numpy()))
+        votes = probabilities.cpu().numpy()
+        reliable = votes[np.abs(votes - 0.5) >= _MIN_WINDOW_MARGIN]
+        if reliable.size == 0:
+            return None  # every window is a coin-flip: no signal, keep the fallback
+        female_probability = float(np.mean(reliable))
         confidence = max(female_probability, 1.0 - female_probability)
         if confidence < _MIN_CONFIDENCE:
             return None

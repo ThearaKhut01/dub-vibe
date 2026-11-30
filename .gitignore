@@ -17,6 +17,11 @@ src-tauri/gen/schemas/
 src-tauri/binaries/*
 !src-tauri/binaries/.gitkeep
 
+# --- Local dev media tools (copied from the winget FFmpeg install; dev only ---
+# The packaged app bundles ffmpeg, but in dev the backend also finds it here
+# via find_media_tool, so PATH is irrelevant on machines with stale shells.
+/tools/
+
 # --- Python ---
 __pycache__/
 *.pyc

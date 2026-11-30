@@ -1248,7 +1248,7 @@ async def generate_segment_audio(project_id: str, segment_id: str, payload: dict
         # previously saved pick (editor button or earlier detection) is kept.
         gender = str(segment.get('gender') or '').strip()
         detected = speaker_diarization.classify_segment_gender(
-            str(project.get('media_path') or ''),
+            _dialogue_stem(project) or str(project.get('media_path') or ''),
             float(segment.get('start') or 0), float(segment.get('end') or 0),
             find_media_tool('ffmpeg') or '',
         )
@@ -1337,10 +1337,12 @@ async def detect_segment_genders(project_id: str) -> dict[str, Any]:
     def detect_all() -> tuple[dict[str, str], list[int]]:
         detected: dict[str, str] = {}
         unsure: list[int] = []
+        # The separated dialogue stem (when present) keeps BGM out of the vote.
+        listen_source = _dialogue_stem(project) or media_path
         for index, segment in enumerate(segments):
             previous_gender = str(segment.get('gender') or '').strip()
             detected_gender = speaker_diarization.classify_segment_gender(
-                media_path, float(segment.get('start') or 0), float(segment.get('end') or 0), ffmpeg,
+                listen_source, float(segment.get('start') or 0), float(segment.get('end') or 0), ffmpeg,
             )
             if detected_gender in ('Male', 'Female'):
                 segment['gender'] = detected_gender
@@ -2414,6 +2416,19 @@ def _majority_language(languages: list[str]) -> str | None:
     return None
 
 
+def _dialogue_stem(project: dict[str, Any]) -> str | None:
+    """The separated dialogue stem, when the project was separated and it exists.
+
+    Gender and speaker detection listen to this instead of the raw mix, so
+    music and effects never reach the voice classifier — the same reason the
+    export mixes the bed instead of the full soundtrack. None = no separation
+    yet; callers fall back to the raw media.
+    """
+    stems = project.get('stems') or {}
+    path = str(stems.get('voices') or '')
+    return path if path and Path(path).is_file() else None
+
+
 def mixed_voice_labels(segments_list: list[dict[str, Any]], characters: dict[str, dict[str, Any]],
                        media_path: str = '', ffmpeg: str | None = None) -> list[str]:
     """Voice label per line for payload.voice == 'mixed'.
@@ -2426,6 +2441,8 @@ def mixed_voice_labels(segments_list: list[dict[str, Any]], characters: dict[str
       3. the line's own audio, classified fresh — every line is heard on its
          own, never branded by another line's result, and the outcome is saved
          back on the line so the editor shows it and the next run reuses it;
+         callers pass the separated dialogue stem as media_path when the
+         project has one, so BGM never reaches the classifier;
       4. a line nobody could classify keeps the previous line's voice instead
          of flipping on a pause.
     Only a project with no gender signal at all falls back to the old pause
@@ -3155,7 +3172,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         )
         gender_before = [str(segment.get('gender') or '') for segment in segments]
         mixed_labels = await run_in_threadpool(
-            mixed_voice_labels, segments, characters, str(project.get('media_path') or ''),
+            mixed_voice_labels, segments, characters,
+            _dialogue_stem(project) or str(project.get('media_path') or ''),
             find_media_tool('ffmpeg'),
         )
         # Detected genders are saved on the lines (visible and overridable in the
@@ -4030,13 +4048,18 @@ async def process_speaker(payload: ProcessingRequest) -> dict[str, Any]:
     if not ffmpeg:
         raise HTTPException(status_code=503, detail='FFmpeg must be installed and available on PATH')
 
-    await emit_progress(payload.project_id, 'Detecting speakers', 10, 'Analyzing voices to identify speakers...')
+    await emit_progress(payload.project_id, 'Detecting speakers', 10,
+                        'Analyzing voices to identify speakers'
+                        + (' from the separated dialogue stem...' if _dialogue_stem(project) else '...'))
     update_project(payload.project_id, status='Processing')
     loop = asyncio.get_running_loop()
 
     def run_diarization() -> tuple[list[str], dict[str, dict[str, Any]]]:
+        # Listen to the separated dialogue stem when the project has one: the
+        # raw mix lets BGM into the embeddings, the pitch track and the gender
+        # vote alike, which is how a scored scene misgenders its speaker.
         return speaker_diarization.assign_speakers(
-            str(media_path), segments, ffmpeg,
+            _dialogue_stem(project) or str(media_path), segments, ffmpeg,
             progress_cb=lambda percent: asyncio.run_coroutine_threadsafe(
                 emit_progress(payload.project_id, 'Detecting speakers',
                               10 + int(80 * percent / 100),

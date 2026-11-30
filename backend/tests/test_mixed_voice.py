@@ -132,6 +132,41 @@ def test_dub_run_uses_detected_genders_for_mixed(tmp_path, monkeypatch):
         main.projects.pop(pid, None)
 
 
+def test_detect_speakers_listens_to_the_dialogue_stem(tmp_path, monkeypatch):
+    """With separation done, diarization hears the dialogue stem, not the raw mix."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, 'DATA_ROOT', tmp_path / 'data')
+    monkeypatch.setattr(main, 'find_media_tool', lambda name: 'ffmpeg')
+    monkeypatch.setattr(main.speaker_diarization, 'is_available', lambda: True)
+    sources: list[str] = []
+
+    def fake_assign(media_path, segments, ffmpeg, progress_cb=None):
+        sources.append(str(media_path))
+        return [], {}
+
+    monkeypatch.setattr(main.speaker_diarization, 'assign_speakers', fake_assign)
+    media = tmp_path / 'movie.mp4'
+    media.write_bytes(b'video')
+    stem = tmp_path / 'voices.wav'
+    stem.write_bytes(b'audio')
+    pid = 'detect-speakers-stem'
+    main.projects[pid] = {
+        'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': str(media),
+        'duration': '00:00:10', 'target_language': 'Khmer',
+        'stems': {'voices': str(stem), 'music': str(tmp_path / 'm.wav'), 'sfx': str(tmp_path / 's.wav')},
+        'segments': [{'id': 'a', 'start': 0.0, 'end': 1.0, 'text': 'x', 'translation': 'x'}],
+        'audio_segments': [],
+    }
+    try:
+        response = TestClient(main.app).post(
+            '/api/process/speaker', json={'project_id': pid, 'target_language': 'Khmer'})
+        assert response.status_code == 200, response.text
+        assert sources == [str(stem)]  # the raw media was never opened
+    finally:
+        main.projects.pop(pid, None)
+
+
 def test_detect_genders_endpoint_classifies_and_persists(tmp_path, monkeypatch):
     """Auto-detect all: every line's gender is heard, saved, and auto-selected."""
     from fastapi.testclient import TestClient

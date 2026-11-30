@@ -91,6 +91,62 @@ def test_short_and_missing_windows_are_not_a_signal(monkeypatch):
     assert gender_classifier.classify_speaker_windows([np.zeros(4000, dtype=np.float32)]) is None
 
 
+def test_a_short_window_does_not_shrink_the_whole_batch(monkeypatch):
+    """One sub-second window must not truncate every other window to its length."""
+    shapes: list[tuple[int, ...]] = []
+
+    class FakeModel:
+        def to(self, device):
+            return self
+
+        def __call__(self, batch):
+            shapes.append(tuple(batch.shape))
+            return batch.new_tensor([[-5.0, 5.0]])
+
+    monkeypatch.setattr(gender_classifier, '_model', None)
+    monkeypatch.setattr(gender_classifier, '_get_model', lambda: FakeModel())
+    windows = [np.zeros(9600, dtype=np.float32),    # 0.6 s — used to shrink the batch to this
+               np.zeros(32000, dtype=np.float32)]   # 2 s
+    result = gender_classifier.classify_speaker_windows(windows)
+    assert shapes == [(1, 32000)]  # the short window was dropped, the long one kept whole
+    assert result == {'gender': 'Female', 'confidence': 1.0}
+
+
+def test_coin_flip_windows_are_dropped_not_averaged(monkeypatch):
+    """A contaminated window (music, effects) votes ~0.5; it must not dilute a clean vote."""
+
+    class FakeModel:
+        def to(self, device):
+            return self
+
+        def __call__(self, batch):
+            # window 1: certain male speech; window 2: a coin-flip from noise
+            return batch.new_tensor([[9.0, -9.0], [0.0, 0.0]])
+
+    monkeypatch.setattr(gender_classifier, '_model', None)
+    monkeypatch.setattr(gender_classifier, '_get_model', lambda: FakeModel())
+    result = gender_classifier.classify_speaker_windows(
+        [np.zeros(32000, dtype=np.float32), np.zeros(32000, dtype=np.float32)])
+    assert result == {'gender': 'Male', 'confidence': 1.0}
+
+
+def test_all_unreliable_windows_are_an_honest_abstention(monkeypatch):
+    """When every window is noise the vote returns None — the fallback decides."""
+
+    class FakeModel:
+        def to(self, device):
+            return self
+
+        def __call__(self, batch):
+            return batch.new_tensor([[0.1, -0.1], [-0.05, 0.05]])
+
+    monkeypatch.setattr(gender_classifier, '_model', None)
+    monkeypatch.setattr(gender_classifier, '_get_model', lambda: FakeModel())
+    result = gender_classifier.classify_speaker_windows(
+        [np.zeros(32000, dtype=np.float32), np.zeros(32000, dtype=np.float32)])
+    assert result is None
+
+
 # --- Download ---------------------------------------------------------------
 
 def test_download_happens_once_into_the_model_store(no_weights):
