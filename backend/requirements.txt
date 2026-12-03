@@ -29,13 +29,14 @@ keyring>=25
 psutil>=5.9
 playwright>=1.40
 # --- CUDA GPU support -------------------------------------------------------
-# torch from the cu126 index (Demucs), NVIDIA runtime DLLs (Faster-Whisper via
-# CTranslate2), and the CUDA build of llama-cpp-python (Qwen3). Everything still
-# runs CPU-only on machines without an NVIDIA GPU — detection is automatic.
+# torch from the cu126 index (Demucs) and NVIDIA runtime DLLs (Faster-Whisper via
+# CTranslate2). Everything runs CPU-only without an NVIDIA GPU — detection is automatic.
 --extra-index-url https://download.pytorch.org/whl/cu126
 torch==2.14.1+cu126
 nvidia-cublas-cu12
 nvidia-cudnn-cu12
-# Direct CUDA wheel (PyPI's 0.3.32 would be CPU-only)
-# 0.2.69 is pinned because the 0.3.x CUDA wheels no longer download from the index (HTTP 404).
-llama-cpp-python @ https://github.com/abetlen/llama-cpp-python/releases/download/v0.2.69-cu124/llama_cpp_python-0.2.69-cp310-cp310-win_amd64.whl
+# Prebuilt llama.cpp CPU wheel for Qwen3 local translation. The previous pin was a
+# cp310-only CUDA wheel that cannot install on Python 3.12; PyPI has no Windows wheel.
+# The project's CPU wheel index serves a py3-none-win_amd64 build (no NVIDIA driver needed).
+--extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+llama-cpp-python==0.3.38
