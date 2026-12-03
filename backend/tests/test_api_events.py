@@ -112,6 +112,11 @@ def test_snapshot_counts_and_states():
     assert snapshot['totals']['requests'] == 2
     assert snapshot['totals']['tokens_total'] == 60
     assert snapshot['recent'] and snapshot['recent'][0]['status'] == 'fail'
+    # 9router-style quota tracker fields.
+    assert nodes['entry-1']['tier'] == 'cheap'
+    assert nodes['entry-1']['quota_reset_in'] > 0
+    assert nodes['entry-1']['cost_estimate'] == round(60 / 1_000_000 * 0.10, 4)
+    assert snapshot['totals']['cost_estimate'] >= nodes['entry-1']['cost_estimate']
 
 
 def test_cache_hit_does_not_touch_counters():
@@ -186,9 +191,17 @@ def test_snapshot_route_exposes_the_chrome_profile_and_no_key(monkeypatch):
     response = TestClient(main.app).get('/api/api-live/snapshot')
     assert response.status_code == 200, response.text
     body = response.json()
-    assert [node['id'] for node in body['nodes']] == ['chrome:abc123']
-    assert body['nodes'][0]['provider'] == 'chrome'
-    assert body['nodes'][0]['key_hint'] == 'Theara'
+    node_ids = {node['id'] for node in body['nodes']}
+    assert node_ids == {
+        'chrome:abc123', 'legacy:gemini', 'legacy:openai',
+        'legacy:codecraft', 'legacy:custom',
+    }
+    chrome_node = next(node for node in body['nodes'] if node['id'] == 'chrome:abc123')
+    assert chrome_node['provider'] == 'chrome'
+    assert chrome_node['key_hint'] == 'Theara'
+    assert chrome_node['tier'] == 'subscription'
+    assert any(node['tier'] == 'free' for node in body['nodes'])
+    assert any(node['tier'] == 'cheap' for node in body['nodes'])
     assert secret not in response.text
     assert 'someone@example.com' not in response.text
 

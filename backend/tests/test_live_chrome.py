@@ -1,4 +1,4 @@
-"""The Live tab follows the Chrome profile, not API keys."""
+"""The Live tab draws a full 9router-style provider topology, including the Chrome profile."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -36,15 +36,21 @@ def _profile() -> dict:
     }
 
 
-def test_live_snapshot_registers_only_the_selected_chrome_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_live_snapshot_registers_the_selected_chrome_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     from backend.app import main
 
     monkeypatch.setattr(main.chrome_profiles, 'manager', lambda: SimpleNamespace(get_selected_profile=_profile))
+    monkeypatch.setattr(main.api_keys, 'has_key', lambda provider: False)
 
     snapshot = main._live_snapshot()
 
-    assert [node['id'] for node in snapshot['nodes']] == ['chrome:abc123']
-    node = snapshot['nodes'][0]
+    node_ids = {node['id'] for node in snapshot['nodes']}
+    assert node_ids == {
+        'chrome:abc123', 'legacy:gemini', 'legacy:openai',
+        'legacy:codecraft', 'legacy:custom',
+    }
+    node = next(item for item in snapshot['nodes'] if item['id'] == 'chrome:abc123')
+    assert node['enabled'] is True
     assert node['provider'] == 'chrome'
     assert node['label'] == 'Chrome · Profile 5'
     assert node['model'] == gemini_web.MODEL_LABEL
@@ -53,12 +59,16 @@ def test_live_snapshot_registers_only_the_selected_chrome_profile(monkeypatch: p
     assert node['requests'] == 0
 
 
-def test_live_snapshot_is_empty_without_a_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_live_snapshot_keeps_a_disabled_chrome_placeholder_without_a_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     from backend.app import main
 
     monkeypatch.setattr(main.chrome_profiles, 'manager', lambda: SimpleNamespace(get_selected_profile=lambda: None))
+    monkeypatch.setattr(main.api_keys, 'has_key', lambda provider: False)
 
-    assert main._live_snapshot()['nodes'] == []
+    nodes = main._live_snapshot()['nodes']
+    chrome_node = next(item for item in nodes if item['id'] == 'chrome')
+    assert chrome_node['enabled'] is False
+    assert chrome_node['label'] == 'Chrome · no profile'
 
 
 def test_live_snapshot_drops_a_previously_registered_profile(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,10 +76,13 @@ def test_live_snapshot_drops_a_previously_registered_profile(monkeypatch: pytest
 
     api_events.register_node('chrome:old', label='Chrome · Profile 1', provider='chrome')
     monkeypatch.setattr(main.chrome_profiles, 'manager', lambda: SimpleNamespace(get_selected_profile=_profile))
+    monkeypatch.setattr(main.api_keys, 'has_key', lambda provider: False)
 
     nodes = main._live_snapshot()['nodes']
 
-    assert [node['id'] for node in nodes] == ['chrome:abc123']
+    node_ids = {node['id'] for node in nodes}
+    assert 'chrome:old' not in node_ids
+    assert 'chrome:abc123' in node_ids
 
 
 def test_a_failed_prompt_is_recorded_on_the_profile_node(monkeypatch: pytest.MonkeyPatch) -> None:

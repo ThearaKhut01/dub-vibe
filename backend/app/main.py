@@ -778,11 +778,12 @@ async def test_provider(provider: str) -> dict[str, Any]:
 
 
 def _live_snapshot() -> dict[str, Any]:
-    """Register the one node the Live tab draws, then read its counters.
+    """Register every configured provider node, then read quota/usage counters.
 
-    The tab follows the Chrome profile this tool drives for Gemini web. API keys
-    are not listed here: they are checked from Keys & endpoints, and their
-    traffic never passes through the browser.
+    This is the 9router-style Live view: one node per usable credential (the
+    signed-in Chrome profile plus saved API keys), grouped by tier, with live
+    token counts, a rolling reset countdown and a comparison cost estimate.
+    Only a 4-character key hint is ever returned — never the key itself.
     """
     valid: set[str] = set()
     try:
@@ -790,21 +791,77 @@ def _live_snapshot() -> dict[str, Any]:
     except Exception:
         # A broken Chrome install must never 500 the Live tab.
         profile = None
+
+    # The 9router diagram shows every provider, connected or not. Register a
+    # stable node per provider so the Live graph can draw the whole topology;
+    # `enabled=false` simply means "no credential configured yet".
     if profile is not None:
-        node_id = f'chrome:{profile["id"]}'
+        chrome_id = f'chrome:{profile["id"]}'
+        chrome_label = f'Chrome · {profile["profile_folder"]}'
+        chrome_hint = str(profile.get('display_name') or '')
+        chrome_enabled = True
+    else:
+        chrome_id = 'chrome'
+        chrome_label = 'Chrome · no profile'
+        chrome_hint = ''
+        chrome_enabled = False
+    valid.add(chrome_id)
+    api_events.register_node(
+        chrome_id,
+        label=chrome_label,
+        provider='chrome',
+        model=gemini_web.MODEL_LABEL,
+        # A description, not a secret: the profile's Chrome name.
+        key_hint=chrome_hint,
+        enabled=chrome_enabled,
+    )
+
+    key_labels = {
+        'gemini': 'Google Gemini',
+        'openai': 'OpenAI',
+        'codecraft': 'CodeCraft',
+    }
+    for provider, label in key_labels.items():
+        node_id = f'legacy:{provider}'
         valid.add(node_id)
+        present = api_keys.has_key(provider)
+        model = ''
+        if provider == 'gemini':
+            try:
+                model = str(model_manager.load_settings().get('gemini_translation_model') or '')
+            except Exception:
+                model = ''
         api_events.register_node(
             node_id,
-            label=f'Chrome · {profile["profile_folder"]}',
-            provider='chrome',
-            model=gemini_web.MODEL_LABEL,
-            # A description, not a secret: the profile's Chrome name.
-            key_hint=str(profile.get('display_name') or ''),
-            enabled=True,
+            label=label,
+            provider=provider,
+            model=model,
+            key_hint=api_events.hint_for(api_keys.get_key(provider)) if present else '',
+            enabled=present,
         )
+
+    try:
+        from backend.app import custom_api
+
+        custom_ready = custom_api.is_configured() or api_keys.has_key('custom')
+        custom_config = custom_api.get_config()
+    except Exception:
+        custom_ready = False
+        custom_config = {}
+    custom_id = 'legacy:custom'
+    valid.add(custom_id)
+    api_events.register_node(
+        custom_id,
+        label='Custom API',
+        provider='custom',
+        model=str(custom_config.get('model') or ''),
+        key_hint=api_events.hint_for(api_keys.get_key('custom')) if custom_ready else '',
+        enabled=custom_ready,
+    )
+
     api_events.prune(valid)
     snapshot = api_events.snapshot()
-    snapshot['nodes'].sort(key=lambda node: (node['provider'], node['label']))
+    snapshot['nodes'].sort(key=lambda node: (node.get('tier', ''), node['provider'], node['label']))
     return snapshot
 
 

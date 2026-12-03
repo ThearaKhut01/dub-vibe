@@ -23,6 +23,34 @@ MAX_LOG = 50
 RATE_WINDOW_SECONDS = 60.0
 MAX_RATE_SAMPLES = 4000
 
+# Local-only figures for the Live quota tracker, mirroring what 9router shows:
+# token usage per provider, a rolling reset countdown, and a *comparison*
+# cost estimate ("as if paid APIs directly", never billing).
+QUOTA_WINDOWS = {
+    'chrome': 5 * 3600,      # signed-in Gemini web session
+    'gemini': 5 * 3600,      # paid API key, rolling window
+    'openai': 5 * 3600,
+    'codecraft': 24 * 3600,  # free tier resets daily
+    'custom': 24 * 3600,
+}
+PRICE_PER_MILLION = {
+    'chrome': 0.0,           # subscription: no direct per-token charge
+    'gemini': 0.10,
+    'openai': 1.00,
+    'codecraft': 0.0,        # free tier
+    'custom': 0.0,           # depends on the user's own endpoint
+}
+TIERS = {
+    'chrome': 'subscription',
+    'gemini': 'cheap',
+    'openai': 'cheap',
+    'codecraft': 'free',
+    'custom': 'cheap',
+}
+DEFAULT_QUOTA_WINDOW = 5 * 3600
+DEFAULT_PRICE_PER_MILLION = 0.0
+DEFAULT_TIER = 'cheap'
+
 _lock = threading.Lock()
 _nodes: dict[str, dict[str, Any]] = {}
 _recent: deque[dict[str, Any]] = deque(maxlen=MAX_LOG)
@@ -74,12 +102,17 @@ def register_node(
     key_hint: str = '',
     enabled: bool = True,
     cooldown_until: float | None = None,
+    quota_window: int | None = None,
+    price_per_million: float | None = None,
+    tier: str | None = None,
 ) -> dict[str, Any]:
     """Create or refresh a node without touching its counters."""
     with _lock:
         return dict(_ensure(
             node_id, label=label, provider=provider, model=model,
             key_hint=key_hint, enabled=enabled, cooldown_until=cooldown_until,
+            quota_window=quota_window, price_per_million=price_per_million,
+            tier=tier,
         ))
 
 
@@ -93,7 +126,10 @@ def prune(valid_ids: set[str]) -> None:
 
 def _ensure(node_id: str, *, label: str = '', provider: str = '', model: str = '',
             key_hint: str = '', enabled: bool = True,
-            cooldown_until: float | None = None) -> dict[str, Any]:
+            cooldown_until: float | None = None,
+            quota_window: int | None = None,
+            price_per_million: float | None = None,
+            tier: str | None = None) -> dict[str, Any]:
     """Node record, created on first sight (a run can precede the snapshot)."""
     node = _nodes.get(node_id)
     if node is None:
@@ -103,6 +139,13 @@ def _ensure(node_id: str, *, label: str = '', provider: str = '', model: str = '
             'cooldown_until': cooldown_until, 'requests': 0, 'successes': 0,
             'failures': 0, 'tokens_total': 0, 'last_latency_ms': 0,
             'last_phase': '', 'last_error': '', 'updated_at': 0.0,
+            'tier': tier or TIERS.get(provider, DEFAULT_TIER),
+            'quota_window': int(quota_window or QUOTA_WINDOWS.get(provider, DEFAULT_QUOTA_WINDOW)),
+            'price_per_million': float(
+                price_per_million if price_per_million is not None
+                else PRICE_PER_MILLION.get(provider, DEFAULT_PRICE_PER_MILLION)
+            ),
+            'first_request_at': 0.0, 'accounts': 1,
         }
         _nodes[node_id] = node
     else:
@@ -117,6 +160,12 @@ def _ensure(node_id: str, *, label: str = '', provider: str = '', model: str = '
         node['enabled'] = enabled
         if cooldown_until is not None:
             node['cooldown_until'] = cooldown_until
+        if quota_window is not None:
+            node['quota_window'] = int(quota_window)
+        if price_per_million is not None:
+            node['price_per_million'] = float(price_per_million)
+        if tier:
+            node['tier'] = tier
     return node
 
 
@@ -152,7 +201,9 @@ def start(
         node['requests'] += 1
         node['last_phase'] = 'start'
         node['updated_at'] = time.time()
-        _stamps.append(time.time())
+        if not node.get('first_request_at'):
+            node['first_request_at'] = node['updated_at']
+        _stamps.append(node['updated_at'])
     _publish(event)
     return request_id
 
@@ -250,16 +301,25 @@ def snapshot() -> dict[str, Any]:
         totals = {
             'requests': 0, 'successes': 0, 'failures': 0,
             'tokens_total': 0, 'prompt_tokens': 0, 'output_tokens': 0, 'thoughts_tokens': 0,
+            'cost_estimate': 0.0,
         }
         for node in _nodes.values():
             view = dict(node)
             view['state'] = _state_of(node, now)
             view['cooldown_remaining'] = max(0, int((node.get('cooldown_until') or 0) - now))
+            window = int(node.get('quota_window') or DEFAULT_QUOTA_WINDOW)
+            first = float(node.get('first_request_at') or 0.0)
+            view['quota_reset_in'] = max(0, int(first + window - now)) if first else 0
+            price = float(node.get('price_per_million') or DEFAULT_PRICE_PER_MILLION)
+            view['cost_estimate'] = round((node.get('tokens_total', 0) / 1_000_000.0) * price, 4)
+            view['accounts'] = int(node.get('accounts') or 1)
             nodes.append(view)
             totals['requests'] += node['requests']
             totals['successes'] += node['successes']
             totals['failures'] += node['failures']
             totals['tokens_total'] += node['tokens_total']
+            totals['cost_estimate'] += view['cost_estimate']
+        totals['cost_estimate'] = round(totals['cost_estimate'], 4)
         nodes.sort(key=lambda item: (item['provider'], item['label']))
         return {
             'nodes': nodes,

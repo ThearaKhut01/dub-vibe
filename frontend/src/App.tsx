@@ -3085,13 +3085,17 @@ function App() {
       {showApiKeys && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setShowApiKeys(false)}>
           <div
-            className={`flex max-h-[85vh] w-full flex-col overflow-hidden rounded-2xl border border-white/10 bg-slate-950 shadow-2xl ${apiSettingsTab === 'live' ? 'max-w-5xl' : apiSettingsTab === 'chrome' ? 'max-w-3xl' : 'max-w-lg'}`}
+            className={`flex max-h-[85vh] w-full flex-col overflow-hidden rounded-2xl border border-white/10 bg-slate-950 shadow-2xl ${apiSettingsTab === 'live' ? 'max-w-5xl' : apiSettingsTab === 'chrome' ? 'max-w-3xl' : 'max-w-4xl'}`}
             onClick={(event) => event.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
-              <div>
-                <h2 className="text-lg font-semibold">Online AI Providers</h2>
-                <p className="text-xs text-slate-500">
+            <div className="flex items-center justify-between gap-3 border-b border-white/10 bg-slate-950 px-4 py-4 sm:px-5">
+              <div className="flex min-w-0 items-center gap-3">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-orange-500/15 text-orange-300">
+                  <Cpu size={16} />
+                </span>
+                <div className="min-w-0">
+                  <h2 className="text-[15px] font-medium tracking-tight text-slate-100">Online AI Providers</h2>
+                  <p className="mt-0.5 text-[11px] leading-4 text-slate-500">
                   {apiSettingsTab === 'chrome' ? (
                     <>
                       Pick the Chrome profile the tool may drive for Gemini web. Only Chrome's own metadata is
@@ -3099,8 +3103,8 @@ function App() {
                     </>
                   ) : apiSettingsTab === 'live' ? (
                     <>
-                      Live activity of the Chrome profile this tool drives for Gemini web, updated over
-                      the local socket. One node per profile, and nothing leaves this PC.
+                      Live token usage, reset countdowns and cost estimates per provider — Chrome profile
+                      and saved API keys. Updated over the local socket; no credentials leave this PC.
                     </>
                   ) : (
                     <>
@@ -3112,11 +3116,18 @@ function App() {
                       <span className="text-slate-300"> your own OpenAI-compatible API</span>.
                     </>
                   )}
-                </p>
+                  </p>
+                </div>
               </div>
-              <button onClick={() => setShowApiKeys(false)} className="rounded p-1 text-slate-500 hover:text-white transition">✕</button>
+              <button
+                onClick={() => setShowApiKeys(false)}
+                aria-label="Close"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[13px] text-slate-500 transition hover:bg-white/5 hover:text-slate-100"
+              >
+                ✕
+              </button>
             </div>
-            <div className="flex gap-1 border-b border-white/10 px-5 py-2">
+            <div className="flex gap-1 overflow-x-auto border-b border-white/10 bg-slate-950/60 px-4 py-2 sm:px-5">
               {([
                 { id: 'keys', label: 'Keys & endpoints' },
                 { id: 'chrome', label: 'Chrome Profiles' },
@@ -3124,17 +3135,22 @@ function App() {
               ] as const).map((tab) => (
                 <button
                   key={tab.id}
+                  type="button"
+                  aria-pressed={apiSettingsTab === tab.id}
                   onClick={() => setApiSettingsTab(tab.id)}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                    apiSettingsTab === tab.id ? 'bg-slate-800 text-white' : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                  className={`inline-flex h-8 shrink-0 items-center whitespace-nowrap rounded-lg border px-3 font-sans text-[11px] font-medium not-italic leading-none transition ${
+                    apiSettingsTab === tab.id
+                      ? 'border-orange-500/40 bg-orange-500/10 text-orange-200'
+                      : 'border-transparent text-slate-400 hover:border-white/10 hover:bg-white/5 hover:text-slate-200'
                   }`}
                 >
                   {tab.label}
                 </button>
               ))}
             </div>
-            <div className={`flex-1 overflow-y-auto px-5 py-4 ${apiSettingsTab === 'keys' ? '' : 'hidden'}`}>
-              {([
+            <div className={`flex-1 overflow-y-auto px-4 py-4 sm:px-5 ${apiSettingsTab === 'keys' ? '' : 'hidden'}`}>
+              <div className="grid gap-4 sm:grid-cols-2">
+                {([
                 {
                   id: 'gemini', label: 'Google Gemini',
                   placeholder: 'Paste your Google AI API key (AI Studio)',
@@ -3154,7 +3170,7 @@ function App() {
                 const keyStored = Boolean(providerKeys[provider]?.has_key);
                 const configured = keyStored;
                 return (
-                  <div key={provider} className="mb-4 rounded-xl border border-white/10 bg-slate-900/80 p-3">
+                  <div key={provider} className="rounded-xl border border-white/10 bg-slate-900/80 p-3">
                     <div className="mb-2 flex items-center justify-between">
                       <p className="text-sm font-medium text-slate-200">{label}</p>
                       <span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${configured ? 'bg-emerald-500/20 text-emerald-200' : 'bg-slate-700/60 text-slate-300'}`}>
@@ -3217,7 +3233,7 @@ function App() {
                   </div>
                 );
               })}
-              <div className="mb-4 rounded-xl border border-violet-500/25 bg-slate-900/80 p-3">
+              <div className="rounded-xl border border-violet-500/25 bg-slate-900/80 p-3">
                 <div className="mb-2 flex items-center justify-between">
                   <p className="text-sm font-medium text-slate-200">Custom API (OpenAI-compatible)</p>
                   <span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${customApi?.configured ? 'bg-emerald-500/20 text-emerald-200' : 'bg-slate-700/60 text-slate-300'}`}>
@@ -3285,6 +3301,7 @@ function App() {
                   reused for the following lines.
                 </p>
               </div>
+              </div>
               {keyTestMessage && (
                 <p className={`rounded-lg border px-3 py-2 text-xs ${keyTestMessage.includes('connected') ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200' : 'border-amber-500/30 bg-amber-500/10 text-amber-200'}`}>
                   {keyTestMessage}
@@ -3292,12 +3309,12 @@ function App() {
               )}
             </div>
             {apiSettingsTab === 'live' && (
-              <div className="flex-1 overflow-y-auto px-5 py-4">
+              <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">
                 <ApiLiveView />
               </div>
             )}
             {apiSettingsTab === 'chrome' && (
-              <div className="flex-1 overflow-y-auto px-5 py-4">
+              <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">
                 <ChromeProfilesPanel />
               </div>
             )}

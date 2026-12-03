@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, AlertTriangle, CheckCircle2, CircleSlash, Loader2, Radio, Zap } from 'lucide-react';
+import {
+  Activity, AlertTriangle, CheckCircle2, CircleSlash, Cpu, Crown, Download,
+  Gift, Gauge, Loader2, Radio, Rocket, Timer, Wallet, Zap,
+} from 'lucide-react';
 
 /**
  * Live activity: one hub and one node — the Chrome profile this tool drives
@@ -29,6 +32,13 @@ interface LiveNode {
   tokens_total: number;
   last_latency_ms: number;
   last_error?: string;
+  // 9router-style quota tracker fields (local estimates, never billing).
+  tier?: 'subscription' | 'cheap' | 'free' | string;
+  quota_window?: number;
+  quota_reset_in?: number;
+  price_per_million?: number;
+  cost_estimate?: number;
+  accounts?: number;
 }
 
 interface ApiEvent {
@@ -63,7 +73,10 @@ interface LogRow {
 
 interface Snapshot {
   nodes: LiveNode[];
-  totals: { requests: number; successes: number; failures: number; tokens_total: number };
+  totals: {
+    requests: number; successes: number; failures: number;
+    tokens_total: number; cost_estimate?: number;
+  };
   req_per_min: number;
   recent: LogRow[];
 }
@@ -100,10 +113,34 @@ function ago(seconds: number): string {
   return `${Math.round(seconds / 60)}m`;
 }
 
+function formatCost(value: number): string {
+  if (!value) return '$0.00';
+  if (value < 0.01) return `$${value.toFixed(4)}`;
+  return `$${value.toFixed(2)}`;
+}
+
+function formatCountdown(seconds: number): string {
+  if (!seconds || seconds <= 0) return '—';
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = seconds % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${rest}s`;
+  return `${rest}s`;
+}
+
+const TIER_GROUPS = [
+  { id: 'subscription', label: 'Tier 1 · Subscription', short: 'Subscription', dot: 'bg-emerald-400', badge: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40' },
+  { id: 'cheap', label: 'Tier 2 · Cheap APIs', short: 'Cheap', dot: 'bg-sky-400', badge: 'bg-sky-500/15 text-sky-300 border-sky-400/40' },
+  { id: 'free', label: 'Tier 3 · Free', short: 'Free', dot: 'bg-orange-400', badge: 'bg-orange-500/15 text-orange-300 border-orange-400/40' },
+] as const;
+
 export default function ApiLiveView() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [nodes, setNodes] = useState<LiveNode[]>([]);
-  const [totals, setTotals] = useState({ requests: 0, successes: 0, failures: 0, tokens_total: 0 });
+  const [totals, setTotals] = useState({
+    requests: 0, successes: 0, failures: 0, tokens_total: 0, cost_estimate: 0,
+  });
   const [log, setLog] = useState<LogRow[]>([]);
   const [flights, setFlights] = useState<Flight[]>([]);
   const [flashes, setFlashes] = useState<Record<string, { state: string; at: number }>>({});
@@ -153,8 +190,10 @@ export default function ApiLiveView() {
     const cx = size.w / 2;
     const cy = size.h / 2;
     const count = nodes.length;
-    const rx = Math.max(90, Math.min(size.w * 0.34, 320));
-    const ry = Math.max(70, Math.min(size.h * 0.36, 150));
+    // Keep whole node cards inside the panel at every width, including phones.
+    const cardWidth = size.w < 480 ? 120 : 152;
+    const rx = Math.max(56, Math.min(size.w * 0.32, (size.w - cardWidth - 24) / 2, 320));
+    const ry = Math.max(62, Math.min(size.h * 0.34, 150));
     const points = nodes.map((_, index) => {
       const angle = -Math.PI / 2 + (index * 2 * Math.PI) / Math.max(count, 1);
       return { x: cx + Math.cos(angle) * rx, y: cy + Math.sin(angle) * ry };
@@ -185,6 +224,9 @@ export default function ApiLiveView() {
         if (event.phase === 'success') {
           node.successes += 1;
           node.tokens_total += event.prompt_tokens + event.output_tokens + event.thoughts_tokens;
+          node.cost_estimate = Number(
+            (((node.tokens_total || 0) / 1_000_000) * (node.price_per_million ?? 0)).toFixed(4),
+          );
           node.last_latency_ms = event.latency_ms;
           node.state = 'ready';
           if (event.model) node.model = event.model;
@@ -208,12 +250,17 @@ export default function ApiLiveView() {
       return next;
     });
 
+    const priceById = new Map(nodes.map((node) => [node.id, node.price_per_million ?? 0]));
     setTotals((current) => {
       const next = { ...current };
       for (const event of events) {
         if (event.phase === 'success') {
           next.successes += 1;
-          next.tokens_total += event.prompt_tokens + event.output_tokens + event.thoughts_tokens;
+          const tokens = event.prompt_tokens + event.output_tokens + event.thoughts_tokens;
+          next.tokens_total += tokens;
+          next.cost_estimate = Number(
+            (next.cost_estimate + (tokens / 1_000_000) * (priceById.get(event.node_id) ?? 0)).toFixed(4),
+          );
         }
         if (event.phase === 'fail' || event.phase === 'retry') next.failures += 1;
         if (event.phase === 'start') next.requests += 1;
@@ -287,7 +334,7 @@ export default function ApiLiveView() {
         }));
       return [...rows.reverse(), ...current].slice(0, 50);
     });
-  }, [geometry, nodeIndex]);
+  }, [geometry, nodeIndex, nodes]);
 
   const drain = useCallback(() => {
     frameRef.current = null;
@@ -314,7 +361,7 @@ export default function ApiLiveView() {
         const data = (await response.json()) as Snapshot;
         setSnapshot(data);
         setNodes(data.nodes.map((node) => ({ ...node })));
-        setTotals({ ...data.totals });
+        setTotals({ ...data.totals, cost_estimate: data.totals.cost_estimate ?? 0 });
         setLog(data.recent ?? []);
         const until: Record<string, number> = {};
         for (const node of data.nodes) {
@@ -404,6 +451,56 @@ export default function ApiLiveView() {
     }
   };
 
+  // 9router's dashboard has a "Test All" per provider group. Reuse the app's
+  // existing, already-safe test endpoints instead of inventing a new one.
+  const testAll = async (tier?: string) => {
+    const targets = tier ? nodes.filter((node) => (node.tier ?? 'cheap') === tier) : nodes;
+    if (!targets.length) return;
+    setTestBusy(true);
+    setTestNote('');
+    const results: string[] = [];
+    for (const node of targets) {
+      try {
+        if (node.provider === 'chrome') {
+          const response = await fetch(`${API_BASE}/api/api-live/test`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt: 'Reply with the single word OK.' }),
+          });
+          const body = await response.json().catch(() => ({}));
+          results.push(`${node.label}: ${response.ok && body.ok ? 'OK' : (body.detail || body.status || `HTTP ${response.status}`)}`);
+        } else {
+          const response = await fetch(
+            `${API_BASE}/api/providers/${encodeURIComponent(node.provider)}/test`,
+            { method: 'POST' },
+          );
+          const body = await response.json().catch(() => ({}));
+          results.push(`${node.label}: ${response.ok ? 'connected' : (body.detail || `HTTP ${response.status}`)}`);
+        }
+      } catch (error) {
+        results.push(`${node.label}: ${error instanceof Error ? error.message : 'failed'}`);
+      }
+    }
+    setTestNote(results.join(' · ').slice(0, 400));
+    setTestBusy(false);
+  };
+
+  // 9router also exposes request logs for export/analysis.
+  const exportLog = () => {
+    const blob = new Blob([JSON.stringify(log, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `dubvibe-api-events-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const costEstimate = useMemo(
+    () => nodes.reduce((sum, node) => sum + (node.cost_estimate ?? 0), 0),
+    [nodes],
+  );
+
   const now = Date.now();
   const coolingCount = nodes.filter((node) => (cooldowns[node.id] ?? 0) > now).length;
   const failed = nodes.some((node) => node.state === 'failed' && (cooldowns[node.id] ?? 0) <= now);
@@ -418,7 +515,7 @@ export default function ApiLiveView() {
         @keyframes api-fly { 0% { transform: translate(0,0) scale(.4); opacity: 0 } 18% { opacity: 1 } 100% { transform: translate(var(--dx), var(--dy)) scale(1); opacity: 0 } }
         @keyframes api-pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(56,189,248,.5) } 50% { box-shadow: 0 0 0 9px rgba(56,189,248,0) } }
         @keyframes api-shake { 0%,100% { transform: translateX(0) } 25% { transform: translateX(-4px) } 50% { transform: translateX(4px) } 75% { transform: translateX(-2px) } }
-        @keyframes api-ripple { 0% { transform: translate(-50%,-50%) scale(.7); opacity: .5 } 100% { transform: translate(-50%,-50%) scale(1.8); opacity: 0 } }
+        @keyframes api-ripple { 0% { transform: scale(.9); opacity: .5 } 100% { transform: scale(1.6); opacity: 0 } }
         @keyframes api-float { 0% { transform: translate(-50%,0); opacity: 1 } 100% { transform: translate(-50%,-26px); opacity: 0 } }
         .api-fly { animation: api-fly 560ms ease-out forwards }
         .api-ripple { animation: api-ripple 700ms ease-out forwards }
@@ -430,33 +527,151 @@ export default function ApiLiveView() {
         }
       `}</style>
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs text-slate-400">
-          <Radio size={14} className={live ? 'text-emerald-400' : 'text-slate-600'} />
-          {live ? 'Live over WebSocket' : 'Disconnected — retrying'}
-          <span className="text-slate-600">·</span>
-          <span>{Math.round(snapshot?.req_per_min ?? 0)} req/min</span>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-orange-500/15 text-orange-300">
+              <Radio size={14} className={live ? '' : 'opacity-50'} />
+            </span>
+            <div className="min-w-0">
+              <p className="text-[13px] font-medium text-slate-100">Live activity</p>
+              <p className="truncate text-[11px] text-slate-500">
+                {live ? 'Live over WebSocket' : 'Disconnected — retrying'} · {Math.round(snapshot?.req_per_min ?? 0)} req/min
+              </p>
+            </div>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <button
             onClick={() => void test()}
             disabled={testBusy || !nodes.length}
-            className="flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-orange-500/40 bg-orange-500 px-3 py-1.5 text-[11px] font-medium text-slate-950 transition hover:bg-orange-400 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {testBusy ? <Loader2 size={13} className="animate-spin" /> : <Zap size={13} />}
             {testBusy ? 'Sending…' : 'Test prompt'}
           </button>
-          <span className={`rounded-full border px-2.5 py-1 text-[10px] font-semibold ${badgeTone}`}>{badge}</span>
+          <span className={`rounded-full border px-2.5 py-1 text-[10px] font-medium ${badgeTone}`}>{badge}</span>
         </div>
       </div>
 
       {testNote && (
-        <p className="rounded-lg border border-white/10 bg-slate-900/70 px-3 py-2 text-[11px] text-slate-300">{testNote}</p>
+        <p className="rounded-lg border border-orange-500/30 bg-orange-500/10 px-3 py-2 text-[11px] text-orange-100">{testNote}</p>
       )}
+
+      {/* 9router's Live page tracks quota, reset windows and cost per provider. */}
+      <div className="rounded-xl border border-white/10 bg-slate-950/60">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 px-3 py-2">
+          <div className="flex items-center gap-2">
+            <span className="flex h-6 w-6 items-center justify-center rounded-md bg-orange-500/15 text-orange-300">
+              <Gauge size={12} />
+            </span>
+            <div className="min-w-0">
+              <p className="text-[11px] font-medium text-slate-200">Provider quota</p>
+              <p className="text-[10px] text-slate-500">Live tokens · reset countdown · estimated cost per provider</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1 text-[10px] text-slate-500">
+              <Wallet size={10} /> {formatCost(costEstimate)} est.
+            </span>
+            <button
+              type="button"
+              onClick={() => void testAll()}
+              disabled={testBusy || !nodes.length}
+              className="inline-flex items-center gap-1 rounded-lg border border-orange-500/30 bg-orange-500/10 px-2.5 py-1 text-[10px] font-medium text-orange-200 transition hover:bg-orange-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {testBusy ? <Loader2 size={10} className="animate-spin" /> : <Zap size={10} />}
+              Test all
+            </button>
+          </div>
+        </div>
+
+        <div className="space-y-3 p-3">
+          {TIER_GROUPS.map((group) => {
+            const groupNodes = nodes.filter((node) => (node.tier ?? 'cheap') === group.id);
+            if (!groupNodes.length) return null;
+            return (
+              <div key={group.id}>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-[0.12em] text-slate-500">
+                    <span className={`h-1.5 w-1.5 rounded-full ${group.dot}`} />
+                    {group.label}
+                    <span className="text-slate-600">{groupNodes.length}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void testAll(group.id)}
+                    disabled={testBusy}
+                    className="text-[10px] text-slate-500 transition hover:text-orange-300 disabled:opacity-40"
+                  >
+                    Test all
+                  </button>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                  {groupNodes.map((node) => {
+                    const cooling = (cooldowns[node.id] ?? 0) > now;
+                    const state = cooling ? 'cooling' : !node.enabled ? 'disabled' : flashes[node.id]?.state ?? node.state;
+                    const dot = state === 'failed' || state === 'fail' ? 'bg-rose-400'
+                      : state === 'retry' || cooling ? 'bg-amber-400'
+                        : state === 'disabled' ? 'bg-slate-600' : 'bg-emerald-400';
+                    const rate = node.requests ? Math.round((node.successes / node.requests) * 100) : 0;
+                    return (
+                      <div key={node.id} className="rounded-lg border border-white/10 bg-slate-900/70 p-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-slate-800 text-slate-300">
+                              <Cpu size={10} />
+                            </span>
+                            <p className="truncate text-[11px] font-medium text-slate-200">{node.label}</p>
+                          </div>
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
+                        </div>
+                        <p className="mt-1 truncate text-[10px] text-slate-500">{node.model || node.provider}</p>
+                        <div className="mt-2 grid grid-cols-3 gap-2 border-t border-white/5 pt-2 text-[10px]">
+                          <div>
+                            <p className="text-slate-600">Tokens</p>
+                            <p className="text-slate-300">{formatTokens(node.tokens_total)}</p>
+                          </div>
+                          <div>
+                            <p className="text-slate-600">Requests</p>
+                            <p className="text-slate-300">{node.requests}</p>
+                          </div>
+                          <div>
+                            <p className="text-slate-600">Est. cost</p>
+                            <p className="text-slate-300">{formatCost(node.cost_estimate ?? 0)}</p>
+                          </div>
+                        </div>
+                        <div className="mt-2 flex items-center justify-between text-[9px] text-slate-500">
+                          <span className="inline-flex items-center gap-1">
+                            <Timer size={9} /> reset {formatCountdown(node.quota_reset_in ?? 0)}
+                          </span>
+                          <span>{node.accounts ?? 1} account</span>
+                        </div>
+                        <div className="mt-1 h-1 overflow-hidden rounded-full bg-white/5" title={`${rate}% success`}>
+                          <div className="h-full rounded-full bg-emerald-400/70" style={{ width: `${rate}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+          {!nodes.length && (
+            <p className="py-3 text-center text-[11px] text-slate-600">
+              No provider configured yet — add a key in Keys & endpoints or select a Chrome profile.
+            </p>
+          )}
+        </div>
+        <p className="border-t border-white/5 px-3 py-2 text-[9px] leading-4 text-slate-600">
+          Estimates are for comparison only, never billing. Reset countdowns are local rolling windows,
+          not provider-reported quota.
+        </p>
+      </div>
 
       <div
         ref={boxRef}
-        className="relative h-[360px] overflow-hidden rounded-2xl border border-white/10 bg-[radial-gradient(circle_at_50%_45%,rgba(14,165,233,0.10),rgba(2,6,23,0.6))]"
+        className="relative h-[300px] overflow-hidden rounded-xl border border-white/10 bg-slate-950/60 sm:h-[360px]"
       >
         <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden>
           {geometry.points.map((point, index) => (
@@ -469,17 +684,39 @@ export default function ApiLiveView() {
           ))}
         </svg>
 
+        {/* 9router architecture style: tier badges beside the routing topology. */}
+        <div className="pointer-events-none absolute right-2 top-1/2 z-10 hidden -translate-y-1/2 flex-col gap-2 xl:flex">
+          {TIER_GROUPS.map((group) => {
+            const members = nodes.filter((node) => (node.tier ?? 'cheap') === group.id);
+            const Icon = group.id === 'subscription' ? Crown : group.id === 'cheap' ? Rocket : Gift;
+            return (
+              <div key={group.id} className={`w-[104px] rounded-lg border bg-slate-900/95 p-2 text-center ${group.badge}`}>
+                <span className="mx-auto flex h-6 w-6 items-center justify-center rounded-md bg-black/20">
+                  <Icon size={12} />
+                </span>
+                <p className="mt-1 text-[9px] font-semibold uppercase tracking-[0.12em]">{group.short}</p>
+                <p className="mt-0.5 truncate text-[8px] opacity-70">
+                  {members.length ? members.map((node) => node.label.split(' · ')[0]).join(', ') : '—'}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+
         <div
-          className="absolute z-10 flex h-28 w-28 flex-col items-center justify-center rounded-full border border-sky-400/40 bg-slate-950/90 text-center shadow-[0_0_40px_rgba(14,165,233,0.25)]"
+          className="absolute z-10 flex w-[132px] flex-col items-center justify-center rounded-xl border border-orange-500/40 bg-slate-900/95 px-3 py-2 text-center sm:w-[148px]"
           style={{ left: geometry.cx, top: geometry.cy, transform: 'translate(-50%,-50%)' }}
         >
-          <Activity size={18} className="text-sky-300" />
-          <p className="mt-1 text-[11px] font-semibold text-slate-100">Gemini web</p>
-          <p className="text-[10px] text-slate-400">{totals.requests} req · {formatTokens(totals.tokens_total)} tok</p>
+          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-orange-500/15 text-orange-300">
+            <Activity size={13} />
+          </span>
+          <p className="mt-1 text-[11px] font-medium text-slate-100">DubVibe Router</p>
+          <p className="text-[10px] text-slate-400">{nodes.length} nodes · {totals.requests} req</p>
+          <p className="text-[9px] text-slate-500">{formatTokens(totals.tokens_total)} tok · {formatCost(costEstimate)} est.</p>
           {ripples.map((at) => (
             <span
               key={at}
-              className="api-ripple pointer-events-none absolute left-1/2 top-1/2 h-28 w-28 rounded-full border border-sky-300/60"
+              className="api-ripple pointer-events-none absolute inset-0 rounded-xl border border-orange-400/70"
               onAnimationEnd={() => setRipples((value) => value.filter((item) => item !== at))}
             />
           ))}
@@ -527,24 +764,29 @@ export default function ApiLiveView() {
           return (
             <div
               key={node.id}
-              className={`absolute w-[152px] rounded-xl border px-2.5 py-2 backdrop-blur transition-colors ${tone} ${state === 'sending' ? 'api-sending' : ''} ${state === 'fail' ? 'api-shake' : ''}`}
+              className={`absolute w-[120px] rounded-lg border px-2.5 py-2 transition-colors sm:w-[152px] ${tone} ${state === 'sending' ? 'api-sending' : ''} ${state === 'fail' ? 'api-shake' : ''}`}
               style={{ left: point.x, top: point.y, transform: 'translate(-50%,-50%)' }}
               title={node.last_error ?? undefined}
             >
               <div className="flex items-center gap-1.5">
-                <span className={`h-1.5 w-1.5 rounded-full ${dot}`} />
-                <p className="truncate text-[11px] font-medium text-slate-100">{node.label}</p>
-                {flash?.state === 'retry' && (
-                  <span className="ml-auto rounded bg-amber-500/20 px-1 text-[9px] text-amber-200">retry</span>
-                )}
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-slate-800 text-slate-300">
+                  <Cpu size={10} />
+                </span>
+                <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-slate-100">{node.label}</p>
+                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
               </div>
-              <p className="mt-0.5 truncate font-mono text-[10px] text-slate-400">{node.model || '—'}</p>
-              <p className="truncate font-mono text-[10px] text-slate-500">{node.key_hint || node.provider}</p>
-              <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
-                <span>⇄ {node.requests}</span>
+              <p className="mt-1 truncate text-[10px] text-slate-400">{node.model || '—'}</p>
+              <div className="mt-1 flex items-center justify-between border-t border-white/5 pt-1 text-[9px] text-slate-500">
+                <span className="truncate">{node.key_hint || node.provider}</span>
+                <span className="shrink-0">{node.requests} req</span>
+              </div>
+              <div className="mt-0.5 flex items-center justify-between text-[9px] text-slate-500">
                 <span>{node.last_latency_ms ? `${node.last_latency_ms} ms` : '—'}</span>
                 <span>{formatTokens(node.tokens_total)}</span>
               </div>
+              {flash?.state === 'retry' && (
+                <span className="mt-1 inline-block rounded bg-amber-500/20 px-1 py-0.5 text-[9px] text-amber-200">retry</span>
+              )}
               {cooling && (
                 <p className="mt-0.5 text-[9px] text-amber-300">
                   cooling {ago(Math.round(((cooldowns[node.id] ?? now) - now) / 1000))}
@@ -556,17 +798,33 @@ export default function ApiLiveView() {
 
         {!nodes.length && (
           <p className="absolute inset-0 flex items-center justify-center px-6 text-center text-xs text-slate-500">
-            No Chrome profile selected yet — choose one in the Chrome Profiles tab.
+            No provider nodes available — add a key in Keys & endpoints or select a Chrome profile.
           </p>
         )}
       </div>
 
       <div className="rounded-xl border border-white/10 bg-slate-950/60">
-        <div className="flex items-center justify-between border-b border-white/5 px-3 py-1.5">
-          <p className="text-[10px] uppercase tracking-[0.16em] text-slate-500">Event log</p>
-          <p className="text-[10px] text-slate-600">{log.length} / 50</p>
+        <div className="flex items-center justify-between border-b border-white/5 px-3 py-2">
+          <div className="flex items-center gap-2">
+            <span className="flex h-5 w-5 items-center justify-center rounded-md bg-slate-800 text-slate-400">
+              <Activity size={10} />
+            </span>
+            <p className="text-[11px] font-medium text-slate-200">Event log</p>
+          </div>
+          <div className="flex items-center gap-2">
+            <p className="text-[10px] text-slate-600">{log.length} / 50</p>
+            <button
+              type="button"
+              onClick={exportLog}
+              disabled={!log.length}
+              title="Export request log as JSON"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] text-slate-500 transition hover:bg-white/5 hover:text-orange-300 disabled:opacity-40"
+            >
+              <Download size={10} /> Export
+            </button>
+          </div>
         </div>
-        <div className="max-h-52 overflow-y-auto px-3 py-1 font-mono text-[10px] leading-5">
+        <div className="max-h-52 overflow-x-auto overflow-y-auto px-3 py-1 font-mono text-[10px] leading-5">
           {!log.length && <p className="py-2 text-slate-600">Waiting for API activity…</p>}
           {log.map((row, index) => {
             const node = nodes.find((item) => item.id === row.node_id);
