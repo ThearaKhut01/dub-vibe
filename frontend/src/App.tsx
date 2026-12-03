@@ -3088,7 +3088,7 @@ function App() {
             className={`flex max-h-[85vh] w-full flex-col overflow-hidden rounded-2xl border border-white/10 bg-slate-950 shadow-2xl ${apiSettingsTab === 'live' ? 'max-w-5xl' : apiSettingsTab === 'chrome' ? 'max-w-3xl' : 'max-w-4xl'}`}
             onClick={(event) => event.stopPropagation()}
           >
-            <div className="flex items-center justify-between gap-3 border-b border-white/10 bg-slate-950 px-4 py-4 sm:px-5">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-slate-950 px-4 py-4 sm:px-5">
               <div className="flex min-w-0 items-center gap-3">
                 <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-orange-500/15 text-orange-300">
                   <Cpu size={16} />
@@ -3127,7 +3127,7 @@ function App() {
                 ✕
               </button>
             </div>
-            <div className="flex gap-1 overflow-x-auto border-b border-white/10 bg-slate-950/60 px-4 py-2 sm:px-5">
+            <div className="flex shrink-0 gap-1 overflow-x-auto overflow-y-hidden border-b border-white/10 bg-slate-950/60 px-4 py-2 sm:px-5">
               {([
                 { id: 'keys', label: 'Keys & endpoints' },
                 { id: 'chrome', label: 'Chrome Profiles' },
