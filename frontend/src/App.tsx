@@ -10,7 +10,6 @@ import {
   Play,
   Pause,
   Scissors,
-  Search,
   Sparkles,
   SplitSquareVertical,
   Video,
@@ -142,7 +141,6 @@ function App() {
     separated,
     processingLog,
     workflowSteps,
-    mediaLibrary,
     activeTool,
     setActiveTool,
     setProjectName,
@@ -1658,8 +1656,8 @@ function App() {
         <input ref={fileInputRef} className="hidden" type="file" accept="video/*" onChange={(event) => { void handleImport(event.target.files?.[0]); event.currentTarget.value = ''; }} />
       </header>
 
-      <main data-app-main className="grid h-[calc(100vh-64px)] grid-cols-[220px_minmax(0,1fr)_340px]">
-        <aside className="border-r border-white/10 bg-slate-950/80 p-4">
+      <main data-app-main className="grid h-[calc(100vh-64px)] grid-cols-[248px_minmax(0,1fr)_340px]">
+        <aside className="overflow-y-auto border-r border-white/10 bg-slate-950/80 p-4">
           <div className="mb-4">
             <p className="mb-2 text-[10px] uppercase tracking-[0.24em] text-slate-500">Tools</p>
             <div className="space-y-2">
@@ -1742,6 +1740,70 @@ function App() {
                   </button>
                 </div>
               ))}
+            </div>
+          </div>
+
+          <div className="mt-4 border-t border-white/10 pt-3">
+            <div ref={workflowCardRef} className="rounded-xl border border-white/10 bg-slate-900/80 p-2.5">
+              <div className="mb-2 flex items-center justify-between">
+                <p className="text-[10px] uppercase tracking-[0.22em] text-slate-500">Workflow</p>
+                <FileVideo size={13} className="text-slate-400" />
+              </div>
+              <div className="space-y-2">
+                {workflowSteps.map((step) => (
+                  <div key={step.id} className="rounded-lg border border-white/10 bg-slate-950/80 p-2">
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {step.status === 'Completed' ? <CheckCircle2 size={12} className="shrink-0 text-emerald-400" /> : step.status === 'Active' ? <BadgeCheck size={12} className="shrink-0 text-sky-400" /> : <FolderOpen size={12} className="shrink-0 text-slate-400" />}
+                        <span className="truncate text-[11px] font-medium text-slate-200">{step.label}</span>
+                      </div>
+                      <span className="shrink-0 text-[9px] uppercase tracking-[0.1em] text-slate-400">{step.status}</span>
+                    </div>
+                    <div className="mb-1.5 h-1.5 overflow-hidden rounded-full bg-slate-800">
+                      <div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500" style={{ width: `${step.progress}%` }} />
+                    </div>
+                    <p className="text-[10px] leading-tight text-slate-400">
+                      {step.id === 'subtitle' && !subtitleSync ? 'Subtitle sync disabled by user' : step.detail}
+                    </p>
+                    {step.id === 'subtitle' && (
+                      <label className="mt-2 flex cursor-pointer items-center gap-1.5 text-[10px] text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={subtitleSync}
+                          onChange={(event) => {
+                            const enabled = event.target.checked;
+                            setSubtitleSync(enabled);
+                            localStorage.setItem('dubvibe-subtitle-sync', String(enabled));
+                            if (!enabled) {
+                              setBurnSubtitles(false);
+                              localStorage.setItem('dubvibe-burn-subtitles', 'false');
+                            }
+                            setExportFiles(null);
+                          }}
+                          className="h-3 w-3 accent-sky-500"
+                        />
+                        Include synced subtitles in export
+                      </label>
+                    )}
+                    {step.id === 'subtitle' && (
+                      <label className={`mt-1.5 flex items-center gap-1.5 text-[10px] ${subtitleSync ? 'cursor-pointer text-slate-300' : 'cursor-not-allowed text-slate-500'}`}>
+                        <input
+                          type="checkbox"
+                          checked={burnSubtitles}
+                          disabled={!subtitleSync}
+                          onChange={(event) => {
+                            setBurnSubtitles(event.target.checked);
+                            localStorage.setItem('dubvibe-burn-subtitles', String(event.target.checked));
+                            setExportFiles(null);
+                          }}
+                          className="h-3 w-3 accent-sky-500"
+                        />
+                        Burn captions into video
+                      </label>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
 
@@ -2303,67 +2365,7 @@ function App() {
               </div>
             )}
 
-            {/* Workflow and the Dubbing Track share a row and stretch to the same height. */}
-            <div className="grid items-start gap-4 xl:grid-cols-[0.7fr_1.3fr]">
-              <div ref={workflowCardRef} className="rounded-2xl border border-white/10 bg-slate-900/80 p-4">
-                <div className="mb-3 flex items-center justify-between">
-                  <p className="text-[10px] uppercase tracking-[0.22em] text-slate-500">Workflow</p>
-                  <FileVideo size={14} className="text-slate-400" />
-                </div>
-
-                <div className="space-y-3">
-                  {workflowSteps.map((step) => (
-                    <div key={step.id} className="rounded-xl border border-white/10 bg-slate-950/80 p-3">
-                      <div className="mb-2 flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          {step.status === 'Completed' ? <CheckCircle2 size={14} className="text-emerald-400" /> : step.status === 'Active' ? <BadgeCheck size={14} className="text-sky-400" /> : <FolderOpen size={14} className="text-slate-400" />}
-                          <span className="text-sm font-medium text-slate-200">{step.label}</span>
-                        </div>
-                        <span className="text-[10px] uppercase tracking-[0.14em] text-slate-400">{step.status}</span>
-                      </div>
-                      <div className="mb-2 h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500" style={{ width: `${step.progress}%` }} />
-                      </div>
-                      <p className="text-xs text-slate-400">{step.id === 'subtitle' && !subtitleSync ? 'Subtitle sync disabled by user' : step.detail}</p>
-                      {step.id === 'subtitle' && <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-                        <input
-                          type="checkbox"
-                          checked={subtitleSync}
-                          onChange={(event) => {
-                            const enabled = event.target.checked;
-                            setSubtitleSync(enabled);
-                            localStorage.setItem('dubvibe-subtitle-sync', String(enabled));
-                            if (!enabled) {
-                              setBurnSubtitles(false);
-                              localStorage.setItem('dubvibe-burn-subtitles', 'false');
-                            }
-                            setExportFiles(null);
-                          }}
-                          className="h-4 w-4 accent-sky-500"
-                        />
-                        Include synced subtitles in export
-                      </label>}
-                      {step.id === 'subtitle' && <label className={`mt-2 flex items-center gap-2 text-xs ${subtitleSync ? 'cursor-pointer text-slate-300' : 'cursor-not-allowed text-slate-500'}`}>
-                        <input
-                          type="checkbox"
-                          checked={burnSubtitles}
-                          disabled={!subtitleSync}
-                          onChange={(event) => {
-                            setBurnSubtitles(event.target.checked);
-                            localStorage.setItem('dubvibe-burn-subtitles', String(event.target.checked));
-                            setExportFiles(null);
-                          }}
-                          className="h-4 w-4 accent-sky-500"
-                        />
-                        Burn captions into video
-                      </label>}
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-
-              {transcript.length > 0 && project.id && (
+            {transcript.length > 0 && project.id && (
                 <DubbingTrackEditor
                   projectId={project.id}
                   segments={transcript}
@@ -2378,8 +2380,6 @@ function App() {
                   onNotice={setNotice}
                 />
               )}
-
-            </div>
 
             {/* Processing log */}
             <div className="shrink-0 rounded-2xl border border-white/10 bg-slate-900/80 p-4">
@@ -2946,55 +2946,6 @@ function App() {
                   )}
                 </div>
               </div>
-            </div>
-          </div>
-
-          <div className="mb-5 rounded-2xl border border-white/10 bg-slate-900/80 p-4">
-            <div className="mb-3 flex items-center justify-between">
-              <p className="text-[10px] uppercase tracking-[0.22em] text-slate-500">Media library</p>
-              <Search size={14} className="text-slate-400" />
-            </div>
-            <div className="space-y-3">
-              {hasMedia && (
-                <div className="rounded-xl border border-white/10 bg-slate-950/80 p-3">
-                  <div className="mb-2 flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-sm font-medium text-slate-200 truncate mr-2">
-                      <FileVideo size={14} className="text-sky-300 shrink-0" />
-                      <span className="truncate">{importedFile?.name ?? project.mediaName ?? 'Imported video'}</span>
-                    </div>
-                    <button
-                      onClick={handleClearProject}
-                      title="Remove video and reset project"
-                      className="rounded p-1 text-slate-500 hover:bg-rose-500/10 hover:text-rose-400 transition shrink-0"
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400">
-                    <span>Video</span>
-                    <span>Local preview</span>
-                    <span>{((importedFile?.size ?? project.mediaSize ?? 0) / (1024 * 1024)).toFixed(1)} MB</span>
-                    <span>{project.mediaResolution ?? 'Imported'}</span>
-                  </div>
-                </div>
-              )}
-              {mediaLibrary.map((item) => (
-                <div key={item.id} className="rounded-xl border border-white/10 bg-slate-950/80 p-3">
-                  <div className="mb-2 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <div className="rounded-md bg-sky-500/15 p-1.5 text-sky-300"><FileVideo size={12} /></div>
-                      <span className="text-sm font-medium text-slate-200">{item.name}</span>
-                    </div>
-                    <span className="rounded-full bg-slate-800 px-2 py-1 text-[10px] uppercase tracking-[0.12em] text-slate-300">{item.badge}</span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400">
-                    <span>{item.type}</span>
-                    <span>{item.duration}</span>
-                    <span>{item.size}</span>
-                    <span>{item.resolution}</span>
-                  </div>
-                </div>
-              ))}
             </div>
           </div>
 
