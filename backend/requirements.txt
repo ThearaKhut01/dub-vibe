@@ -10,6 +10,9 @@ requests>=2.31
 numpy>=1.26,<3
 edge-tts>=7.3.1,<8
 faster-whisper==1.2.1
+# faster-whisper 1.2.1 calls av.open(..., metadata_errors="ignore"); PyAV 19 dropped that
+# argument, so keep the last compatible major (av 18.1.1) to avoid transcription failures.
+av<19
 argostranslate>=1.9,<2
 transformers>=4.45,<5
 soundfile>=0.12
