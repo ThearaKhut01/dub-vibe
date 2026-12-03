@@ -27,6 +27,14 @@ Requirements: Node.js, Python 3.10, and FFmpeg/FFprobe on `PATH`. Translation an
    `npm run dev`
 4. Open the studio at http://localhost:5173 (API docs at http://localhost:8001/docs).
 
+# Terminal 1
+cd C:\dub-vibe
+npm.cmd run backend
+
+# Terminal 2
+cd C:\dub-vibe
+npm.cmd run frontend
+
 ## Building the Windows app
 
 ```bat
