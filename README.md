@@ -43,7 +43,7 @@ Ran a readiness check for `npm run dev` on this machine (checkout: `D:\dub-vibe`
 | --- | --- | --- |
 | Node.js | OK | `v26.14.0` |
 | npm | OK (with a caveat) | `11.21.3` via `npm.cmd`. In PowerShell, plain `npm` is blocked by the execution policy (`npm.ps1 cannot be loaded`) — use `npm.cmd`, or allow scripts for the current process. |
-| Frontend / root deps | OK (fixed 2026-12-04) | `node_modules` was present, but `frontend\node_modules\@esbuild\win32-x64` was missing its native `esbuild.exe`, so Vite could not load `vite.config.ts`. Reinstalled with `npm ci --prefix frontend`; esbuild 0.21.5 now resolves. |
+| Frontend / root deps | OK (fixed 2026-12-04) | `node_modules` was present, but `frontend\node_modules\@esbuild\win32-x64` was missing its native `esbuild.exe`, so Vite could not load `vite.config.ts`. Reinstalled with `npm ci --prefix frontend`. A later start hit `spawn EBUSY` because the IDE (`Antigravity IDE.exe`) held an exclusive handle to that binary; a working copy now lives in `tools\esbuild\esbuild.exe` (gitignored), and `scripts\dev-with-backend.mjs` sets `ESBUILD_BINARY_PATH` to it before starting Vite — so no terminal environment variable is needed. |
 | Python launcher | OK (fixed 2026-12-04) | `py -3.10` was unavailable; only Python **3.12.10** is installed. `setup:backend` now uses `py -3.12`, which is verified working. |
 | `.venv` interpreter | OK (fixed 2026-12-04) | All 319 packages were intact (FastAPI, uvicorn, torch 2.14.1+cu126, faster-whisper, demucs, playwright, llama-cpp, …), but `python.exe`/`pythonw.exe` were missing from `.venv\Scripts` and `pyvenv.cfg` pointed at a stale path from another user profile. Restored both executables from the Python 3.12 install and corrected `pyvenv.cfg`. Verified: imports resolve and `GET /health` returns 200. |
 | FFmpeg / FFprobe | OK (fixed 2026-12-04) | Installed via `winget install --id BtbN.FFmpeg.GPL.8.1 -e` (version 8.1.3, static GPL build). The `bin` folder was added to the user `PATH` and `shutil.which` finds both binaries. Because a process already running does not see `PATH` changes, copies also live in `tools\ffmpeg\bin` (gitignored); `find_media_tool` searches that folder, so a dev backend started before the install still finds them. Verified with a `PATH` that does **not** include the winget folder. |
@@ -53,7 +53,7 @@ Ran a readiness check for `npm run dev` on this machine (checkout: `D:\dub-vibe`
 
 **To run dev on this machine:**
 
-1. Open a **new** terminal (so the updated `PATH` is visible).
+1. Stop any running dev session (`Ctrl+C`) and open a **new** terminal so the updated `PATH` (FFmpeg) is visible. The esbuild path is set by `scripts\dev-with-backend.mjs` itself, so an IDE-launched terminal with a stale environment works too.
 2. From `D:\dub-vibe`, run `npm.cmd run dev` — plain `npm` is blocked by the PowerShell execution policy; alternatively set `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first.
 3. Open http://localhost:5173 (API docs at http://localhost:8001/docs).
 

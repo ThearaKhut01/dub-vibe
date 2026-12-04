@@ -9,6 +9,20 @@
  * frontend can be worked on alone.
  */
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Windows only: an IDE can hold an exclusive handle on esbuild's native binary
+// inside node_modules, which makes Vite fail with `spawn EBUSY`. esbuild honours
+// ESBUILD_BINARY_PATH, so prefer a project-local copy when one is present. Doing
+// it here (rather than in a user environment variable) also covers terminals
+// launched from an IDE whose environment predates the variable.
+const localEsbuild = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'esbuild', 'esbuild.exe');
+if (process.platform === 'win32' && !process.env.ESBUILD_BINARY_PATH && existsSync(localEsbuild)) {
+  process.env.ESBUILD_BINARY_PATH = localEsbuild;
+  console.log(`[dev] using local esbuild binary: ${localEsbuild}`);
+}
 
 const healthUrl = process.env.DUBVIBE_HEALTH_URL ?? 'http://127.0.0.1:8001/health';
 const timeoutMs = Number(process.env.DUBVIBE_HEALTH_TIMEOUT_MS ?? 90_000);

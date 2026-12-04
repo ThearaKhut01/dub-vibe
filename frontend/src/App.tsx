@@ -2043,12 +2043,6 @@ function App() {
 
                   {/* The canvas: platform frame, background, transform and caption,
                       all driven by the normalised design values. */}
-                  {!previewUrl && (
-                    // Reserve the transport row's height so both frames get the same
-                    // space: without it the empty card's frame grows ~48 px taller and
-                    // the two previews stop matching at the same S/M/L/Fit.
-                    <div className="mt-2 h-10 shrink-0" aria-hidden />
-                  )}
                   <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
                     <PreviewCanvas
                       src={previewUrl}
@@ -2076,32 +2070,33 @@ function App() {
                       )}
                     />
                   </div>
-                  {previewUrl && (
-                    <div className="mt-2 flex shrink-0 items-center gap-2 rounded-xl border border-white/10 bg-slate-900/80 px-2 py-1.5">
-                      <button onClick={() => skipVideo(videoRef, -5)} title="Back 5 seconds" className="rounded p-1 text-slate-400 transition hover:text-white">
-                        <SkipBack size={14} />
-                      </button>
-                      <button onClick={togglePlay} title={isPlaying ? 'Pause' : 'Play'} className="rounded-md bg-white/10 p-1.5 text-white transition hover:bg-white/20">
-                        {isPlaying ? <Pause size={14} /> : <Play size={14} />}
-                      </button>
-                      <button onClick={() => skipVideo(videoRef, 5)} title="Forward 5 seconds" className="rounded p-1 text-slate-400 transition hover:text-white">
-                        <SkipForward size={14} />
-                      </button>
-                      <input
-                        type="range"
-                        min={0}
-                        max={videoDuration || 0}
-                        step={0.1}
-                        value={Math.min(currentTime, videoDuration || 0)}
-                        onChange={(event) => seekTo(Number(event.target.value))}
-                        title="Seek"
-                        className="min-w-0 flex-1 accent-sky-500"
-                      />
-                      <span className="shrink-0 font-mono text-[10px] text-slate-400">
-                        {formatTimecode(currentTime)} / {formatTimecode(videoDuration)}
-                      </span>
-                    </div>
-                  )}
+                  {/* Transport stays visible in both previews at all times; it is
+                      only disabled while that player has no video loaded. */}
+                  <div className={`mt-2 flex shrink-0 items-center gap-2 rounded-xl border border-white/10 bg-slate-900/80 px-2 py-1.5 ${previewUrl ? '' : 'opacity-50'}`}>
+                    <button onClick={() => skipVideo(videoRef, -5)} disabled={!previewUrl} title="Back 5 seconds" className="rounded p-1 text-slate-400 transition hover:text-white disabled:cursor-not-allowed">
+                      <SkipBack size={14} />
+                    </button>
+                    <button onClick={togglePlay} disabled={!previewUrl} title={isPlaying ? 'Pause' : 'Play'} className="rounded-md bg-white/10 p-1.5 text-white transition hover:bg-white/20 disabled:cursor-not-allowed">
+                      {isPlaying ? <Pause size={14} /> : <Play size={14} />}
+                    </button>
+                    <button onClick={() => skipVideo(videoRef, 5)} disabled={!previewUrl} title="Forward 5 seconds" className="rounded p-1 text-slate-400 transition hover:text-white disabled:cursor-not-allowed">
+                      <SkipForward size={14} />
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={videoDuration || 0}
+                      step={0.1}
+                      value={Math.min(currentTime, videoDuration || 0)}
+                      onChange={(event) => seekTo(Number(event.target.value))}
+                      disabled={!previewUrl}
+                      title="Seek"
+                      className="min-w-0 flex-1 accent-sky-500 disabled:cursor-not-allowed"
+                    />
+                    <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                      {formatTimecode(currentTime)} / {formatTimecode(videoDuration)}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Drag to change the Source/Dubbed widths (25% minimum each). */}
@@ -2157,9 +2152,6 @@ function App() {
                       </div>
                     </div>
                   </div>
-                  {!dubbedPreviewUrl && (
-                    <div className="mt-2 h-10 shrink-0" aria-hidden />
-                  )}
                   <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
                     <PreviewCanvas
                       key={dubbedPreviewUrl}
@@ -2186,39 +2178,38 @@ function App() {
                       )}
                     />
                   </div>
-                  {dubbedPreviewUrl && (
-                    <div className="mt-2 flex shrink-0 items-center gap-2 rounded-xl border border-white/10 bg-slate-900/80 px-2 py-1.5">
-                      <button onClick={() => skipVideo(dubbedVideoRef, -5)} title="Back 5 seconds" className="rounded p-1 text-slate-400 transition hover:text-white">
-                        <SkipBack size={14} />
-                      </button>
-                      <button onClick={toggleDubbedPlay} title={dubbedPlaying ? 'Pause' : 'Play'} className="rounded-md bg-white/10 p-1.5 text-white transition hover:bg-white/20">
-                        {dubbedPlaying ? <Pause size={14} /> : <Play size={14} />}
-                      </button>
-                      <button onClick={() => skipVideo(dubbedVideoRef, 5)} title="Forward 5 seconds" className="rounded p-1 text-slate-400 transition hover:text-white">
-                        <SkipForward size={14} />
-                      </button>
-                      <input
-                        type="range"
-                        min={0}
-                        max={dubbedDuration || 0}
-                        step={0.1}
-                        value={Math.min(dubbedTime, dubbedDuration || 0)}
-                        onChange={(event) => {
-                          const time = Number(event.target.value);
-                          syncMasterRef.current = 'dubbed';
-                          if (dubbedVideoRef.current) dubbedVideoRef.current.currentTime = time;
-                          if (syncPlayback && videoRef.current) {
-                            videoRef.current.currentTime = Math.max(0, Math.min(time, videoRef.current.duration || time));
-                          }
-                        }}
-                        title="Seek"
-                        className="min-w-0 flex-1 accent-emerald-500"
-                      />
-                      <span className="shrink-0 font-mono text-[10px] text-slate-400">
-                        {formatTimecode(dubbedTime)} / {formatTimecode(dubbedDuration)}
-                      </span>
-                    </div>
-                  )}
+                  <div className={`mt-2 flex shrink-0 items-center gap-2 rounded-xl border border-white/10 bg-slate-900/80 px-2 py-1.5 ${dubbedPreviewUrl ? '' : 'opacity-50'}`}>
+                    <button onClick={() => skipVideo(dubbedVideoRef, -5)} disabled={!dubbedPreviewUrl} title="Back 5 seconds" className="rounded p-1 text-slate-400 transition hover:text-white disabled:cursor-not-allowed">
+                      <SkipBack size={14} />
+                    </button>
+                    <button onClick={toggleDubbedPlay} disabled={!dubbedPreviewUrl} title={dubbedPlaying ? 'Pause' : 'Play'} className="rounded-md bg-white/10 p-1.5 text-white transition hover:bg-white/20 disabled:cursor-not-allowed">
+                      {dubbedPlaying ? <Pause size={14} /> : <Play size={14} />}
+                    </button>
+                    <button onClick={() => skipVideo(dubbedVideoRef, 5)} disabled={!dubbedPreviewUrl} title="Forward 5 seconds" className="rounded p-1 text-slate-400 transition hover:text-white disabled:cursor-not-allowed">
+                      <SkipForward size={14} />
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={dubbedDuration || 0}
+                      step={0.1}
+                      value={Math.min(dubbedTime, dubbedDuration || 0)}
+                      onChange={(event) => {
+                        const time = Number(event.target.value);
+                        syncMasterRef.current = 'dubbed';
+                        if (dubbedVideoRef.current) dubbedVideoRef.current.currentTime = time;
+                        if (syncPlayback && videoRef.current) {
+                          videoRef.current.currentTime = Math.max(0, Math.min(time, videoRef.current.duration || time));
+                        }
+                      }}
+                      disabled={!dubbedPreviewUrl}
+                      title="Seek"
+                      className="min-w-0 flex-1 accent-emerald-500 disabled:cursor-not-allowed"
+                    />
+                    <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                      {formatTimecode(dubbedTime)} / {formatTimecode(dubbedDuration)}
+                    </span>
+                  </div>
                 </div>
               </div>
 
