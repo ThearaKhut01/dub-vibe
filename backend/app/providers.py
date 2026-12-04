@@ -13,6 +13,7 @@ import time
 import unicodedata
 import wave
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 from urllib.error import HTTPError
@@ -32,6 +33,17 @@ class SpeechUnavailableError(RuntimeError):
     Distinct from a generic failure: it usually means the engine is having a
     server-side problem with that language (Edge TTS returning no audio). Callers use it to stop
     retrying the same engine for every line and to explain the problem to the user.
+    """
+
+
+class SpeechRateLimitedError(RuntimeError):
+    """The voice engine refused or dropped a request for a reason that passes on its own.
+
+    HTTP 429 or 403, a connection that could not be made, or a socket that stalled
+    past the request timeout — raised only after every retry and backoff was used.
+    The engine is not broken for the language and the text is not the problem, so
+    callers must neither blacklist the engine nor switch to another voice: the run
+    stops, keeps its finished lines, and resumes later with the same voice.
     """
 
 
@@ -1939,6 +1951,208 @@ EDGE_LANGUAGE_VOICES: dict[tuple[str, str], str] = {
 _NEURAL_ID_RE = re.compile(r'^[a-z]{2}-[A-Z]{2}-\w+Neural$')
 
 
+# ---------------------------------------------------------------------------
+# Edge TTS request handling: timeout, retries, shared cooldown
+# ---------------------------------------------------------------------------
+
+# One stalled WebSocket must never hang a two-hour dub. This bounds a single try.
+EDGE_REQUEST_TIMEOUT = 20.0
+# A rate limit or a dropped connection is retried this many times, waiting
+# 2 s, 4 s, 8 s, 16 s in between (30 s in all) before the line is given up on.
+EDGE_TRANSIENT_RETRIES = 4
+EDGE_TRANSIENT_BACKOFF = (2.0, 4.0, 8.0, 16.0)
+# Workers do not leave at the same instant: each request waits a random moment
+# inside this range first, so three workers do not hit the service in lockstep.
+EDGE_REQUEST_JITTER = (0.2, 0.45)
+# Microsoft reports word timings in 100-nanosecond ticks.
+_TICKS_PER_SECOND = 10_000_000
+
+
+class _SharedCooldown:
+    """A pause every Edge request waits out together.
+
+    When Microsoft starts refusing requests, one worker noticing is enough: it
+    pushes the deadline out, and every other worker (each on whatever event loop
+    it runs) waits for the same moment instead of knocking on the same closed
+    door three times as fast.
+    """
+
+    def __init__(self) -> None:
+        self._until = 0.0
+        self._lock = threading.Lock()
+
+    def remaining(self) -> float:
+        with self._lock:
+            return max(0.0, self._until - time.monotonic())
+
+    def extend(self, seconds: float) -> float:
+        """Hold every request for at least `seconds` from now. Returns the wait that leaves."""
+        with self._lock:
+            self._until = max(self._until, time.monotonic() + seconds)
+            return max(0.0, self._until - time.monotonic())
+
+    def reset(self) -> None:
+        with self._lock:
+            self._until = 0.0
+
+    async def wait(self) -> None:
+        # Re-read the deadline after every sleep: another worker may have made it longer.
+        while (remaining := self.remaining()) > 0:
+            await asyncio.sleep(remaining)
+
+
+edge_cooldown = _SharedCooldown()
+
+# Failure class names that mean "the service could not be reached or dropped the
+# line": aiohttp's connection errors and the edge-tts exceptions for a socket the
+# service closed. Matched by name because edge_tts is imported lazily.
+_TRANSIENT_ERROR_NAMES = frozenset({
+    'ClientConnectorError', 'ClientConnectionError', 'ClientOSError', 'ServerDisconnectedError',
+    'ClientPayloadError', 'WebSocketError', 'ConnectionClosedBeforeAudio', 'IncompleteAudio',
+})
+_HTTP_REFUSAL_IN_MESSAGE = re.compile(r'\b(429|403)\b|Too Many Requests|Forbidden')
+
+
+def _edge_error_reason(error: BaseException) -> str | None:
+    """Why a failed Edge request should clear up on its own, or None when it will not.
+
+    'rate_limited' (answered with HTTP 429/403), 'unreachable' (no connection, or
+    the socket was dropped), or 'stalled' (no answer inside the request timeout).
+    A refusal to speak this text or this language is deliberately not listed:
+    that is the engine's own verdict, not a passing condition.
+    """
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+        return 'stalled'
+    message = str(error)
+    status = getattr(error, 'status', None)
+    if status in (429, 403) or _HTTP_REFUSAL_IN_MESSAGE.search(message):
+        return 'rate_limited'
+    names = {base.__name__ for base in type(error).__mro__}
+    if names & _TRANSIENT_ERROR_NAMES or isinstance(error, ConnectionError):
+        return 'unreachable'
+    return None
+
+
+def _edge_error_description(error: BaseException, reason: str) -> str:
+    """A short, plain account of a passing Edge failure, for the error the user reads."""
+    if reason == 'stalled':
+        return f'no answer for {EDGE_REQUEST_TIMEOUT:.0f} s'
+    if reason == 'unreachable':
+        return 'connection failed'
+    status = getattr(error, 'status', None)
+    if status == 403:
+        return 'HTTP 403, request refused'
+    return f'HTTP {status or 429}, too many requests'
+
+
+def _edge_refused_audio(error: BaseException) -> bool:
+    """True when the service finished a request without sending any audio.
+
+    The text is usually the cause (nothing this voice can pronounce). A socket the
+    service closed early is not this: that is a passing condition, and it is
+    already handled as one by _edge_error_reason.
+    """
+    names = {base.__name__ for base in type(error).__mro__}
+    if 'ConnectionClosedBeforeAudio' in names:
+        return False
+    return 'NoAudioReceived' in names or 'No audio' in str(error)
+
+
+def _mp3_frame_seconds(header: bytes) -> float | None:
+    """Playing time of the MPEG audio frame whose 4-byte header is `header`."""
+    if len(header) < 4:
+        return None
+    version = (header[1] >> 3) & 0x03  # 3=MPEG1, 2=MPEG2, 0=MPEG2.5, 1=reserved
+    layer = (header[1] >> 1) & 0x03  # 3=Layer I, 2=Layer II, 1=Layer III, 0=reserved
+    rate_index = (header[2] >> 2) & 0x03
+    if version == 1 or layer == 0 or rate_index == 3:
+        return None
+    sample_rate = (_MPEG1_RATES if version == 3 else _MPEG2_RATES if version == 2 else _MPEG25_RATES)[rate_index]
+    samples = 384 if layer == 3 else 1152 if layer == 2 or version == 3 else 576
+    return samples / sample_rate
+
+
+def _line_split_seconds(words: list[tuple[int, int, str]], lines: list[str]) -> list[float] | None:
+    """Where each line after the first begins inside audio spoken as one request.
+
+    `words` are the service's word timings (offset ticks, duration ticks, text) for
+    the lines spoken together. The timings and the lines are walked over the same
+    characters, so a cut lands on the word the service really starts the next line
+    with — never a guess from text length. Returns one cut time (seconds) per line
+    boundary, or None whenever that cannot be established: a word the text cannot
+    be found for, a word sitting across a line boundary, or a line with no word.
+    """
+    squashed = [unicodedata.normalize('NFC', ''.join(line.split())) for line in lines]
+    if any(not part for part in squashed):
+        return None
+    line_starts_at = [sum(len(part) for part in squashed[:index]) for index in range(len(lines))]
+    spoken = ''.join(squashed)
+    # Per line: when its first word starts and when its last word ends (seconds).
+    starts: list[float | None] = [0.0] + [None] * (len(lines) - 1)
+    ends: list[float | None] = [None] * len(lines)
+    cursor = 0
+    line_index = 0
+    for offset, duration, text in words:
+        token = unicodedata.normalize('NFC', ''.join(str(text).split()))
+        if not token:
+            continue
+        found = spoken.find(token, cursor)
+        if found < 0:
+            return None
+        end = found + len(token)
+        while line_index + 1 < len(lines) and line_starts_at[line_index + 1] <= found:
+            line_index += 1
+            starts[line_index] = offset / _TICKS_PER_SECOND
+        if line_index + 1 < len(lines) and end > line_starts_at[line_index + 1]:
+            return None  # one word runs across two lines: no safe place to cut
+        ends[line_index] = (offset + duration) / _TICKS_PER_SECOND
+        cursor = end
+    if any(value is None for value in starts[1:]) or any(value is None for value in ends[:-1]):
+        return None
+    # Half of the pause between the last word of one line and the first of the next.
+    return [(ends[index - 1] + starts[index]) / 2.0 for index in range(1, len(lines))]
+
+
+def _cut_mp3(data: bytes, cut_seconds: list[float]) -> list[bytes] | None:
+    """Split an MP3 stream at `cut_seconds`, each cut on an audio-frame boundary.
+
+    Edge sends a bare sequence of constant-bitrate frames, so a time maps to a
+    frame exactly and a cut in a pause loses nothing. Returns None when the bytes
+    are not such a sequence (an ID3 tag, an unreadable frame) or the audio ends
+    before a cut, so a caller never hands out a clip cut in the wrong place.
+    """
+    bounds = [0]
+    position = 0
+    time_at = 0.0
+    cuts = iter(sorted(cut_seconds))
+    cut = next(cuts, None)
+    while cut is not None:
+        header = data[position:position + 4]
+        length = _mp3_frame_length(header) if len(header) == 4 and header[0] == 0xFF and header[1] & 0xE0 == 0xE0 else None
+        seconds = _mp3_frame_seconds(header) if length else None
+        if not length or seconds is None:
+            return None
+        if time_at + seconds > cut:
+            # This frame is the first one playing after the cut; cut before it.
+            if bounds[-1] == position:
+                return None  # two cuts inside one frame would leave an empty clip
+            bounds.append(position)
+            cut = next(cuts, None)
+            continue
+        position += length
+        time_at += seconds
+    bounds.append(len(data))
+    return [data[start:end] for start, end in zip(bounds, bounds[1:])]
+
+
+# Voices that were asked for several lines at once and did not answer with usable
+# word timings. Asking again would cost a wasted request every time, so these are
+# only ever asked for one line at a time (this process only).
+_VOICES_WITHOUT_WORD_TIMINGS: set[str] = set()
+_unaligned_streak: dict[str, int] = {}
+_UNALIGNED_STREAK_LIMIT = 3
+
+
 def edge_gender_voice(language: str, gender: str) -> str | None:
     """Edge neural voice id for a detected speaker gender in the target language."""
     label = 'Female Voice B' if gender == 'Female' else 'Male Voice A'
@@ -1979,45 +2193,120 @@ def edge_voice_options(language: str) -> list[dict[str, str]]:
 
 
 class EdgeTTSProvider(TextToSpeechProvider):
-    async def synthesize(self, text: str, voice: str, output_path: str, language: str) -> dict:
+    @staticmethod
+    def _unspeakable(text: str, language: str) -> UnspeakableTextError:
+        return UnspeakableTextError(
+            f'This line has no characters a {language} voice can pronounce '
+            f'(“{_text_snippet(text)}”) — usually a line that was never translated. '
+            'Fix the line\'s translation (or delete it), then generate audio again.'
+        )
+
+    @staticmethod
+    def _select_voice(voice: str, language: str) -> str:
+        """The neural voice id that speaks `voice` (a label, or already an id) in `language`."""
+        if _NEURAL_ID_RE.match(voice or ''):
+            # An explicit neural voice id (gender auto-assign or a manual
+            # character pick) is used as-is — the caller chose it on purpose.
+            return voice
+        selected_voice = EDGE_LANGUAGE_VOICES.get((language, voice))
+        if selected_voice is None and voice == 'Narrator Voice':
+            # Narrator falls back to the language's male voice.
+            selected_voice = EDGE_LANGUAGE_VOICES.get((language, 'Male Voice A'))
+        if selected_voice is None:
+            # Never synthesize with a mismatched language (e.g. Khmer text with
+            # an English voice): fall back to any voice for the target language.
+            selected_voice = next(
+                (neural for (lang, _), neural in EDGE_LANGUAGE_VOICES.items() if lang == language),
+                'en-US-DavisNeural',
+            )
+        return selected_voice
+
+    @staticmethod
+    async def _stream(text: str, voice: str, output: Path) -> list[tuple[int, int, str]]:
+        """Write the audio for `text` to `output`; returns the service's word timings.
+
+        Each timing is (offset ticks, duration ticks, word) counted from the first
+        byte of the audio, which is a constant-bitrate stream — so a time is also a
+        place in the file.
+        """
         import edge_tts
 
+        words: list[tuple[int, int, str]] = []
+        with output.open('wb') as audio:
+            async for chunk in edge_tts.Communicate(text, voice, boundary='WordBoundary').stream():
+                if chunk['type'] == 'audio':
+                    audio.write(chunk['data'])
+                elif chunk['type'] == 'WordBoundary':
+                    words.append((int(chunk['offset']), int(chunk['duration']), str(chunk['text'])))
+        return words
+
+    async def _request(self, text: str, voice: str, output: Path, *,
+                       word_boundaries: bool = False,
+                       on_rate_limited: Callable[[float], None] | None = None) -> list[tuple[int, int, str]]:
+        """Speak `text` into `output`. Returns the word timings when asked for.
+
+        A rate limit, a dropped connection or a stalled socket is retried on the
+        shared cooldown — every worker waits out the same pause — and raises
+        SpeechRateLimitedError once the retries are used up. Any other failure is
+        raised as it is, for the caller to judge.
+
+        `on_rate_limited`, when given, hears the length of every pause that starts
+        and 0.0 after a request finally goes through.
+        """
+        import edge_tts
+
+        for retry in range(EDGE_TRANSIENT_RETRIES + 1):
+            await edge_cooldown.wait()
+            # Stagger the workers so they do not all arrive at the service at once.
+            await asyncio.sleep(random.uniform(*EDGE_REQUEST_JITTER))
+            output.unlink(missing_ok=True)
+            try:
+                if word_boundaries:
+                    return await asyncio.wait_for(self._stream(text, voice, output), EDGE_REQUEST_TIMEOUT)
+                await asyncio.wait_for(edge_tts.Communicate(text, voice).save(str(output)), EDGE_REQUEST_TIMEOUT)
+                if on_rate_limited is not None:
+                    on_rate_limited(0.0)
+                return []
+            except UnspeakableTextError:
+                raise
+            except Exception as error:  # noqa: BLE001 - sorted into passing or not just below
+                reason = _edge_error_reason(error)
+                if reason is None:
+                    raise
+                if retry >= EDGE_TRANSIENT_RETRIES:
+                    raise SpeechRateLimitedError(
+                        f"Microsoft's Edge TTS service is not accepting requests from this "
+                        f'connection right now ({_edge_error_description(error, reason)}). Waited '
+                        f'{sum(EDGE_TRANSIENT_BACKOFF):.0f} s over {EDGE_TRANSIENT_RETRIES} retries. '
+                        'Pause for a minute and press Dub again to resume with the same voice.'
+                    ) from error
+                delay = edge_cooldown.extend(EDGE_TRANSIENT_BACKOFF[retry])
+                if on_rate_limited is not None:
+                    on_rate_limited(delay)
+        return []
+
+    async def synthesize(self, text: str, voice: str, output_path: str, language: str,
+                         *, on_rate_limited: Callable[[float], None] | None = None) -> dict:
         if not _text_speakable(text, language, voice):
             # The service deterministically answers NoAudioReceived for text with
             # nothing speakable in it (a leftover untranslated line, punctuation
             # only). Calling it anyway used to burn 3 retries + the alternate
             # voice and then blacklist the whole language for 10 minutes.
-            raise UnspeakableTextError(
-                f'This line has no characters a {language} voice can pronounce '
-                f'(“{_text_snippet(text)}”) — usually a line that was never translated. '
-                'Fix the line\'s translation (or delete it), then generate audio again.'
-            )
+            raise self._unspeakable(text, language)
 
-        if _NEURAL_ID_RE.match(voice or ''):
-            # An explicit neural voice id (gender auto-assign or a manual
-            # character pick) is used as-is — the caller chose it on purpose.
-            selected_voice = voice
-        else:
-            selected_voice = EDGE_LANGUAGE_VOICES.get((language, voice))
-            if selected_voice is None and voice == 'Narrator Voice':
-                # Narrator falls back to the language's male voice.
-                selected_voice = EDGE_LANGUAGE_VOICES.get((language, 'Male Voice A'))
-            if selected_voice is None:
-                # Never synthesize with a mismatched language (e.g. Khmer text with
-                # an English voice): fall back to any voice for the target language.
-                selected_voice = next(
-                    (neural for (lang, _), neural in EDGE_LANGUAGE_VOICES.items() if lang == language),
-                    'en-US-DavisNeural',
-                )
+        selected_voice = self._select_voice(voice, language)
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
         last_error: Exception | None = None
         for attempt in range(3):
             try:
-                output.unlink(missing_ok=True)
-                await edge_tts.Communicate(text, selected_voice).save(str(output))
+                await self._request(text, selected_voice, output, on_rate_limited=on_rate_limited)
                 break
-            except Exception as error:
+            except (UnspeakableTextError, SpeechRateLimitedError):
+                # Not a reason to try the same request again, and never a reason
+                # to switch voices: report it to the caller right away.
+                raise
+            except Exception as error:  # noqa: BLE001 - retried, then reported below
                 last_error = error
                 if attempt < 2:
                     await asyncio.sleep(1.0 * (attempt + 1))
@@ -2026,7 +2315,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
             # "No audio was received" can hit one voice while its sibling still
             # answers (different backend pools), so try the language's other voice
             # before declaring the whole language unavailable.
-            if last_error is not None and 'No audio' in str(last_error):
+            if last_error is not None and _edge_refused_audio(last_error):
                 alternate = next(
                     (neural for (lang, _label), neural in EDGE_LANGUAGE_VOICES.items()
                      if lang == language and neural != selected_voice),
@@ -2035,13 +2324,14 @@ class EdgeTTSProvider(TextToSpeechProvider):
                 if alternate:
                     tried.append(alternate)
                     try:
-                        output.unlink(missing_ok=True)
-                        await edge_tts.Communicate(text, alternate).save(str(output))
+                        await self._request(text, alternate, output, on_rate_limited=on_rate_limited)
                         selected_voice = alternate
                         last_error = None
-                    except Exception as error:
+                    except SpeechRateLimitedError:
+                        raise
+                    except Exception as error:  # noqa: BLE001 - reported below
                         last_error = error
-            if last_error is not None and 'No audio' in str(last_error):
+            if last_error is not None and _edge_refused_audio(last_error):
                 raise SpeechUnavailableError(
                     f'Edge TTS returned no audio for {language} (tried {", ".join(tried)}). '
                     'Microsoft\'s Edge voice service is currently not serving this '
@@ -2063,6 +2353,70 @@ class EdgeTTSProvider(TextToSpeechProvider):
             'output': output_path,
             'status': 'ok',
         }
+
+    async def synthesize_lines(self, lines: list[str], voice: str, output_paths: list[str],
+                               language: str, *,
+                               on_rate_limited: Callable[[float], None] | None = None) -> list[dict] | None:
+        """Speak consecutive lines in ONE request and cut the audio back into one clip per line.
+
+        A run of lines costs a fraction of the requests of speaking them one by
+        one, and the speech flows across the line breaks the way it was written.
+        The service reports when each word starts, so the cut between two lines is
+        made in the pause the speaker really left.
+
+        Returns one result per line (the shape `synthesize` returns), or None when
+        the lines cannot be cut apart reliably — the caller then speaks them one
+        by one instead. A clip with a word in the wrong line is never handed out.
+        """
+        if len(lines) != len(output_paths) or len(lines) < 2:
+            raise ValueError('synthesize_lines needs two or more lines and one output path per line')
+        for line in lines:
+            if not _text_speakable(line, language, voice):
+                raise self._unspeakable(line, language)
+        selected_voice = self._select_voice(voice, language)
+        if selected_voice in _VOICES_WITHOUT_WORD_TIMINGS:
+            return None
+
+        first = Path(output_paths[0])
+        first.parent.mkdir(parents=True, exist_ok=True)
+        whole = first.with_name(f'{first.stem}.group{first.suffix}')
+        try:
+            words = await self._request(' '.join(lines), selected_voice, whole,
+                                        word_boundaries=True, on_rate_limited=on_rate_limited)
+            if not words:
+                # This voice reports no word timings; asking again would cost a wasted request every time.
+                _VOICES_WITHOUT_WORD_TIMINGS.add(selected_voice)
+                return None
+            cuts = _line_split_seconds(words, lines)
+            if cuts is None:
+                # Text-specific, so it may pass — but a voice that keeps failing is stopped being asked.
+                streak = _unaligned_streak[selected_voice] = _unaligned_streak.get(selected_voice, 0) + 1
+                if streak >= _UNALIGNED_STREAK_LIMIT:
+                    _VOICES_WITHOUT_WORD_TIMINGS.add(selected_voice)
+                return None
+            _unaligned_streak.pop(selected_voice, None)
+            pieces = _cut_mp3(whole.read_bytes(), cuts)
+        finally:
+            whole.unlink(missing_ok=True)
+        if pieces is None or len(pieces) != len(lines):
+            return None
+        for piece, output_path in zip(pieces, output_paths):
+            Path(output_path).write_bytes(piece)
+            if not _audio_has_sound(output_path):
+                for path in output_paths:
+                    Path(path).unlink(missing_ok=True)
+                return None
+        return [
+            {'provider': 'Edge TTS', 'voice': selected_voice, 'text': line, 'output': output_path, 'status': 'ok'}
+            for line, output_path in zip(lines, output_paths)
+        ]
+
+
+def reset_edge_request_state() -> None:
+    """Forget the shared cooldown and the voices marked as lacking word timings (tests)."""
+    edge_cooldown.reset()
+    _VOICES_WITHOUT_WORD_TIMINGS.clear()
+    _unaligned_streak.clear()
 
 
 # ---------------------------------------------------------------------------

@@ -42,6 +42,15 @@ class WorkflowProgress(BaseModel):
     progress: int
     message: str
     engine: str | None = None
+    # Dub progress in lines, so the UI can show a real count instead of a bar:
+    # lines finished, lines in the run, and how many of the finished ones were
+    # served from saved audio (previous run or clip cache) rather than synthesized.
+    completed_segments: int | None = None
+    total_segments: int | None = None
+    cached_segments: int | None = None
+    # True while the voice engine asked for a pause (rate limit) and the dub is
+    # backing off. It clears by itself when requests are accepted again.
+    rate_limited: bool | None = None
 
 
 class ProcessingRequest(BaseModel):
@@ -98,6 +107,13 @@ class ProcessingRequest(BaseModel):
     openai_acting: bool = False          # use the OpenAI API for acting analysis
     openai_review: bool = False          # OpenAI quality pass over translations
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    # Dub: speak consecutive lines of the same speaker as one request (fewer,
+    # steadier voice-engine calls). The audio is cut back into one clip per line.
+    merge_lines: bool = True
+    # Dub: when Edge TTS stays rate-limited after all its retries, move on to
+    # another voice engine. Off by default — switching engines halfway through a
+    # video changes the sound of every later line without the user asking for it.
+    allow_tts_fallback: bool = False
     # Timeline editing: update a segment's text/translation/timing, or split it.
     # Video cutting: cut_mode 'remove' deletes [start, end] from the video,
     # 'keep' keeps only [start, end]. Segments/dubs shift to match.
