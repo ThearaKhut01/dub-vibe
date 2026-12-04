@@ -17,7 +17,7 @@ DubVibe is a local-first AI video dubbing studio for Windows. It combines a dark
 
 ## Quick start (development)
 
-Requirements: Node.js, Python 3.10, and FFmpeg/FFprobe on `PATH`. Translation and Edge TTS need internet; Faster-Whisper downloads its model on first transcription.
+Requirements: Node.js, Python 3.12 (`py -3.12`), and FFmpeg/FFprobe on `PATH`. Translation and Edge TTS need internet; Faster-Whisper downloads its model on first transcription.
 
 1. Install dependencies:
    `npm install` and `npm --prefix frontend install`
@@ -34,6 +34,30 @@ npm.cmd run backend
 # Terminal 2
 cd C:\dub-vibe
 npm.cmd run frontend
+
+## Dev pre-flight check (2026-12-04)
+
+Ran a readiness check for `npm run dev` on this machine (checkout: `D:\dub-vibe`) before starting it, then fixed the failures. **Verdict: ready** — open a new terminal, run `npm.cmd run dev`, and the backend boots on port 8001 before Vite starts on 5173.
+
+| Check | Result | Detail |
+| --- | --- | --- |
+| Node.js | OK | `v26.14.0` |
+| npm | OK (with a caveat) | `11.21.3` via `npm.cmd`. In PowerShell, plain `npm` is blocked by the execution policy (`npm.ps1 cannot be loaded`) — use `npm.cmd`, or allow scripts for the current process. |
+| Frontend / root deps | OK (fixed 2026-12-04) | `node_modules` was present, but `frontend\node_modules\@esbuild\win32-x64` was missing its native `esbuild.exe`, so Vite could not load `vite.config.ts`. Reinstalled with `npm ci --prefix frontend`; esbuild 0.21.5 now resolves. |
+| Python launcher | OK (fixed 2026-12-04) | `py -3.10` was unavailable; only Python **3.12.10** is installed. `setup:backend` now uses `py -3.12`, which is verified working. |
+| `.venv` interpreter | OK (fixed 2026-12-04) | All 319 packages were intact (FastAPI, uvicorn, torch 2.14.1+cu126, faster-whisper, demucs, playwright, llama-cpp, …), but `python.exe`/`pythonw.exe` were missing from `.venv\Scripts` and `pyvenv.cfg` pointed at a stale path from another user profile. Restored both executables from the Python 3.12 install and corrected `pyvenv.cfg`. Verified: imports resolve and `GET /health` returns 200. |
+| FFmpeg / FFprobe | OK (fixed 2026-12-04) | Installed via `winget install --id BtbN.FFmpeg.GPL.8.1 -e` (version 8.1.3, static GPL build). The `bin` folder was added to the user `PATH` and `shutil.which` finds both binaries. **Open a new terminal** to pick up the `PATH` change. |
+| Vite proxy / health gate | OK | `frontend\vite.config.ts` proxies `/api` and `/ws` to `localhost:8001`; `scripts\dev-with-backend.mjs` waits for `GET /health` (returns `{"status":"ok","service":"dubvibe-api"}`) up to 90 s, then starts Vite **anyway** if the backend never answers. |
+
+**Verified after the fixes (end-to-end):** started `npm.cmd run dev` in a fresh shell, confirmed `GET http://127.0.0.1:8001/health` → `{"status":"ok","service":"dubvibe-api"}` and `GET http://127.0.0.1:5173/` → HTTP 200, then stopped the processes. The health gate passed immediately (no 90 s timeout), and no orphan processes remained. `shutil.which` also finds both FFmpeg binaries.
+
+**To run dev on this machine:**
+
+1. Open a **new** terminal (so the updated `PATH` is visible).
+2. From `D:\dub-vibe`, run `npm.cmd run dev` — plain `npm` is blocked by the PowerShell execution policy; alternatively set `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first.
+3. Open http://localhost:5173 (API docs at http://localhost:8001/docs).
+
+The path examples elsewhere in this README use `C:\dub-vibe`; substitute `D:\dub-vibe` on this machine.
 
 ## Building the Windows app
 
