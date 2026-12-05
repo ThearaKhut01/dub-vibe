@@ -58,7 +58,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, StreamingResponse
 from urllib.parse import quote
 
-from backend.app.chunking import SmartChunkEngine, format_timestamp, split_subtitle_cues
+from backend.app.chunking import SmartChunkEngine, format_timestamp, merge_split_sentences, split_subtitle_cues
 from backend.app import acting, api_events, api_keys, chrome_profiles, cuda_pack, export_design, gemini_web, model_manager, online_providers, speaker_diarization, translation_memory, tts_service, voxcpm_local
 from backend.app import segment_tts
 from backend.app import ocr_subs
@@ -1191,6 +1191,26 @@ def _drop_stale_dub_audio(project: dict[str, Any], segment_id: str | None = None
     ]
 
 
+def _merge_project_sentences(project: dict[str, Any]) -> int:
+    """Rejoin sentences Whisper split across segments; returns how many were absorbed.
+
+    Runs on the project's own segment list so the timeline, translation, and dub all
+    read the same complete sentences. Audio cut for a half-sentence cannot speak the
+    whole one, so clips whose line changed are dropped (unchanged lines keep theirs).
+    """
+    segments = project.get('segments', [])
+    before = len(segments)
+    merged = merge_split_sentences(segments)
+    if len(merged) == before:
+        return 0
+    project['segments'] = merged
+    # Structural edit: keep per-id audio only where the line still says the same thing.
+    project['audio_segments'] = segment_tts.keep_audio_by_id(
+        project.get('audio_segments', []), merged,
+    )
+    return before - len(merged)
+
+
 @app.patch('/api/projects/{project_id}/segments/{segment_id}')
 async def update_segment(project_id: str, segment_id: str, payload: SegmentUpdate) -> dict[str, Any]:
     """Edit a segment's text, translation, or timing.
@@ -1295,6 +1315,24 @@ async def merge_segment_next(project_id: str, segment_id: str) -> dict[str, Any]
     project['audio_segments'] = segment_tts.keep_audio_by_id(project.get('audio_segments', []), project['segments'])  # structural edit: keep unchanged clips
     persist_project(project_id)
     return {'status': 'ok', 'segment': merged}
+
+
+@app.post('/api/projects/{project_id}/segments/merge-sentences')
+async def merge_sentences(project_id: str) -> dict[str, Any]:
+    """Rejoin sentences Whisper split across segments, for a project already transcribed.
+
+    The one-click repair for an existing project: the halves become one timeline block
+    ("01:54.70 -> 02:01.02") that is translated, spoken, and regenerated as one sentence.
+    """
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    if not project.get('segments'):
+        raise HTTPException(status_code=409, detail='Transcribe the imported video first')
+    merged = _merge_project_sentences(project)
+    if merged:
+        persist_project(project_id)
+    return {'status': 'ok', 'merged': merged, 'segments': project['segments']}
 
 
 @app.delete('/api/projects/{project_id}/segments/{segment_id}')
@@ -2796,6 +2834,14 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
     # A cancel that lands before the first segment yields returns an empty
     # list — keep an existing transcript instead of wiping it.
     cancelled = bool(result.get('cancelled'))
+    # Whisper cuts at a voice-activity boundary, not at the end of a sentence: the
+    # saved timeline is rejoined here, before translation reads it, so a half-line
+    # and its 1–2 s tail are translated and dubbed as the one sentence they are.
+    merged_lines = 0
+    if payload.merge_sentences and result['segments']:
+        before = len(result['segments'])
+        result['segments'] = merge_split_sentences(result['segments'])
+        merged_lines = before - len(result['segments'])
     if not (cancelled and not result['segments']):
         project['segments'] = result['segments']
         project['source_language'] = result['language']
@@ -2804,8 +2850,11 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
         final_message = f'Transcription cancelled — {len(result["segments"])} segments kept.'
     else:
         final_message = f"Found {len(result['segments'])} speech segments."
+    if merged_lines:
+        final_message += f' {merged_lines} split sentence(s) rejoined.'
     await emit_progress(payload.project_id, 'Transcribing', 58, final_message)
     update_project(payload.project_id, status='Ready', progress=58)
+    result['merged_lines'] = merged_lines
     return {'project_id': payload.project_id, 'status': 'ok', 'cancelled': cancelled, 'result': result}
 
 
@@ -3236,6 +3285,23 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         from . import voxcpm_local
         if not voxcpm_local.supports_language(_resolve_lang_code(payload.target_language)):
             raise HTTPException(status_code=409, detail=f'VoxCPM2 only speaks English here, so it cannot dub {payload.target_language}. Choose another voice engine or an English target.')
+
+    # A project transcribed before sentence merging existed (or translated line by
+    # line) still holds half-sentences. Rejoin them here, with the same rule the
+    # transcription uses, so this Dub speaks "…giving him an ominous aura." as one
+    # sentence instead of stopping to fit a 2-word tail. Cloned voices are spoken
+    # line by line from per-line references, so their timeline is left alone.
+    merged_lines = 0
+    if payload.merge_lines and payload.tts_provider != 'voxcpm_clone':
+        merged_lines = _merge_project_sentences(project)
+        if merged_lines:
+            segments = project['segments']
+            persist_project(payload.project_id)
+            await emit_progress(
+                payload.project_id, 'Generating Voice', 70,
+                f'Rejoined {merged_lines} sentence(s) that Whisper had split. '
+                'Synthesizing dubbed audio...',
+            )
 
     await emit_progress(payload.project_id, 'Generating Voice', 70, 'Assigning voices and synthesizing dubbed audio...')
     update_project(payload.project_id, status='Processing', progress=70)
@@ -3678,6 +3744,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                 'voice': audio_segments[0]['voice'] if audio_segments else payload.voice,
                 'segments': audio_segments,
                 'subtitle_vtt': chunk_engine.build_vtt(vtt_segments),
+                'merged_lines': merged_lines,
+                **({'timeline': segments} if merged_lines else {}),
             },
         }
 
@@ -3755,6 +3823,10 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         'voice': audio_segments[0]['voice'] if audio_segments else payload.voice,
         'segments': audio_segments,
         'subtitle_vtt': chunk_engine.build_vtt(vtt_segments),
+        # How many split sentences this run rejoined, and the timeline it left
+        # behind, so the editor shows one block per sentence instead of the halves.
+        'merged_lines': merged_lines,
+        **({'timeline': segments} if merged_lines else {}),
     }
 
     await emit_progress(payload.project_id, 'Generating Voice', 96, 'Dubbed waveform synced with the original timeline.')

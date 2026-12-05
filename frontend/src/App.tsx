@@ -196,6 +196,7 @@ function App() {
     updateSegment,
     splitSegment,
     mergeSegmentWithNext,
+    mergeSplitSentences,
     deleteSegment,
     providerKeys,
     customApi,
@@ -335,6 +336,23 @@ function App() {
       setEditingSegmentId(null);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not merge the segments.');
+    }
+  };
+
+  // Whisper splits one sentence across two blocks ("…giving him an" + "ominous aura.");
+  // this rejoins them for a project that was transcribed before that rule existed.
+  const handleMergeSplitSentences = async () => {
+    if (!project.id) return;
+    setBusy(true);
+    try {
+      const merged = await mergeSplitSentences(project.id);
+      setNotice(merged > 0
+        ? `${merged} split sentence${merged === 1 ? '' : 's'} rejoined. Press Dub to regenerate the audio.`
+        : 'No split sentences to rejoin.');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not rejoin the split sentences.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -2313,6 +2331,7 @@ function App() {
                 isRefreshing={isRefreshing}
                 onFixOverlaps={handleFixOverlaps}
                 fixOverlapsState={fixOverlapsState}
+                onMergeSentences={() => void handleMergeSplitSentences()}
                 onCutRange={handleCutRange}
                 cutBusy={cutBusy}
                 targetLanguage={targetLanguage}

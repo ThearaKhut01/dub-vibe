@@ -107,6 +107,10 @@ class ProcessingRequest(BaseModel):
     openai_acting: bool = False          # use the OpenAI API for acting analysis
     openai_review: bool = False          # OpenAI quality pass over translations
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    # Transcription: rejoin the sentences Whisper cut in half at a voice-activity
+    # boundary ("...giving him an" + "ominous aura."), so translation and dubbing
+    # see complete sentences and the timeline shows one block per sentence.
+    merge_sentences: bool = True
     # Dub: speak consecutive lines of the same speaker as one request (fewer,
     # steadier voice-engine calls). The audio is cut back into one clip per line.
     merge_lines: bool = True

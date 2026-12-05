@@ -10,6 +10,7 @@ import {
   Lock,
   Magnet,
   Maximize2,
+  Merge,
   Mic,
   Pause,
   Play,
@@ -89,6 +90,8 @@ interface TimelineEditorProps {
   isRefreshing: boolean;
   onFixOverlaps: () => void;
   fixOverlapsState: 'idle' | 'analyzing' | 'preview' | 'applying';
+  /** Rejoin sentences Whisper split across two segments (one block per sentence). */
+  onMergeSentences: () => void;
   onCutRange: (range: { start: number; end: number }, cutMode: 'remove' | 'keep') => Promise<boolean>;
   cutBusy: boolean;
   targetLanguage: string;
@@ -226,6 +229,7 @@ export function TimelineEditor({
   isRefreshing,
   onFixOverlaps,
   fixOverlapsState,
+  onMergeSentences,
   onCutRange,
   cutBusy,
   targetLanguage,
@@ -1049,6 +1053,18 @@ export function TimelineEditor({
             <RefreshCw size={12} className={isRefreshing ? 'animate-spin-fast text-sky-400' : ''} />
             <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
           </button>
+
+          {segments.length > 0 && (
+            <button
+              onClick={onMergeSentences}
+              disabled={busy}
+              title="Rejoin sentences Whisper split across two blocks (“…giving him an” + “ominous aura.”), so each sentence is one block, spoken once"
+              className="flex items-center gap-1.5 rounded-md border border-white/[0.06] bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
+            >
+              <Merge size={12} />
+              <span>Merge split sentences</span>
+            </button>
+          )}
 
           {dubSegments.length > 0 && (
             <button

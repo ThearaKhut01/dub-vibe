@@ -36,6 +36,7 @@ REQUIRED = {
     ('POST', '/api/process/export'),
     ('POST', '/api/projects/{project_id}/segments/{segment_id}/tts'),
     ('POST', '/api/projects/{project_id}/segments'),
+    ('POST', '/api/projects/{project_id}/segments/merge-sentences'),
     ('GET', '/api/projects/{project_id}/segments/{segment_id}/audio'),
     ('GET', '/api/projects/{project_id}/segment-timing'),
     ('POST', '/api/projects/{project_id}/fix-overlaps'),

@@ -122,8 +122,10 @@ def test_merging_can_be_switched_off(dub):
 
 
 def test_a_line_with_nothing_speakable_is_never_merged_and_is_still_reported(dub):
-    _install('unspeakable', [(0, 1, 'Speaker 1', 'សួស្តី'), (1, 2, 'Speaker 1', '千年前'),
-                             (2, 3, 'Speaker 1', 'អរគុណ'), (3, 4, 'Speaker 1', 'សូមអរគុណ')])
+    # Each line ends its sentence (the Khmer `។` / the Chinese `。`), so the sentence
+    # merger leaves them as four separate lines for this test to speak one by one.
+    _install('unspeakable', [(0, 1, 'Speaker 1', 'សួស្តី។'), (1, 2, 'Speaker 1', '千年前。'),
+                             (2, 3, 'Speaker 1', 'អរគុណ។'), (3, 4, 'Speaker 1', 'សូមអរគុណ។')])
 
     with pytest.raises(HTTPException) as caught:
         _run('unspeakable')
@@ -131,7 +133,7 @@ def test_a_line_with_nothing_speakable_is_never_merged_and_is_still_reported(dub
     assert caught.value.status_code == 422
     assert 'line 2' in caught.value.detail and '3 finished line(s) are kept' in caught.value.detail
     # The bad line is on its own, and so is the line after it: nothing joins it.
-    assert dub.requests == [['សួស្តី'], ['千年前'], ['អរគុណ', 'សូមអរគុណ']]
+    assert dub.requests == [['សួស្តី។'], ['千年前。'], ['អរគុណ។', 'សូមអរគុណ។']]
     assert [entry['id'] for entry in main.projects['unspeakable']['audio_segments']] == ['s1', 's3', 's4']
 
 

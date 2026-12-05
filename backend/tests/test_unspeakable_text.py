@@ -144,6 +144,11 @@ def test_speech_unavailable_still_blacklists(monkeypatch, tmp_path):
 
 
 def _install_project(pid: str, translations: list[str]) -> None:
+    """Lines that each end their sentence (the Khmer `។`), so none is merged into the next.
+
+    A line without a sentence stop and no pause before the next one is rejoined by the
+    sentence merger (test_sentence_merge.py); these tests are about single lines.
+    """
     from backend.app import main
 
     main.projects[pid] = {
@@ -174,7 +179,7 @@ def test_dub_run_skips_an_unspeakable_line_and_finishes_the_rest(monkeypatch, tm
 
     monkeypatch.setattr(main.tts_service, 'synthesize_line_async', fake_synthesize_line)
     pid = 'unspeakable-dub'
-    _install_project(pid, ['សួស្តី', '千年前', 'អរគុណ'])
+    _install_project(pid, ['សួស្តី។', '千年前。', 'អរគុណ។'])
     try:
         response = TestClient(main.app).post(
             '/api/process/tts',

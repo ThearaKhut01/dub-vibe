@@ -109,10 +109,12 @@ def test_dub_run_uses_detected_genders_for_mixed(tmp_path, monkeypatch):
         'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': 'movie.mp4',
         'duration': '00:00:10', 'target_language': 'Khmer',
         'segments': [
+            # Each line ends its sentence: the merger must not join them (this test is
+            # about two different speakers, test_sentence_merge.py about rejoining).
             {'id': 's1', 'start': 0.0, 'end': 2.0, 'speaker': 'Speaker 1',
-             'text': 'x', 'translation': 'សួស្តី'},
+             'text': 'x', 'translation': 'សួស្តី។'},
             {'id': 's2', 'start': 2.0, 'end': 4.0, 'speaker': 'Speaker 2',
-             'text': 'x', 'translation': 'អរគុណ'},
+             'text': 'x', 'translation': 'អរគុណ។'},
         ],
         'audio_segments': [],
     }

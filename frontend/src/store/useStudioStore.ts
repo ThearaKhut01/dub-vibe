@@ -112,6 +112,12 @@ interface StudioState {
   updateSegment: (projectId: string, segmentId: string, patch: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female' }) => Promise<void>;
   splitSegment: (projectId: string, segmentId: string, at: number) => Promise<void>;
   mergeSegmentWithNext: (projectId: string, segmentId: string) => Promise<void>;
+  /**
+   * Rejoin the sentences Whisper split across segments ("…giving him an" +
+   * "ominous aura."), so each sentence is one block, translated and dubbed once.
+   * Returns how many segments were absorbed.
+   */
+  mergeSplitSentences: (projectId: string) => Promise<number>;
   deleteSegment: (projectId: string, segmentId: string) => Promise<void>;
   createSegment: (projectId: string, timing: { start: number; end: number }) => Promise<void>;
   refreshVoiceConfig: () => Promise<void>;
@@ -918,6 +924,44 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     });
     get().appendLog('Segments merged. Re-dub to regenerate the audio.', 'success');
   },
+  mergeSplitSentences: async (projectId) => {
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/segments/merge-sentences`, {
+      method: 'POST',
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to rejoin split sentences (HTTP ${response.status})`);
+    }
+    const payload = await response.json() as { merged?: number; segments?: Array<Record<string, any>> };
+    const merged = Number(payload.merged ?? 0);
+    if (!merged) {
+      get().appendLog('No split sentences to rejoin.');
+      return 0;
+    }
+    // The backend's timeline is the one that counts: rebuild the transcript from it so
+    // the editor shows one block per sentence, and drop the dub track — a clip cut for
+    // a half-sentence cannot speak the whole one.
+    const segments = Array.isArray(payload.segments) ? payload.segments : [];
+    set((state) => ({
+      transcript: segments.map((segment, index) => ({
+        id: String(segment.id ?? `segment-${index + 1}`),
+        speaker: String(segment.speaker ?? `Speaker ${index + 1}`),
+        start: Number(segment.start ?? 0),
+        end: Number(segment.end ?? 0),
+        text: String(segment.text ?? ''),
+        translation: String(segment.translation ?? ''),
+        voice: String(segment.voice ?? (index % 2 === 0 ? 'Male Voice A' : 'Female Voice B')),
+        color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
+        gender: genderOf(segment.gender),
+      })),
+      dubAudioSegments: [],
+    }));
+    get().appendLog(
+      `${merged} split sentence${merged === 1 ? '' : 's'} rejoined. Re-dub to regenerate the audio.`,
+      'success',
+    );
+    return merged;
+  },
   deleteSegment: async (projectId, segmentId) => {
     const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/segments/${segmentId}`, { method: 'DELETE' });
     if (!response.ok) {
@@ -1342,7 +1386,21 @@ export const useStudioStore = create<StudioState>((set, get) => ({
                 translation: byId.get(String(segment.id)) ?? segment.translation,
               }));
             })()
-            : workflow === 'tts' && Array.isArray(payload.result?.segments)
+            : workflow === 'tts' && Array.isArray(payload.result?.timeline)
+              // The dub rejoined sentences Whisper had split: the timeline it reports is
+              // the one the audio was made from, so the editor shows those blocks.
+              ? (payload.result.timeline as Array<Record<string, any>>).map((segment, index) => ({
+                id: String(segment.id ?? `segment-${index + 1}`),
+                speaker: String(segment.speaker ?? `Speaker ${index + 1}`),
+                start: Number(segment.start ?? 0),
+                end: Number(segment.end ?? 0),
+                text: String(segment.text ?? ''),
+                translation: String(segment.translation ?? ''),
+                voice: String(segment.voice ?? options?.voice ?? 'Male Voice A'),
+                color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
+                gender: genderOf(segment.gender),
+              }))
+              : workflow === 'tts' && Array.isArray(payload.result?.segments)
               // The dub detected each line's speaker gender: write it back so the
               // Dubbing Track's Male/Female buttons auto-select the detection.
               ? (() => {
