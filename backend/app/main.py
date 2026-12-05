@@ -11,6 +11,7 @@ import sqlite3
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -77,6 +78,8 @@ from backend.app.providers import (
     get_storage_dir,
     split_translation_batches,
     _text_snippet,
+    _text_speakable,
+    SpeechRateLimitedError,
     UnspeakableTextError,
 )
 
@@ -107,7 +110,16 @@ PROJECT_DB = DATA_ROOT / 'projects.sqlite3'
 projects: dict[str, dict[str, Any]] = {}
 active_connections: list[WebSocket] = []
 _transcribe_cancelled: set[str] = set()
+_tts_cancelled: set[str] = set()
 chunk_engine = SmartChunkEngine()
+
+# Dub (voice generation). Lines are spoken by a small pool of workers at once —
+# each one is a voice-engine request — and the project file, one large JSON
+# document for a long film, is only rewritten every so often while they run.
+TTS_CONCURRENCY = 3
+TTS_SAVE_EVERY_LINES = 50
+TTS_SAVE_MIN_INTERVAL = 5.0
+TTS_PROGRESS_EVERY_LINES = 5
 
 
 def persist_project(project_id: str) -> None:
@@ -215,8 +227,20 @@ def update_project(project_id: str, **updates: Any) -> ProjectSummary | None:
     return ProjectSummary(**project)
 
 
-async def emit_progress(project_id: str, stage: str, progress: int, message: str, engine: str | None = None) -> None:
+async def emit_progress(project_id: str, stage: str, progress: int, message: str, engine: str | None = None,
+                        completed_segments: int | None = None, total_segments: int | None = None,
+                        cached_segments: int | None = None, rate_limited: bool | None = None) -> None:
+    """Send one progress frame to every open /ws connection.
+
+    The four optional counts describe a dub in lines (finished, total, served from
+    saved audio) and whether the voice engine currently has the dub waiting. They
+    are only put on the wire when given, so every other frame is unchanged.
+    """
     payload = WorkflowProgress(project_id=project_id, stage=stage, progress=progress, message=message, engine=engine).model_dump()
+    for field, value in (('completed_segments', completed_segments), ('total_segments', total_segments),
+                         ('cached_segments', cached_segments), ('rate_limited', rate_limited)):
+        if value is not None:
+            payload[field] = value
     for connection in list(active_connections):
         try:
             await connection.send_json(payload)
@@ -373,6 +397,9 @@ async def cut_project_video(project_id: str, payload: ProcessingRequest) -> dict
     minutes = int(new_duration // 60 % 60)
     seconds = int(new_duration % 60)
     project['duration'] = f'{hours:02d}:{minutes:02d}:{seconds:02d}'
+    # The display string is whole seconds; the exact length is what the dub's
+    # timing is clamped to.
+    project['duration_seconds'] = round(new_duration, 3)
     project['video_path'] = None
     persist_project(project_id)
 
@@ -1351,9 +1378,14 @@ async def generate_segment_audio(project_id: str, segment_id: str, payload: dict
 
     slot_seconds = float(segment['end']) - float(segment['start'])
     # Compress an overrunning line into its cue (pitch kept) and record what happened.
+    # The voice service measured the clip when it trimmed it; reuse that figure.
+    measured_length = entry.pop('clip_seconds', None)
+    if entry.get('trimmed') is False:
+        entry.pop('trimmed', None)
     entry['fit'] = await run_in_threadpool(
         segment_tts.fit_clip_to_slot, entry['path'], slot_seconds,
         ffmpeg=find_media_tool('ffmpeg'), ffprobe=find_media_tool('ffprobe'),
+        clip_seconds=measured_length,
     )
     audio = [item for item in project.get('audio_segments', []) if str(item.get('id')) != str(segment_id)]
     audio.append({key: value for key, value in entry.items() if key != 'previous_path'})
@@ -2134,12 +2166,16 @@ async def upload_project_media(project_id: str, file: UploadFile = File(...)) ->
                 text=True,
             )
             probe_data = json.loads(probe.stdout)
-            duration = int(float(probe_data.get('format', {}).get('duration', 0)))
+            exact_duration = float(probe_data.get('format', {}).get('duration', 0))
+            duration = int(exact_duration)
             metadata['duration'] = f'{duration // 3600:02}:{duration // 60 % 60:02}:{duration % 60:02}'
             video_stream = next((stream for stream in probe_data.get('streams', []) if stream.get('width') and stream.get('height')), None)
             if video_stream:
                 metadata['resolution'] = f"{video_stream['width']}x{video_stream['height']}"
             project['duration'] = metadata['duration']
+            # The display string is whole seconds; the exact length is what the
+            # dub's timing is clamped to.
+            project['duration_seconds'] = round(exact_duration, 3)
             project['media_resolution'] = metadata['resolution']
             project['media_size'] = destination.stat().st_size
         except (OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
@@ -2725,12 +2761,7 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
                 'status': 'ok',
             }
         else:
-            duration_seconds = 0.0
-            try:
-                hours, minutes, seconds = (int(part) for part in str(project.get('duration') or '').split(':'))
-                duration_seconds = hours * 3600 + minutes * 60 + seconds
-            except ValueError:
-                duration_seconds = 0.0
+            duration_seconds = _media_duration_seconds(project) or 0.0
 
             def report_transcribe_progress(count: int, audio_end: float) -> None:
                 if duration_seconds > 0:
@@ -3183,6 +3214,13 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
     }
 
 
+@app.post('/api/process/tts/cancel')
+async def cancel_tts(payload: ProcessingRequest) -> dict[str, str]:
+    """Ask the running dub to stop; the lines finished so far are kept."""
+    _tts_cancelled.add(payload.project_id)
+    return {'status': 'cancelling', 'project_id': payload.project_id}
+
+
 @app.post('/api/process/tts')
 async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     project = projects.get(payload.project_id)
@@ -3204,6 +3242,9 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     # An explicit Dub run re-probes every engine, so a recovered voice service is
     # used immediately instead of inheriting an earlier run's short-circuit.
     tts_service.reset_unavailable()
+
+    _tts_cancelled.discard(payload.project_id)
+    should_cancel = lambda: payload.project_id in _tts_cancelled  # noqa: E731
 
     audio_dir = DATA_ROOT / payload.project_id / 'dub'
     audio_dir.mkdir(parents=True, exist_ok=True)
@@ -3256,32 +3297,52 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         )
         if not clone_references:
             raise HTTPException(status_code=409, detail='Could not cut a voice reference from the source audio.')
+
     # Resume support: audio files generated by an earlier (failed or partial)
     # run are reused, so re-running Dub continues instead of starting over.
     previous_by_id = {str(item.get('id')): item for item in project.get('audio_segments', [])}
-    audio_segments: list[dict[str, Any]] = []
-    reused = 0
-    # Lines skipped because their text has nothing speakable in it (leftover
-    # untranslated source, punctuation only). Reported after the loop.
-    unspeakable: list[dict[str, Any]] = []
-    try:
-        for index, segment in enumerate(segments):
-            previous = previous_by_id.get(str(segment['id']))
-            output_path = audio_dir / f'{index + 1:04d}.mp3'
-            # The voice this line would get in the current run. Reused audio is
-            # only valid when it was synthesized with the SAME voice — changing
-            # the voice (e.g. switching to 'mixed' or a new character voice)
-            # must re-synthesize, not silently keep the old recording.
-            char_name = str(segment.get('speaker') or 'Speaker 1')
-            profile = characters.get(char_name) or {}
-            expected_voice = profile.get('voice') or (mixed_labels[index] if mixed_labels is not None else payload.voice)
-            stored_voice = str(previous.get('voice') or '') if previous else ''
+    # The voice each line gets in the current run. Reused audio is only valid
+    # when it was synthesized with the SAME voice — changing the voice (e.g.
+    # switching to 'mixed' or a new character voice) must re-synthesize, not
+    # silently keep the old recording.
+    def voice_of(index: int) -> str:
+        profile = characters.get(str(segments[index].get('speaker') or 'Speaker 1')) or {}
+        return profile.get('voice') or (mixed_labels[index] if mixed_labels is not None else payload.voice)
+
+    # Consecutive lines of one speaker, said without a real pause between them,
+    # are spoken as one request (see segment_tts.group_lines_for_tts) and come
+    # back as one clip per line. A line with nothing speakable in it stays on
+    # its own, so it is still reported on its own. Cloned voices are always
+    # spoken line by line.
+    merge = payload.merge_lines and clone_references is None
+    groups = (
+        segment_tts.group_lines_for_tts(
+            segments, voice_of,
+            can_merge=lambda index: _text_speakable(
+                segments[index]['translation'], payload.target_language, voice_of(index)),
+        ) if merge else [[index] for index in range(total_segments)]
+    )
+
+    # One job per group, in timeline order. A group whose lines all have usable
+    # audio from an earlier run is reused as it is; the others are spoken.
+    jobs: list[dict[str, Any]] = []
+    for group in groups:
+        char_name = str(segments[group[0]].get('speaker') or 'Speaker 1')
+        if clone_references is not None:
+            from . import voxcpm_dub
+
             # Clone lines are stored as 'voxcpm_clone:<speaker>', so they match only the same speaker.
-            clone_voice = f"{voxcpm_dub.CLONE_ENGINE}:{char_name}" if clone_references is not None else None
-            voice_matches = (stored_voice == clone_voice) if clone_references is not None else (
-                stored_voice == expected_voice or stored_voice.endswith(f":{expected_voice}"))
+            expected_voice = f"{voxcpm_dub.CLONE_ENGINE}:{char_name}"
+        else:
+            expected_voice = voice_of(group[0])
+        reusable: list[dict[str, Any]] = []
+        for index in group:
+            segment = segments[index]
+            previous = previous_by_id.get(str(segment['id']))
+            stored_voice = str(previous.get('voice') or '') if previous else ''
+            voice_matches = stored_voice == expected_voice or stored_voice.endswith(f":{expected_voice}")
             if previous and Path(str(previous.get('path') or '')).is_file() and voice_matches:
-                audio_segments.append({
+                reusable.append({
                     'id': segment['id'],
                     'start': segment['start'],
                     'end': segment['end'],
@@ -3292,18 +3353,186 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                     'path': previous['path'],
                     'fit': previous.get('fit'),
                 })
-                reused += 1
-            elif clone_references is not None:
-                # VoxCPM clone engine: speak the line in the speaker's own voice. Never
-                # falls back to another engine, so the cloned voice can't silently change.
+        jobs.append({
+            'indexes': group,
+            'character': char_name,
+            'reused': reusable if len(reusable) == len(group) else None,
+            'entries': None,    # one audio entry per line, once spoken
+            'lengths': [],      # each clip's length in seconds when known (None = not measured)
+            'cached': 0,        # lines served from the saved clips rather than requested
+        })
+    reused_total = sum(len(job['reused']) for job in jobs if job['reused'] is not None)
+    # Lines skipped because their text has nothing speakable in it (leftover
+    # untranslated source, punctuation only). Reported after the run.
+    unspeakable: list[dict[str, Any]] = []
+
+    # Counters shared by the workers. They only change between awaits on this
+    # event loop, so no locking is needed.
+    spoken = 0            # lines spoken (or skipped) in this run
+    unsaved = 0           # finished lines not yet written to the project file
+    cached = 0            # spoken lines that came from the saved clips
+    last_save = time.monotonic()
+    last_start = 0.0
+    emitted_at = 0.0
+    emitted_lines = reused_total
+    rate_limited = False
+
+    def completed_lines() -> int:
+        return reused_total + spoken
+
+    def collect() -> list[dict[str, Any]]:
+        """Every audio entry finished so far, in timeline order."""
+        audio: list[dict[str, Any]] = []
+        for job in jobs:
+            entries = job['reused'] if job['reused'] is not None else job['entries']
+            if entries:
+                audio.extend(entries)
+        return audio
+
+    async def persist(force: bool) -> None:
+        """Write the finished lines to the project file.
+
+        Throttled while the dub runs — a long film is one large JSON document —
+        to every TTS_SAVE_EVERY_LINES finished lines and never more often than
+        TTS_SAVE_MIN_INTERVAL. Forced at the end, on a failure and on a cancel.
+        Lines lost to a crash in between are re-served from the saved clips.
+        """
+        nonlocal unsaved, last_save
+        if not force and (unsaved < TTS_SAVE_EVERY_LINES
+                          or time.monotonic() - last_save < TTS_SAVE_MIN_INTERVAL):
+            return
+        unsaved = 0
+        last_save = time.monotonic()
+        project['audio_segments'] = collect()
+        await run_in_threadpool(persist_project, payload.project_id)
+
+    async def announce(message: str | None = None, progress: int | None = None) -> None:
+        nonlocal emitted_at, emitted_lines
+        emitted_at = time.monotonic()
+        emitted_lines = completed_lines()
+        if message is None:
+            message = (f'Synthesizing segment {completed_lines()} of {total_segments}'
+                       f'{part_label_for(last_start)}...')
+        await emit_progress(
+            payload.project_id, 'Generating Voice',
+            progress if progress is not None else 70 + int(24 * completed_lines() / total_segments),
+            message,
+            completed_segments=completed_lines(), total_segments=total_segments,
+            cached_segments=reused_total + cached, rate_limited=rate_limited,
+        )
+
+    async def announce_if_due() -> None:
+        now = time.monotonic()
+        due_soon = completed_lines() - emitted_lines >= TTS_PROGRESS_EVERY_LINES and now - emitted_at >= 0.3
+        if due_soon or now - emitted_at >= 2.0:
+            await announce()
+
+    def on_rate_limited(seconds: float) -> None:
+        """Heard from the voice engine: a pause of `seconds` has begun, or 0.0 once requests go through."""
+        nonlocal rate_limited
+        limited = seconds > 0
+        if limited == rate_limited:
+            return
+        rate_limited = limited
+        message = (f'Voice service asked for a pause; resuming in {seconds:.0f} s...'
+                   if limited else 'Voice service is answering again; continuing...')
+        asyncio.create_task(announce(message))
+
+    async def finished(job: dict[str, Any]) -> None:
+        nonlocal spoken, unsaved, cached, last_start
+        spoken += len(job['indexes'])
+        unsaved += len(job['indexes'])
+        cached += job['cached']
+        last_start = float(segments[job['indexes'][-1]].get('start') or 0)
+        await announce_if_due()
+        await persist(force=False)
+
+    async def skip(index: int, error: Exception) -> None:
+        # One line with nothing speakable in it must not abort the dub or
+        # blacklist the engine — every other line synthesizes fine. Flag it,
+        # keep going, and report the full list at the end.
+        unspeakable.append({'index': index + 1, 'text': segments[index]['translation']})
+        await announce(f'Line {index + 1} skipped: {error}')
+
+    async def line_analysis(index: int, char_name: str) -> tuple[dict[str, Any], str, int]:
+        previous_text = str(segments[index - 1].get('translation') or '') if index > 0 else None
+        following_text = str(segments[index + 1].get('translation') or '') if index + 1 < total_segments else None
+        if payload.acting:
+            def analyze() -> dict[str, Any]:
+                return acting.analyze(
+                    segments[index]['translation'], previous_text, following_text,
+                    char_name, payload.target_language, use_openai=use_openai_acting,
+                )
+            # The optional OpenAI reading is a network call: keep it off the event loop.
+            analysis = await run_in_threadpool(analyze) if use_openai_acting else analyze()
+        else:
+            analysis = {'emotion': 'Neutral', 'intensity': payload.intensity,
+                        'style': 'Natural', 'pacing': 'Natural', 'pause_before': False,
+                        'analyzer': 'none'}
+        emotion = (analysis.get('emotion') or 'Neutral') if payload.emotion == 'Auto' else payload.emotion
+        intensity = analysis.get('intensity', payload.intensity) if payload.emotion == 'Auto' else payload.intensity
+        return analysis, emotion, int(intensity)
+
+    def fresh_entry(index: int, result: dict[str, Any], char_name: str) -> dict[str, Any]:
+        segment = segments[index]
+        entry = {
+            'id': segment['id'],
+            'start': segment['start'],
+            'end': segment['end'],
+            'source_start': float(segment['start']),
+            'text': segment['translation'],
+            'character': char_name,
+            'voice': f"{result['provider']}:{result['voice']}",
+            'gender': segment.get('gender') or _clip_gender(result['voice']),
+            'path': result['path'],
+        }
+        if result.get('trimmed'):
+            entry['trimmed'] = True    # its silence padding is gone: never trim this clip again
+        return entry
+
+    async def speak_line(index: int, output_path: str, char_name: str) -> tuple[dict[str, Any], bool]:
+        """Speak one line on its own. Returns its audio entry and whether it came from the saved clips."""
+        analysis, emotion, intensity = await line_analysis(index, char_name)
+        result = await tts_service.synthesize_line_async(
+            segments[index]['translation'],
+            output_path,
+            provider_pref=payload.tts_provider,
+            language_name=payload.target_language,
+            lang_code=lang_code,
+            voice_pref=voice_of(index),
+            model_pref=payload.tts_model,
+            speed=payload.speed,
+            emotion=emotion,
+            intensity=intensity,
+            character_profile=characters.get(char_name) or {},
+            analysis=analysis,
+            allow_fallback=payload.allow_tts_fallback,
+            on_rate_limited=on_rate_limited,
+        )
+        entry = fresh_entry(index, result, char_name)
+        return entry, bool(result.get('cached')), result.get('clip_seconds')
+
+    async def speak(job: dict[str, Any]) -> None:
+        """Speak one group and record the outcome on the job."""
+        indexes, char_name = job['indexes'], job['character']
+        outputs = [audio_dir / f'{index + 1:04d}.mp3' for index in indexes]
+        entries: list[dict[str, Any]] = []
+        lengths: list[float | None] = []
+        from_cache = 0
+        try:
+            if clone_references is not None:
                 from . import voxcpm_dub
 
+                # VoxCPM clone engine: speak the line in the speaker's own voice. Never
+                # falls back to another engine, so the cloned voice can't silently change.
+                index = indexes[0]
                 reference = clone_references.get(char_name) or next(iter(clone_references.values()))
                 clone_out = audio_dir / f'{index + 1:04d}.wav'
                 await run_in_threadpool(
-                    voxcpm_dub.synthesize_clone_line, segment['translation'], reference, clone_out,
+                    voxcpm_dub.synthesize_clone_line, segments[index]['translation'], reference, clone_out,
                 )
-                audio_segments.append({
+                segment = segments[index]
+                entries = [{
                     'id': segment['id'],
                     'start': segment['start'],
                     'end': segment['end'],
@@ -3313,85 +3542,130 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                     'voice': f"{voxcpm_dub.CLONE_ENGINE}:{char_name}",
                     'gender': segment.get('gender'),
                     'path': str(clone_out),
-                })
+                }]
+            elif len(indexes) == 1:
+                entry, was_cached, length = await speak_line(indexes[0], str(outputs[0]), char_name)
+                entries, from_cache = [entry], int(was_cached)
+                lengths = [length]
             else:
-                previous_text = str(segments[index - 1].get('translation') or '') if index > 0 else None
-                following_text = str(segments[index + 1].get('translation') or '') if index + 1 < total_segments else None
-                if payload.acting:
-                    analysis = acting.analyze(
-                        segment['translation'], previous_text, following_text,
-                        char_name, payload.target_language, use_openai=use_openai_acting,
-                    )
-                else:
-                    analysis = {'emotion': 'Neutral', 'intensity': payload.intensity,
-                                'style': 'Natural', 'pacing': 'Natural', 'pause_before': False,
-                                'analyzer': 'none'}
-                emotion = (analysis.get('emotion') or 'Neutral') if payload.emotion == 'Auto' else payload.emotion
-                intensity = analysis.get('intensity', payload.intensity) if payload.emotion == 'Auto' else payload.intensity
-                # Character voice wins; 'mixed' assigns each line by its
-                # speaker's detected gender.
-                line_voice = payload.voice
-                if mixed_labels is not None and not profile.get('voice'):
-                    line_voice = mixed_labels[index]
-                try:
-                    line_result = await run_in_threadpool(
-                        tts_service.synthesize_line,
-                        segment['translation'],
-                        str(output_path),
-                        provider_pref=payload.tts_provider,
-                        language_name=payload.target_language,
-                        lang_code=lang_code,
-                        voice_pref=profile.get('voice') or line_voice,
-                        model_pref=payload.tts_model,
-                        speed=payload.speed,
-                        emotion=emotion,
-                        intensity=int(intensity),
-                        character_profile=profile,
-                        analysis=analysis,
-                    )
-                except UnspeakableTextError as error:
-                    # One line with nothing speakable in it must not abort the dub
-                    # or blacklist the engine — every other line synthesizes fine.
-                    # Flag it, keep going, and report the full list at the end.
-                    unspeakable.append({'index': index + 1, 'text': segment['translation']})
-                    await emit_progress(
-                        payload.project_id, 'Generating Voice',
-                        70 + int(24 * (index + 1) / total_segments),
-                        f'Line {index + 1} skipped: {error}',
-                    )
-                    continue
-                audio_segments.append({
-                    'id': segment['id'],
-                    'start': segment['start'],
-                    'end': segment['end'],
-                    'source_start': float(segment['start']),
-                    'text': segment['translation'],
-                    'character': char_name,
-                    'voice': f"{line_result['provider']}:{line_result['voice']}",
-                    'gender': segment.get('gender') or _clip_gender(line_result['voice']),
-                    'path': line_result['path'],
-                })
-            # Persist as we go so a failed long run keeps its finished work.
-            project['audio_segments'] = list(audio_segments)
-            if (index + 1) % 10 == 0 or index + 1 == total_segments:
-                persist_project(payload.project_id)
-            if (index + 1) % 5 == 0 or index + 1 == total_segments:
-                await emit_progress(
-                    payload.project_id,
-                    'Generating Voice',
-                    70 + int(24 * (index + 1) / total_segments),
-                    f'Synthesizing segment {index + 1} of {total_segments}'
-                    f'{part_label_for(float(segment.get("start") or 0))}...',
+                analyses = [(await line_analysis(index, char_name))[0] for index in indexes]
+                results = await tts_service.synthesize_group_async(
+                    [segments[index]['translation'] for index in indexes],
+                    [str(output) for output in outputs],
+                    provider_pref=payload.tts_provider,
+                    language_name=payload.target_language,
+                    lang_code=lang_code,
+                    voice_pref=voice_of(indexes[0]),
+                    model_pref=payload.tts_model,
+                    speed=payload.speed,
+                    emotion='Auto',
+                    intensity=payload.intensity,
+                    character_profile=characters.get(char_name) or {},
+                    analyses=analyses,
+                    allow_fallback=payload.allow_tts_fallback,
+                    on_rate_limited=on_rate_limited,
                 )
-    except Exception as error:
-        persist_project(payload.project_id)
+                entries = [fresh_entry(index, result, char_name) for index, result in zip(indexes, results)]
+                from_cache = sum(1 for result in results if result.get('cached'))
+                lengths = [result.get('clip_seconds') for result in results]
+        except UnspeakableTextError as error:
+            if len(indexes) == 1:
+                await skip(indexes[0], error)
+            else:
+                # Not expected inside a group (each line was checked first). Speak the
+                # lines one at a time so only the line at fault is reported.
+                for index, output in zip(indexes, outputs):
+                    try:
+                        entry, was_cached, length = await speak_line(index, str(output), char_name)
+                    except UnspeakableTextError as line_error:
+                        await skip(index, line_error)
+                        continue
+                    entries.append(entry)
+                    from_cache += int(was_cached)
+                    lengths.append(length)
+        except BaseException:
+            for output in outputs:
+                Path(output).unlink(missing_ok=True)    # nothing half-written is left behind
+            raise
+        job['entries'], job['lengths'], job['cached'] = entries, lengths, from_cache
+        await finished(job)
+
+    semaphore = asyncio.Semaphore(TTS_CONCURRENCY)
+
+    async def run_job(job: dict[str, Any]) -> None:
+        async with semaphore:
+            if not should_cancel():
+                await speak(job)
+
+    to_speak = [job for job in jobs if job['reused'] is None]
+    if to_speak:
+        await announce()
+    if clone_references is not None:
+        # The local clone model speaks one line at a time.
+        async def run_in_order() -> None:
+            for job in to_speak:
+                if should_cancel():
+                    return
+                await speak(job)
+        tasks = [asyncio.create_task(run_in_order())] if to_speak else []
+    else:
+        tasks = [asyncio.create_task(run_job(job)) for job in to_speak]
+    cancelled = False
+    try:
+        if tasks:
+            # Wait for the first failure or the end. Once the voice engine has said
+            # it is done for now, no further line is requested.
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+    finally:
+        # Read the request before it is cleared below: a cancel is a cancel, also
+        # when it lands as the last line finishes.
+        cancelled = should_cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        _tts_cancelled.discard(payload.project_id)
+
+    failure: BaseException | None = None
+    for task in tasks:
+        if task.cancelled():
+            continue
+        error = task.exception()
+        if error is not None and (failure is None or isinstance(error, SpeechRateLimitedError)):
+            failure = error
+    if failure is not None or cancelled:
+        await persist(force=True)
         update_project(payload.project_id, status='Ready', progress=70)
-        raise HTTPException(
-            status_code=502,
-            detail=f'Voice generation failed: {error}. Press Dub again to resume where it stopped.',
-        ) from error
+    if failure is not None:
+        kept = len(collect())
+        if isinstance(failure, SpeechRateLimitedError):
+            detail = f'{failure} {kept} of {total_segments} line(s) are saved.'
+        else:
+            detail = f'Voice generation failed: {failure}. Press Dub again to resume where it stopped.'
+        raise HTTPException(status_code=502, detail=detail) from failure
+    if cancelled:
+        # The lines finished so far are kept as they are. The next Dub run fits them
+        # along with the rest, and an export always fits every clip it mixes.
+        audio_segments = collect()
+        await announce(f'Dubbing cancelled — {len(audio_segments)} line(s) kept.')
+        update_project(payload.project_id, status='Ready', progress=70)
+        vtt_segments = [{**segment, 'text': segment['translation']} for segment in segments]
+        return {
+            'project_id': payload.project_id, 'status': 'ok', 'cancelled': True,
+            'result': {
+                # Also inside the result, where the UI reads a transcription's.
+                'cancelled': True,
+                'provider': _engines_used(audio_segments),
+                'voice': audio_segments[0]['voice'] if audio_segments else payload.voice,
+                'segments': audio_segments,
+                'subtitle_vtt': chunk_engine.build_vtt(vtt_segments),
+            },
+        }
 
     if unspeakable:
+        # The finished lines are kept exactly as a failure keeps them: unpinned until
+        # now, so they must be put on the project before it is written.
+        audio_segments = collect()
+        project['audio_segments'] = audio_segments
         persist_project(payload.project_id)
         update_project(payload.project_id, status='Ready', progress=70)
         shown = '; '.join(
@@ -3409,12 +3683,19 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             ),
         )
 
-    await emit_progress(
-        payload.project_id, 'Generating Voice', 95,
-        'Fitting each dubbed line into the timeline...',
-    )
+    # The real line counts go out with the last line spoken, so the UI ends on
+    # them — also when every line was reused and nothing was requested.
+    await announce('Fitting each dubbed line into the timeline...', progress=95)
     ffmpeg_tool = find_media_tool('ffmpeg')
     ffprobe_tool = find_media_tool('ffprobe')
+    # Clip lengths measured when the lines were spoken (or remembered with the
+    # saved clips), so those lines are fitted without probing their files again.
+    known_lengths = {
+        str(entry['id']): length
+        for job in jobs if job['entries']
+        for entry, length in zip(job['entries'], job['lengths'])
+    }
+    audio_segments = collect()
     squeezed = 0
     for entry in audio_segments:
         if entry.get('fit') or not str(entry.get('path') or ''):
@@ -3422,6 +3703,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         try:
             report = await run_in_threadpool(
                 segment_tts.fit_entry, entry, ffmpeg=ffmpeg_tool, ffprobe=ffprobe_tool,
+                clip_seconds=known_lengths.get(str(entry['id'])),
             )
             if float(report.get('tempo') or 1.0) > 1.0:
                 squeezed += 1
@@ -3438,10 +3720,10 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     )
     project['audio_segments'] = audio_segments
     persist_project(payload.project_id)
-    if reused:
+    if reused_total:
         await emit_progress(
             payload.project_id, 'Generating Voice', 96,
-            f'Dub audio ready ({reused} parts reused from the previous run).',
+            f'Dub audio ready ({reused_total} parts reused from the previous run).',
         )
     vtt_segments = [
         {**segment, 'text': segment['translation']}
@@ -3458,6 +3740,24 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     await emit_progress(payload.project_id, 'Generating Voice', 96, 'Dubbed waveform synced with the original timeline.')
     update_project(payload.project_id, status='Ready', progress=96)
     return {'project_id': payload.project_id, 'status': 'ok', 'result': result}
+
+
+async def _run_tool(command: list[str]) -> None:
+    """Run one ffmpeg command to the end without blocking the event loop.
+
+    Mixing and encoding a long film takes minutes. The event loop has to stay
+    free for all of them — /ws progress frames and every other request are
+    served from it — so the command runs in a worker thread. It is not
+    asyncio.create_subprocess_exec: the server runs on a selector event loop on
+    Windows (see run_server.py), which cannot start subprocesses. Fails with the
+    same CalledProcessError a blocking run would, stderr included.
+    """
+    await run_in_threadpool(subprocess.run, command, check=True, capture_output=True, text=True)
+
+
+# Dubbed lines per pre-mix command. Every line adds an input and a filter to the
+# command line, and Windows caps a command line at ~32k characters (WinError 206).
+MIX_BATCH_CLIPS = 80
 
 
 def _apply_platform_style(ffmpeg: str, source: str, dest: str, target_w: int, target_h: int, fit: str,
@@ -3565,7 +3865,8 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
         if not ffmpeg or not ffprobe:
             raise HTTPException(status_code=503, detail='FFmpeg and ffprobe must be installed and available on PATH')
         try:
-            probe = subprocess.run(
+            probe = await run_in_threadpool(
+                subprocess.run,
                 [ffprobe, '-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height', '-of', 'json', media_path],
                 check=True,
                 capture_output=True,
@@ -3611,42 +3912,38 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
             chunks = [chunk for chunk in (project.get('chunks') or []) if Path(str(chunk.get('path') or '')).is_file()]
             want_combined = mode in ('single', 'both') or not chunks
             want_parts = mode in ('parts', 'both') and bool(chunks)
-            def mix_group(group: list[dict[str, Any]], group_index: int) -> Path:
-                """Pre-mix a bounded batch of dubbed segments into one track.
+            async def mix_tracks(tracks: list[tuple[str, int]], output: Path) -> Path:
+                """Pre-mix a bounded batch of dubbed lines into one track, each at its own delay.
 
-                A long video can have hundreds of segments; putting every input
+                A long video can have thousands of lines; putting every input
                 and every adelay into a single ffmpeg command overflows the
                 Windows ~32k command-line limit (WinError 206). Staged mixing
                 keeps each command short and scales to any number of segments.
                 """
-                group_path = mix_dir / f'group_{group_index:03d}.wav'
                 group_filters = []
                 labels = []
-                for pos, audio in enumerate(group):
-                    delay_ms = max(0, round(float(audio['start']) * 1000))
-                    label = f'v{pos}'
-                    group_filters.append(f'[{pos}:a]adelay={delay_ms}|{delay_ms}[{label}]')
-                    labels.append(f'[{label}]')
+                for pos, (_clip, delay_ms) in enumerate(tracks):
+                    group_filters.append(f'[{pos}:a]adelay={delay_ms}|{delay_ms}[v{pos}]')
+                    labels.append(f'[v{pos}]')
                 group_filters.append(
                     f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0[out]"
                 )
                 group_command = [ffmpeg, '-y']
-                for audio in group:
-                    group_command.extend(['-i', audio['path']])
+                for clip, _delay in tracks:
+                    group_command.extend(['-i', clip])
                 group_command.extend([
                     '-filter_complex', ';'.join(group_filters),
-                    '-map', '[out]', '-c:a', 'pcm_s16le', str(group_path),
+                    '-map', '[out]', '-c:a', 'pcm_s16le', str(output),
                 ])
-                subprocess.run(group_command, check=True, capture_output=True, text=True)
-                return group_path
+                await _run_tool(group_command)
+                return output
 
             if want_combined:
                 mix_dir = export_dir / 'mixgroups'
                 mix_dir.mkdir(parents=True, exist_ok=True)
                 for old in mix_dir.glob('group_*.wav'):
                     old.unlink()
-                group_size = 80
-                groups = [audio_segments[i:i + group_size] for i in range(0, len(audio_segments), group_size)]
+                groups = [audio_segments[i:i + MIX_BATCH_CLIPS] for i in range(0, len(audio_segments), MIX_BATCH_CLIPS)]
                 group_paths = []
                 for group_index, group in enumerate(groups):
                     await emit_progress(
@@ -3654,7 +3951,11 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                         88 + int(6 * group_index / len(groups)),
                         f'Mixing dubbed audio {group_index + 1} of {len(groups)}...',
                     )
-                    group_paths.append(mix_group(group, group_index))
+                    # Group tracks carry absolute timing from their own adelay chains.
+                    group_paths.append(await mix_tracks(
+                        [(audio['path'], max(0, round(float(audio['start']) * 1000))) for audio in group],
+                        mix_dir / f'group_{group_index:03d}.wav',
+                    ))
 
                 filter_parts = []
                 command = [ffmpeg, '-y', '-i', media_path]
@@ -3766,12 +4067,14 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                     '-c:a', 'aac', '-b:a', '192k',
                     '-t', f'{export_duration:.3f}', '-movflags', '+faststart', str(video_path),
                 ])
-                subprocess.run(command, check=True, capture_output=True, text=True)
+                await _run_tool(command)
                 project['video_path'] = str(video_path)
                 if not platform_skip:
                     styled = export_dir / 'styled-video.mp4'
-                    _apply_platform_style(ffmpeg, str(video_path), str(styled), target_size[0], target_size[1],
-                                          payload.platform_fit, design=design, caption_file=caption_ass_path)
+                    await run_in_threadpool(
+                        _apply_platform_style, ffmpeg, str(video_path), str(styled), target_size[0], target_size[1],
+                        payload.platform_fit, design=design, caption_file=caption_ass_path,
+                    )
                     video_path.unlink(missing_ok=True)
                     styled.replace(video_path)
                     await emit_progress(payload.project_id, 'Exporting', 94,
@@ -3784,6 +4087,11 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                 parts_dir = export_dir / 'parts'
                 parts_dir.mkdir(parents=True, exist_ok=True)
                 for old in parts_dir.glob('part_*.mp4'):
+                    old.unlink()
+                # Pre-mixed batches for parts with more lines than one command can take.
+                part_mix_dir = parts_dir / 'mix'
+                part_mix_dir.mkdir(parents=True, exist_ok=True)
+                for old in part_mix_dir.glob('*.wav'):
                     old.unlink()
                 total_parts = len(chunks)
                 for chunk_index, chunk in enumerate(chunks):
@@ -3868,23 +4176,45 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                             ]
                         else:
                             part_command = [ffmpeg, '-y', '-i', str(chunk['path']), '-c', 'copy', str(part_path)]
-                        subprocess.run(part_command, check=True, capture_output=True, text=True)
+                        await _run_tool(part_command)
                     else:
+                        # The part's dubbed lines as tracks for the mix. Up to
+                        # MIX_BATCH_CLIPS go straight into the command, each with its
+                        # own delay. A long part has more: those are pre-mixed in
+                        # batches first, exactly as the combined export does, so the
+                        # command stays far below the Windows command-line limit
+                        # however long the part is.
                         part_filters = []
                         part_command = [ffmpeg, '-y', '-i', str(chunk['path'])]
                         voice_labels = []
-                        for pos, audio in enumerate(part_segments):
-                            delay_ms = max(0, round((float(audio.get('start') or 0) - chunk_start) * 1000))
-                            part_command.extend(['-i', audio['path']])
-                            part_filters.append(f'[{pos + 1}:a]adelay={delay_ms}|{delay_ms}[v{pos}]')
-                            voice_labels.append(f'[v{pos}]')
+                        tracks: list[tuple[str, int | None]] = [
+                            (audio['path'],
+                             max(0, round((float(audio.get('start') or 0) - chunk_start) * 1000)))
+                            for audio in part_segments
+                        ]
+                        if len(tracks) > MIX_BATCH_CLIPS:
+                            premixed: list[tuple[str, int | None]] = []
+                            for batch_index, offset in enumerate(range(0, len(tracks), MIX_BATCH_CLIPS)):
+                                batch = tracks[offset:offset + MIX_BATCH_CLIPS]
+                                premixed.append((str(await mix_tracks(
+                                    batch, part_mix_dir / f'part_{chunk_index + 1:03d}_{batch_index:03d}.wav',
+                                )), None))
+                            tracks = premixed
+                        for pos, (track, delay_ms) in enumerate(tracks):
+                            part_command.extend(['-i', track])
+                            if delay_ms is None:
+                                # Pre-mixed: this track already has each line at its moment.
+                                voice_labels.append(f'[{pos + 1}:a]')
+                            else:
+                                part_filters.append(f'[{pos + 1}:a]adelay={delay_ms}|{delay_ms}[v{pos}]')
+                                voice_labels.append(f'[v{pos}]')
                         part_original_input = '[0:a:0]'
                         if part_bed_active and part_use_original:
                             for layer_index, layer in enumerate(part_bed_layers):
                                 part_command.extend([
                                     '-ss', f'{chunk_start:.3f}', '-t', f'{chunk_duration:.3f}', '-i', layer,
                                 ])
-                            first_bed = len(part_segments) + 1
+                            first_bed = len(tracks) + 1
                             if len(part_bed_layers) == 1:
                                 part_filters.append(f'[{first_bed}:a]anull[pbedbus]')
                             else:
@@ -3933,13 +4263,15 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                             '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
                             '-t', f'{chunk_duration:.3f}', str(part_path),
                         ])
-                        subprocess.run(part_command, check=True, capture_output=True, text=True)
+                        await _run_tool(part_command)
                     if not platform_skip and part_path.is_file():
                         styled_part = part_path.with_name(f'styled-{part_path.name}')
                         # The caption is baked per part only in the combined export;
                         # parts carry the same frame design without its ASS file.
-                        _apply_platform_style(ffmpeg, str(part_path), str(styled_part), target_size[0], target_size[1],
-                                              payload.platform_fit, design=design)
+                        await run_in_threadpool(
+                            _apply_platform_style, ffmpeg, str(part_path), str(styled_part), target_size[0], target_size[1],
+                            payload.platform_fit, design=design,
+                        )
                         styled_part.replace(part_path)
                     parts_list.append({'index': chunk_index + 1, 'name': part_path.name})
                 project['parts_dir'] = str(parts_dir)
@@ -3970,7 +4302,8 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                 if payload.burn_subtitles and burned_srt.is_file():
                     copies.append((burned_srt, destination / 'dubbed-subtitles.srt'))
                 for source_file, target_file in copies:
-                    shutil.copy2(source_file, target_file)
+                    # A finished film is gigabytes: copying it must not stall progress frames either.
+                    await run_in_threadpool(shutil.copy2, source_file, target_file)
                     exported_files.append(target_file.name)
                 export_destination_path = destination
                 project['export_folder'] = str(destination)
@@ -4205,6 +4538,32 @@ def _probe_audio_duration(ffprobe: str, path: str) -> float:
     return float(result.stdout.strip() or '0')
 
 
+def _clip_duration(ffprobe: str, seg: dict[str, Any]) -> float:
+    """Length of a dub clip, probing the file only when it changed since the last look.
+
+    Every clip is measured when the lines are fitted and again at export, and it
+    does not change in between. The last measurement is kept on the entry together
+    with the file size and time it was taken at, so a clip that was replaced is
+    always measured again, and a 2-hour film does not start thousands of ffprobe
+    processes per export just to relearn its clip lengths.
+    """
+    path = str(seg.get('path') or '')
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return 0.0
+    known = seg.get('probe')
+    if (isinstance(known, dict) and known.get('path') == path
+            and known.get('size') == stat.st_size and known.get('modified') == stat.st_mtime):
+        return float(known.get('seconds') or 0.0)
+    try:
+        seconds = _probe_audio_duration(ffprobe, path)
+    except Exception:  # noqa: BLE001 - a clip that cannot be read keeps the length of its cue
+        return max(0.0, float(seg.get('end') or 0) - float(seg.get('start') or 0))
+    seg['probe'] = {'path': path, 'size': stat.st_size, 'modified': stat.st_mtime, 'seconds': seconds}
+    return seconds
+
+
 def _fit_audio_speed(path: str, speed: float) -> str | None:
     """Speed a dub clip up with ffmpeg atempo; returns the fitted file path.
 
@@ -4230,12 +4589,27 @@ def _fit_audio_speed(path: str, speed: float) -> str | None:
 
 
 def _media_duration_seconds(project: dict[str, Any]) -> float | None:
-    """Parse the project's media duration ('HH:MM:SS') into seconds."""
+    """The movie's length in seconds.
+
+    `duration_seconds` is the exact figure recorded when the video was imported
+    or cut. A project saved before that only has the display string: 'HH:MM:SS',
+    or 'HH:MM:SS.mmm' when the fraction was kept. The fraction is read, not
+    dropped — a second chopped off the end pulled the last lines of a film
+    forward and flagged a line that ends inside the final second as past the end.
+    """
+    recorded = project.get('duration_seconds')
+    if isinstance(recorded, (int, float)) and not isinstance(recorded, bool) and recorded > 0:
+        return float(recorded)
+    parts = str(project.get('duration') or '').split(':')
+    if len(parts) != 3:
+        return None
     try:
-        hours, minutes, seconds = (int(part) for part in str(project.get('duration') or '').split(':'))
-        return hours * 3600 + minutes * 60 + seconds
+        hours, minutes, seconds = int(parts[0]), int(parts[1]), float(parts[2])
     except ValueError:
         return None
+    if min(hours, minutes, seconds) < 0 or not all(math.isfinite(value) for value in (hours, minutes, seconds)):
+        return None
+    return hours * 3600 + minutes * 60 + seconds
 
 
 def _preferred_start(seg: dict[str, Any]) -> float:
@@ -4287,9 +4661,14 @@ def _resolve_speech_overlaps(audio_segments: list[dict[str, Any]],
     if not ffprobe or not audio_segments:
         return audio_segments
 
-    # First pass: strip dead silence padding from each clip if ffmpeg is available
+    # First pass: strip dead silence padding from each clip if ffmpeg is available.
+    # A clip marked trimmed has had that done already — every line this app speaks
+    # is trimmed as it is made — so it is left alone: a second trim finds nothing
+    # and only re-encodes the audio again.
     if ffmpeg:
         for seg in audio_segments:
+            if seg.get('trimmed'):
+                continue
             path = str(seg.get('path') or '')
             if path and Path(path).is_file():
                 cleaned = _strip_clip_silence(ffmpeg, ffprobe, path)
@@ -4297,6 +4676,7 @@ def _resolve_speech_overlaps(audio_segments: list[dict[str, Any]],
                     if not seg.get('source_path'):
                         seg['source_path'] = path
                     seg['path'] = cleaned
+                    seg['trimmed'] = True
 
     indexed = list(enumerate(audio_segments))
     indexed.sort(key=lambda item: (_preferred_start(item[1]), item[0]))
@@ -4307,11 +4687,7 @@ def _resolve_speech_overlaps(audio_segments: list[dict[str, Any]],
     durations: list[float] = []
     for _original_index, seg in indexed:
         path = str(seg.get('path') or '')
-        try:
-            dur = _probe_audio_duration(ffprobe, path) if path and Path(path).is_file() else 0.0
-        except Exception:
-            dur = max(0.0, float(seg.get('end') or 0) - float(seg.get('start') or 0))
-        durations.append(dur)
+        durations.append(_clip_duration(ffprobe, seg) if path and Path(path).is_file() else 0.0)
 
     cursor = 0.0
     for position, (_original_index, seg) in enumerate(indexed):
@@ -4325,10 +4701,16 @@ def _resolve_speech_overlaps(audio_segments: list[dict[str, Any]],
 
         slot = next_bounds[position] - start - DUB_SPEECH_GAP
         speed = 1.0
-        if slot > 0 and duration > slot:
-            speed = min(duration / slot, _MAX_DUB_TEMPO)
-        elif slot <= 0:
-            speed = _MAX_DUB_TEMPO
+        room = next_bounds[position] - start
+        # A line already fitted to its cue when it was spoken, and filling that
+        # cue, is left exactly as it is: a second time-compression would only
+        # carve the pause out of its last words and encode the audio again.
+        left_as_spoken = bool(seg.get('fit')) and room > 0 and duration <= room * segment_tts.MIN_FIT_RATIO
+        if not left_as_spoken:
+            if slot > 0 and duration > slot:
+                speed = min(duration / slot, _MAX_DUB_TEMPO)
+            elif slot <= 0:
+                speed = _MAX_DUB_TEMPO
 
         # If video_duration is set, ensure remaining lines do not overflow the video duration
         if video_duration and video_duration > start:
@@ -4356,7 +4738,13 @@ def _resolve_speech_overlaps(audio_segments: list[dict[str, Any]],
 
         seg['start'] = round(start, 3)
         seg['end'] = round(start + max(duration, 0.05), 3)
-        cursor = float(seg['end']) + DUB_SPEECH_GAP
+        # The pause before the next line is forced only when this clip left room
+        # for it. A clip left as spoken fills its cue, so the next line simply
+        # starts at its own cue, as it did when the pause was carved out; pushing
+        # it back instead would add up over a run of back-to-back lines and leave
+        # the dub behind the film.
+        left_as_spoken = left_as_spoken and speed <= 1.02
+        cursor = float(seg['end']) + (0.0 if left_as_spoken else DUB_SPEECH_GAP)
 
     return audio_segments
 

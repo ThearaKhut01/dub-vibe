@@ -166,13 +166,13 @@ def test_dub_run_skips_an_unspeakable_line_and_finishes_the_rest(monkeypatch, tm
 
     monkeypatch.setattr(main, 'DATA_ROOT', tmp_path / 'data')
 
-    def fake_synthesize_line(text, out_path, **kwargs):
+    async def fake_synthesize_line(text, out_path, **kwargs):
         if not _text_speakable(text, kwargs['language_name']):
             raise UnspeakableTextError(f'no characters a {kwargs["language_name"]} voice can pronounce: {text}')
         Path(out_path).write_bytes(b'mp3')
         return {'provider': 'edge', 'voice': kwargs['voice_pref'], 'path': out_path}
 
-    monkeypatch.setattr(main.tts_service, 'synthesize_line', fake_synthesize_line)
+    monkeypatch.setattr(main.tts_service, 'synthesize_line_async', fake_synthesize_line)
     pid = 'unspeakable-dub'
     _install_project(pid, ['សួស្តី', '千年前', 'អរគុណ'])
     try:
@@ -200,17 +200,21 @@ def test_dub_run_still_completes_without_unspeakable_lines(monkeypatch, tmp_path
     monkeypatch.setattr(main, 'DATA_ROOT', tmp_path / 'data')
     monkeypatch.setattr(main, 'find_media_tool', lambda name: None)
 
-    def fake_synthesize_line(text, out_path, **kwargs):
+    async def fake_synthesize_line(text, out_path, **kwargs):
         Path(out_path).write_bytes(b'mp3')
         return {'provider': 'edge', 'voice': kwargs['voice_pref'], 'path': out_path}
 
-    monkeypatch.setattr(main.tts_service, 'synthesize_line', fake_synthesize_line)
+    monkeypatch.setattr(main.tts_service, 'synthesize_line_async', fake_synthesize_line)
     pid = 'clean-dub'
     _install_project(pid, ['សួស្តី', 'អរគុណ'])
     try:
+        # These two lines follow each other with no pause, so with merging on they
+        # would go out as one request (test_dub_workers.py covers that). Here each
+        # line is spoken on its own, through the per-line path.
         response = TestClient(main.app).post(
             '/api/process/tts',
-            json={'project_id': pid, 'target_language': 'Khmer', 'tts_provider': 'edge', 'acting': False},
+            json={'project_id': pid, 'target_language': 'Khmer', 'tts_provider': 'edge', 'acting': False,
+                  'merge_lines': False},
         )
         assert response.status_code == 200, response.text
         body = response.json()

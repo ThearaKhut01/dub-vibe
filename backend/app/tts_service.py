@@ -11,17 +11,38 @@ was verified for (English); it is used when Edge TTS is unavailable.
 Khmer-only models used when Edge TTS is unavailable. Paid API results are cached under
 %LOCALAPPDATA%-style model root: cache/tts/<provider>/ so identical requests
 (text + voice + model + acting style + speed) never cost twice.
+
+Edge clips are kept there too, named by voice and words (edge_clip_name) and already
+trimmed, so a resumed or repeated dub reuses them without another request.
+
+A rate limit or a stalled connection is never a reason to change voice mid-film:
+it is raised as SpeechRateLimitedError and nothing is blacklisted. Only an engine
+that has no audio for a language moves a line on to the next one.
 """
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import shutil
 import subprocess
 import hashlib
-import shutil
+import threading
 import time
+import unicodedata
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
+
+from fastapi.concurrency import run_in_threadpool
 
 from . import acting, api_keys
-from .providers import SpeechUnavailableError, UnspeakableTextError
+from .providers import (
+    SpeechRateLimitedError,
+    SpeechUnavailableError,
+    UnspeakableTextError,
+    _frames_without_ffprobe,
+)
 from .online_providers import (
     GEMINI_DEFAULT_MODEL,
     GEMINI_VOICES,
@@ -39,6 +60,11 @@ OFFLINE_MULTILINGUAL_PROVIDERS = ('voxcpm2',)
 # this long. Without this a 300-line project retries a dead voice 3x per line.
 _UNAVAILABLE_SECONDS = 600.0
 _unavailable_until: dict[tuple[str, str], float] = {}
+# How long an engine that stayed rate-limited after all its retries is skipped by a
+# run that allows fallback, so the same retries are not repeated for every line.
+# It never stops a run by itself and it is not the blackout above.
+_RATE_LIMIT_MEMORY_SECONDS = 300.0
+_rate_limited_until: dict[str, float] = {}
 
 
 def reset_unavailable() -> None:
@@ -48,6 +74,7 @@ def reset_unavailable() -> None:
     single-line regenerate), so a recovered engine is retried immediately.
     """
     _unavailable_until.clear()
+    _rate_limited_until.clear()
 
 
 def tts_cache_dir(provider: str) -> Path:
@@ -117,19 +144,187 @@ def _model_for(provider: str, model_pref: str | None) -> str | None:
         return model_pref or OPENAI_DEFAULT_MODEL
     return None
 
-def synthesize_line(text: str, out_path: str, *, provider_pref: str, language_name: str,
-                    lang_code: str, voice_pref: str | None, model_pref: str | None,
-                    speed: float, emotion: str, intensity: int, character_profile: dict | None,
-                    analysis: dict) -> dict:
-    """Synthesize one line with acting directions, cache, and fallback.
+# Edge speaks every line for free but not instantly, and a long film has thousands
+# of lines. Each finished clip is kept under a name built from what was said, so a
+# resumed or repeated dub reuses it instead of asking the service again.
+EDGE_CLIP_RATE = '+0%'
+EDGE_CLIP_PITCH = '+0Hz'
+# Shorter than any spoken syllable. A header-only MP3 (no audio frames) is smaller.
+_EDGE_MIN_CLIP_BYTES = 1024
+# Gemini, OpenAI and the local VoxCPM model are called one at a time: the model is
+# not re-entrant and the paid APIs have rate limits of their own. Edge needs no
+# turn — it is the engine a long dub runs several lines of at once.
+_ENGINE_TURN = threading.Lock()
 
-    Returns {provider, voice, model, path, cached, attempts}.
+
+class _EngineSkipped(Exception):
+    """The engine cannot be tried at all (unknown engine). The next candidate is."""
+
+
+def edge_clip_name(voice: str, text: str, rate: str = EDGE_CLIP_RATE, pitch: str = EDGE_CLIP_PITCH) -> str:
+    """Name stem of a saved Edge clip: the same voice saying the same words gives the same name.
+
+    Only what changes the sound goes into the hash. Whitespace and Unicode
+    composition differences do not, so they are normalised away first.
     """
-    profile = character_profile or {}
-    candidates = candidate_providers(provider_pref, lang_code, profile)
+    normalized = unicodedata.normalize('NFC', ' '.join(str(text).split()))
+    material = '|'.join((voice, rate, pitch, normalized))
+    return hashlib.sha256(material.encode('utf-8')).hexdigest()
+
+
+def _edge_piece_name(stem: str, index: int, count: int) -> str:
+    return f'{stem}.mp3' if count == 1 else f'{stem}.{index + 1}of{count}.mp3'
+
+
+def _edge_saved_clips(stem: str, count: int) -> list[dict] | None:
+    """Saved Edge clips for `stem`, one per line: [{path, seconds}], or None.
+
+    None whenever anything is missing or unusable — a piece never written, a
+    clip with no audio frames, a record that does not match — so a half-finished
+    entry can never be handed out. Reads the files only: no ffprobe, no ffmpeg.
+    """
+    try:
+        record = json.loads((tts_cache_dir('edge') / f'{stem}.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    lengths = record.get('seconds') if isinstance(record, dict) else None
+    if not isinstance(lengths, list) or len(lengths) != count:
+        return None
+    clips: list[dict] = []
+    for index, length in enumerate(lengths):
+        path = tts_cache_dir('edge') / _edge_piece_name(stem, index, count)
+        try:
+            # A length of None means it could not be measured when the clip was made
+            # (no ffprobe); the clip is still the audio, and it is measured when fitted.
+            if length is not None and (not isinstance(length, (int, float)) or length <= 0):
+                return None
+            if path.stat().st_size < _EDGE_MIN_CLIP_BYTES:
+                return None
+        except OSError:
+            return None
+        if _frames_without_ffprobe(path) is False:
+            return None
+        clips.append({'path': path, 'seconds': float(length) if length is not None else None})
+    return clips
+
+
+def _edge_save_clips(stem: str, clips: list[Path], lengths: list[float | None]) -> None:
+    """Keep freshly spoken, already-trimmed clips so the same words are never requested twice."""
+    count = len(clips)
+    try:
+        for index, clip in enumerate(clips):
+            target = tts_cache_dir('edge') / _edge_piece_name(stem, index, count)
+            partial = target.with_name(f'{target.name}.part')
+            try:
+                shutil.copy2(clip, partial)
+                os.replace(partial, target)
+            except OSError:
+                partial.unlink(missing_ok=True)
+                raise
+        # The record goes last: until it exists the pieces are ignored.
+        (tts_cache_dir('edge') / f'{stem}.json').write_text(json.dumps({'seconds': lengths}), encoding='utf-8')
+    except OSError:
+        pass  # a full or read-only cache only costs a repeat request later
+
+
+def _edge_remember_run(stem: str, clips: list[Path], lengths: list[float | None]) -> None:
+    """Keep the clips of a run of lines — every one of them, or none.
+
+    A half-kept run would be ignored on lookup and only cost a repeat request,
+    so a run with one clip that is not verifiably audible is not kept at all.
+    """
+    if all(_frames_without_ffprobe(clip) is True for clip in clips):
+        _edge_save_clips(stem, clips, lengths)
+
+
+def _edge_remember(text: str, voice: str, language_name: str, clip: Path, seconds: float | None) -> None:
+    """Keep one fresh Edge clip, once it is verifiably audible."""
+    from .providers import EdgeTTSProvider
+
+    _edge_remember_run(edge_clip_name(EdgeTTSProvider._select_voice(voice, language_name), text), [clip], [seconds])
+
+
+def _audio_seconds(path: str) -> float | None:
+    """Length of an audio file in seconds, or None when ffprobe cannot read it."""
+    try:
+        from .main import find_media_tool
+        ffprobe = find_media_tool('ffprobe')
+    except Exception:
+        ffprobe = None
+    if not ffprobe:
+        return None
+    try:
+        probe = subprocess.run(
+            [ffprobe, '-v', 'quiet', '-show_entries', 'format=duration', '-of', 'csv=p=0', path],
+            capture_output=True, text=True, check=True,
+        )
+        return float(probe.stdout.strip() or '0')
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        return None
+
+
+def _trim_and_measure(path: str) -> float | None:
+    """Remove the silence padding from a fresh clip and return how long it is now."""
+    strip_audio_silence(path)
+    return _audio_seconds(path)
+
+
+async def _call_engine(call: Callable[[], Any]) -> Any:
+    """Run one voice-engine call in a worker thread, one at a time across every caller."""
+    def run_alone() -> Any:
+        with _ENGINE_TURN:
+            return call()
+
+    return await run_in_threadpool(run_alone)
+
+
+async def _speak(provider: str, api_key: str | None, text: str, out_path: str, *, language_name: str,
+                 model: str | None, voice: str, style: str | None, speed: float,
+                 on_rate_limited: Callable[[float], None] | None) -> tuple[bool, float | None]:
+    """Send one line to one engine.
+
+    Returns (served from the saved Edge clips, clip length in seconds when it is
+    already known). Raises whatever the engine raised.
+    """
+    if provider == 'edge':
+        from .providers import EdgeTTSProvider
+
+        neural = EdgeTTSProvider._select_voice(voice, language_name)
+        saved = await run_in_threadpool(_edge_saved_clips, edge_clip_name(neural, text), 1)
+        if saved:
+            Path(out_path).parent.mkdir(parents=True, exist_ok=True)    # as a fresh request would
+            await run_in_threadpool(shutil.copy2, saved[0]['path'], out_path)
+            return True, saved[0]['seconds']
+        options = {'on_rate_limited': on_rate_limited} if on_rate_limited is not None else {}
+        await EdgeTTSProvider().synthesize(text, voice, out_path, language_name, **options)
+        return False, None
+    if provider == 'gemini':
+        await _call_engine(lambda: gemini_synthesize(
+            api_key, text, out_path, model=model, voice=voice, style_instruction=style,
+        ))
+    elif provider == 'openai':
+        await _call_engine(lambda: openai_synthesize(
+            api_key, text, out_path, model=model, voice=voice, instructions=style, speed=speed,
+        ))
+    elif provider in OFFLINE_MULTILINGUAL_PROVIDERS:
+        def offline() -> Any:
+            from .voxcpm_local import VoxCPMProvider
+
+            return VoxCPMProvider().synthesize(text, voice, out_path, language_name, speed=speed)
+
+        await _call_engine(offline)
+    else:
+        raise _EngineSkipped('unknown provider')
+    return False, None
+
+
+async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, language_name: str,
+                           lang_code: str, voice_pref: str | None, model_pref: str | None, speed: float,
+                           profile: dict, analysis: dict, allow_fallback: bool,
+                           on_rate_limited: Callable[[float], None] | None) -> dict:
+    """Try the candidate engines in order until one speaks the line."""
     attempts: list[str] = []
     unavailable: list[str] = []
-
     for provider in candidates:
         # Skip an engine already known to have no audio for this language, so a
         # long project does not retry a broken voice 3x on every single line.
@@ -138,6 +333,18 @@ def synthesize_line(text: str, out_path: str, *, provider_pref: str, language_na
             attempts.append(f'{provider}: skipped (no audio for {language_name} just now)')
             unavailable.append(provider)
             continue
+        # Only a run that agreed to change engine skips one that was rate-limited a
+        # moment ago; otherwise every remaining line would repeat the same retries.
+        if allow_fallback and time.monotonic() < _rate_limited_until.get(provider, 0.0):
+            attempts.append(f'{provider}: skipped (rate-limited just now)')
+            continue
+
+        api_key = None
+        if provider in ('gemini', 'openai'):
+            api_key = api_keys.get_key(provider)
+            if not api_key:
+                attempts.append(f'{provider}: no API key')
+                continue
 
         model = _model_for(provider, model_pref)
         voice = _default_voice(provider, profile.get('voice') or voice_pref)
@@ -146,54 +353,18 @@ def synthesize_line(text: str, out_path: str, *, provider_pref: str, language_na
 
         cached = _find_cached(provider, key)
         if cached:
-            shutil.copy2(cached, out_path)
-            return {'provider': provider, 'voice': voice, 'model': model, 'path': out_path, 'cached': True, 'attempts': attempts}
+            await run_in_threadpool(shutil.copy2, cached, out_path)
+            return {'provider': provider, 'voice': voice, 'model': model, 'path': out_path,
+                    'cached': True, 'attempts': attempts, 'trimmed': True, 'clip_seconds': None}
 
         try:
-            if provider == 'gemini':
-                key = api_keys.get_key('gemini')
-                if not key:
-                    attempts.append('gemini: no API key')
-                    continue
-                gemini_synthesize(key, text, out_path, model=model, voice=voice, style_instruction=style)
-            elif provider == 'openai':
-                key = api_keys.get_key('openai')
-                if not key:
-                    attempts.append('openai: no API key')
-                    continue
-                openai_synthesize(key, text, out_path, model=model, voice=voice,
-                                  instructions=style, speed=speed)
-            elif provider == 'edge':
-                import asyncio
-                from .providers import EdgeTTSProvider
-
-                asyncio.run(EdgeTTSProvider().synthesize(text, voice, out_path, language_name))
-            elif provider in OFFLINE_MULTILINGUAL_PROVIDERS:
-                from .voxcpm_local import VoxCPMProvider
-
-                VoxCPMProvider().synthesize(text, voice, out_path, language_name, speed=speed)
-            else:
-                attempts.append(f'{provider}: unknown provider')
-                continue
-
-            # A provider can "succeed" yet produce no audible audio — a header-only
-            # MP3 with no frames (that is what made exports come out with no voice).
-            if not _has_audio(Path(out_path)):
-                attempts.append(f'{provider}: produced no audible audio')
-                Path(out_path).unlink(missing_ok=True)
-                continue
-
-            strip_audio_silence(out_path)
-            _unavailable_until.pop((provider, lang_code), None)
-            _store_cache(provider, key, Path(out_path)) if provider in ('gemini', 'openai') else None
-            return {
-                'provider': provider,
-                'voice': voice,
-                'model': model,
-                'path': out_path,
-                'cached': False,
-                'attempts': attempts,
-            }
+            from_clip_cache, clip_seconds = await _speak(
+                provider, api_key, text, out_path, language_name=language_name, model=model,
+                voice=voice, style=style, speed=speed, on_rate_limited=on_rate_limited,
+            )
+        except _EngineSkipped as reason:
+            attempts.append(f'{provider}: {reason}')
+            continue
         except UnspeakableTextError as error:
             # The TEXT is the problem — a line with nothing speakable in it, not an
             # engine outage. No other engine speaks this language any better, so
@@ -202,6 +373,15 @@ def synthesize_line(text: str, out_path: str, *, provider_pref: str, language_na
             # for 600 seconds.
             attempts.append(f'{provider}: {error}')
             raise
+        except SpeechRateLimitedError as error:
+            # A passing condition. Blacklisting here is what used to silence a
+            # healthy engine for ten minutes over one busy minute, and moving on
+            # to the next engine changes the voice for the rest of the film.
+            attempts.append(f'{provider}: {error}')
+            _rate_limited_until[provider] = time.monotonic() + _RATE_LIMIT_MEMORY_SECONDS
+            if not allow_fallback:
+                raise
+            continue
         except SpeechUnavailableError as error:
             attempts.append(f'{provider}: {error}')
             unavailable.append(provider)
@@ -211,6 +391,31 @@ def synthesize_line(text: str, out_path: str, *, provider_pref: str, language_na
             attempts.append(f'{provider}: {error}')
             continue
 
+        # A provider can "succeed" yet produce no audible audio — a header-only
+        # MP3 with no frames (that is what made exports come out with no voice).
+        if not _has_audio(Path(out_path)):
+            attempts.append(f'{provider}: produced no audible audio')
+            Path(out_path).unlink(missing_ok=True)
+            continue
+
+        if clip_seconds is None:
+            clip_seconds = await run_in_threadpool(_trim_and_measure, out_path)
+        _unavailable_until.pop((provider, lang_code), None)
+        if provider in ('gemini', 'openai'):
+            await run_in_threadpool(_store_cache, provider, key, Path(out_path))
+        elif provider == 'edge' and not from_clip_cache:
+            await run_in_threadpool(_edge_remember, text, voice, language_name, Path(out_path), clip_seconds)
+        return {
+            'provider': provider,
+            'voice': voice,
+            'model': model,
+            'path': out_path,
+            'cached': from_clip_cache,
+            'attempts': attempts,
+            'trimmed': True,
+            'clip_seconds': clip_seconds,
+        }
+
     if unavailable and len(unavailable) == len(candidates):
         # Every engine that could run had no audio for this language: say so
         # plainly instead of burying it in the provider log.
@@ -219,6 +424,136 @@ def synthesize_line(text: str, out_path: str, *, provider_pref: str, language_na
             + ' '.join(attempts)
         )
     raise RuntimeError('All TTS providers failed: ' + '; '.join(attempts))
+
+
+async def synthesize_line_async(text: str, out_path: str, *, provider_pref: str, language_name: str,
+                                lang_code: str, voice_pref: str | None, model_pref: str | None,
+                                speed: float, emotion: str, intensity: int, character_profile: dict | None,
+                                analysis: dict, allow_fallback: bool = False,
+                                on_rate_limited: Callable[[float], None] | None = None) -> dict:
+    """Synthesize one line with acting directions, cache, and fallback, without blocking the event loop.
+
+    Returns {provider, voice, model, path, cached, attempts} as synthesize_line
+    does, plus trimmed (the clip has had its silence padding removed) and
+    clip_seconds (its length, or None when it could not be measured).
+
+    Edge — the engine that goes to the network for every line of a long dub —
+    runs natively on the caller's event loop, so several lines can be in flight
+    at once. The other engines are called one at a time from a worker thread.
+
+    A rate limit or a stalled connection is raised as SpeechRateLimitedError and
+    nothing is blacklisted, unless allow_fallback says to try the next engine.
+    `on_rate_limited`, when given, hears the length of every pause that starts
+    and 0.0 once a request goes through again.
+    """
+    profile = character_profile or {}
+    candidates = candidate_providers(provider_pref, lang_code, profile)
+    return await _synthesize_with(
+        candidates, text, out_path, language_name=language_name, lang_code=lang_code,
+        voice_pref=voice_pref, model_pref=model_pref, speed=speed, profile=profile,
+        analysis=analysis, allow_fallback=allow_fallback, on_rate_limited=on_rate_limited,
+    )
+
+
+async def synthesize_group_async(lines: list[str], out_paths: list[str], *, provider_pref: str,
+                                 language_name: str, lang_code: str, voice_pref: str | None,
+                                 model_pref: str | None, speed: float, emotion: str, intensity: int,
+                                 character_profile: dict | None, analyses: list[dict],
+                                 allow_fallback: bool = False,
+                                 on_rate_limited: Callable[[float], None] | None = None) -> list[dict]:
+    """Speak consecutive lines of one speaker. One result per line, each as synthesize_line_async returns.
+
+    Edge can take the whole run of lines in one request (EdgeTTSProvider.synthesize_lines)
+    and the saved clips cover the run as a unit. Every other engine — and Edge
+    whenever the lines cannot be cut apart reliably — speaks the lines one by one,
+    exactly as synthesize_line_async does.
+    """
+    profile = character_profile or {}
+
+    async def one_by_one(candidates: list[str]) -> list[dict]:
+        return [
+            await _synthesize_with(
+                candidates, line, out_path, language_name=language_name, lang_code=lang_code,
+                voice_pref=voice_pref, model_pref=model_pref, speed=speed, profile=profile,
+                analysis=analysis, allow_fallback=allow_fallback, on_rate_limited=on_rate_limited,
+            )
+            for line, out_path, analysis in zip(lines, out_paths, analyses)
+        ]
+
+    candidates = candidate_providers(provider_pref, lang_code, profile)
+    edge_blocked = time.monotonic() < _unavailable_until.get(('edge', lang_code), 0.0)
+    # A run that agreed to change engine does not ask Edge for the next run of lines
+    # only to wait out the same retries again; one line at a time is the same rule.
+    edge_recently_rate_limited = (
+        allow_fallback and time.monotonic() < _rate_limited_until.get('edge', 0.0)
+    )
+    if candidates[:1] == ['edge'] and not edge_blocked and not edge_recently_rate_limited:
+        from .providers import EdgeTTSProvider
+
+        voice = _default_voice('edge', profile.get('voice') or voice_pref)
+        spoken_as = ' '.join(lines)
+        stem = edge_clip_name(EdgeTTSProvider._select_voice(voice, language_name), spoken_as)
+        saved = await run_in_threadpool(_edge_saved_clips, stem, len(lines))
+        if saved:
+            for clip, out_path in zip(saved, out_paths):
+                Path(out_path).parent.mkdir(parents=True, exist_ok=True)    # as a fresh request would
+                await run_in_threadpool(shutil.copy2, clip['path'], out_path)
+            return [
+                {'provider': 'edge', 'voice': voice, 'model': None, 'path': out_path, 'cached': True,
+                 'attempts': [], 'trimmed': True, 'clip_seconds': clip['seconds']}
+                for clip, out_path in zip(saved, out_paths)
+            ]
+
+        options = {'on_rate_limited': on_rate_limited} if on_rate_limited is not None else {}
+        try:
+            spoken = await EdgeTTSProvider().synthesize_lines(lines, voice, out_paths, language_name, **options)
+        except SpeechRateLimitedError:
+            if not allow_fallback:
+                raise
+            # Edge has had all its retries: the lines go to the next engine without repeating them.
+            return await one_by_one(candidates[1:])
+
+        def line_result(out_path: str, seconds: float | None, cached: bool) -> dict:
+            return {'provider': 'edge', 'voice': voice, 'model': None, 'path': out_path, 'cached': cached,
+                    'attempts': [], 'trimmed': True, 'clip_seconds': seconds}
+
+        if spoken is not None and all(_has_audio(Path(out_path)) for out_path in out_paths):
+            results = []
+            lengths: list[float | None] = []
+            for out_path in out_paths:
+                seconds = await run_in_threadpool(_trim_and_measure, out_path)
+                lengths.append(seconds)
+                results.append(line_result(out_path, seconds, False))
+            await run_in_threadpool(
+                _edge_remember_run, stem, [Path(out_path) for out_path in out_paths], lengths,
+            )
+            return results
+        for out_path in out_paths:
+            Path(out_path).unlink(missing_ok=True)
+        # The lines could not be cut apart, or one of them came back silent.
+
+    return await one_by_one(candidates)
+
+
+def synthesize_line(text: str, out_path: str, *, provider_pref: str, language_name: str,
+                    lang_code: str, voice_pref: str | None, model_pref: str | None,
+                    speed: float, emotion: str, intensity: int, character_profile: dict | None,
+                    analysis: dict) -> dict:
+    """Synthesize one line with acting directions, cache, and fallback.
+
+    The blocking form of synthesize_line_async, for callers that already run in
+    a worker thread: a single line regenerated from the editor, a preview, an
+    overlap fix. A whole dub uses synthesize_line_async instead.
+
+    Returns {provider, voice, model, path, cached, attempts}.
+    """
+    return asyncio.run(
+        synthesize_line_async(
+            text, out_path, provider_pref=provider_pref, language_name=language_name,
+            lang_code=lang_code, voice_pref=voice_pref, model_pref=model_pref, speed=speed,
+            emotion=emotion, intensity=intensity, character_profile=character_profile, analysis=analysis,
+        )
+    )
 
 
 def strip_audio_silence(path: str) -> None:

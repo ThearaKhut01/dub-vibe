@@ -2013,6 +2013,18 @@ _TRANSIENT_ERROR_NAMES = frozenset({
 _HTTP_REFUSAL_IN_MESSAGE = re.compile(r'\b(429|403)\b|Too Many Requests|Forbidden')
 
 
+def _error_text(error: BaseException) -> str:
+    """An exception's message, or '' when it cannot be rendered.
+
+    aiohttp's errors format a URL from their request details; an error built
+    without them raises from str(). A failure must still be sorted correctly.
+    """
+    try:
+        return str(error)
+    except Exception:  # noqa: BLE001 - the message is a hint, never a requirement
+        return ''
+
+
 def _edge_error_reason(error: BaseException) -> str | None:
     """Why a failed Edge request should clear up on its own, or None when it will not.
 
@@ -2020,16 +2032,19 @@ def _edge_error_reason(error: BaseException) -> str | None:
     the socket was dropped), or 'stalled' (no answer inside the request timeout).
     A refusal to speak this text or this language is deliberately not listed:
     that is the engine's own verdict, not a passing condition.
+
+    Decided from what the error IS — its class, its status — and only then from
+    its wording, which a library may fail to produce.
     """
     if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
         return 'stalled'
-    message = str(error)
-    status = getattr(error, 'status', None)
-    if status in (429, 403) or _HTTP_REFUSAL_IN_MESSAGE.search(message):
+    if getattr(error, 'status', None) in (429, 403):
         return 'rate_limited'
     names = {base.__name__ for base in type(error).__mro__}
     if names & _TRANSIENT_ERROR_NAMES or isinstance(error, ConnectionError):
         return 'unreachable'
+    if _HTTP_REFUSAL_IN_MESSAGE.search(_error_text(error)):
+        return 'rate_limited'
     return None
 
 
@@ -2055,7 +2070,7 @@ def _edge_refused_audio(error: BaseException) -> bool:
     names = {base.__name__ for base in type(error).__mro__}
     if 'ConnectionClosedBeforeAudio' in names:
         return False
-    return 'NoAudioReceived' in names or 'No audio' in str(error)
+    return 'NoAudioReceived' in names or 'No audio' in _error_text(error)
 
 
 def _mp3_frame_seconds(header: bytes) -> float | None:
@@ -2222,6 +2237,17 @@ class EdgeTTSProvider(TextToSpeechProvider):
         return selected_voice
 
     @staticmethod
+    def _require_voice_for(voice: str, language: str) -> None:
+        """Refuse a language Edge has no voice for.
+
+        The one condition in which another engine should speak the line: nothing
+        can make Edge say it. Without this check the line went out in an English
+        voice and came back mispronounced or silent.
+        """
+        if not _NEURAL_ID_RE.match(voice or '') and not any(lang == language for lang, _ in EDGE_LANGUAGE_VOICES):
+            raise SpeechUnavailableError(f'Edge TTS has no {language} voice.')
+
+    @staticmethod
     async def _stream(text: str, voice: str, output: Path) -> list[tuple[int, int, str]]:
         """Write the audio for `text` to `output`; returns the service's word timings.
 
@@ -2295,6 +2321,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
             raise self._unspeakable(text, language)
 
         selected_voice = self._select_voice(voice, language)
+        self._require_voice_for(voice, language)
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
         last_error: Exception | None = None
@@ -2374,6 +2401,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
             if not _text_speakable(line, language, voice):
                 raise self._unspeakable(line, language)
         selected_voice = self._select_voice(voice, language)
+        self._require_voice_for(voice, language)
         if selected_voice in _VOICES_WITHOUT_WORD_TIMINGS:
             return None
 

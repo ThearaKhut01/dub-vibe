@@ -14,6 +14,7 @@ import type {
   TimelineSegment,
   TranslationCacheStats,
   WhisperModelInfo,
+  WorkflowProgressMessage,
   WorkflowStep,
 } from '../types';
 
@@ -92,6 +93,7 @@ interface StudioState {
   selectModel: (modelId: string) => Promise<void>;
   setDevice: (device: 'auto' | 'cuda' | 'cpu') => Promise<void>;
   cancelTranscription: () => Promise<void>;
+  cancelDubbing: () => Promise<void>;
   downloadQwen: () => Promise<void>;
   deleteQwen: () => Promise<void>;
   downloadNllb: () => Promise<void>;
@@ -128,7 +130,7 @@ interface StudioState {
   createProject: (name: string, mode: 'EDIT' | 'DUB', targetLanguage?: string) => Promise<ProjectSummary>;
   uploadMedia: (projectId: string, file: File) => Promise<void>;
   runChunk: (chunkSeconds: number | null) => Promise<{ message?: string } | undefined>;
-  runWorkflowStep: (workflow: 'transcribe' | 'translate' | 'tts', projectId?: string, options?: { targetLanguage?: string; voice?: string; transcribeLanguage?: string; beamSize?: number; ttsProvider?: string; ttsModel?: string; emotion?: string; intensity?: number; speed?: number; acting?: boolean; openaiActing?: boolean; openaiReview?: boolean; translationProvider?: string; retranslate?: boolean }) => Promise<void>;
+  runWorkflowStep: (workflow: 'transcribe' | 'translate' | 'tts', projectId?: string, options?: { targetLanguage?: string; voice?: string; transcribeLanguage?: string; beamSize?: number; ttsProvider?: string; ttsModel?: string; emotion?: string; intensity?: number; speed?: number; acting?: boolean; openaiActing?: boolean; openaiReview?: boolean; translationProvider?: string; retranslate?: boolean }) => Promise<{ cancelled: boolean; kept: number }>;
   runExport: (options: {
     includeSubtitles: boolean;
     burnSubtitles: boolean;
@@ -208,9 +210,34 @@ const initialMedia: MediaAsset[] = [];
 const initialProjectList: ProjectSummary[] = [];
 const apiBase = import.meta.env.DEV ? '' : 'http://127.0.0.1:8001';
 
+/** Most calls answer at once; past this the service is treated as not answering. */
+const REQUEST_TIMEOUT_MS = 30_000;
+/** Calls that legitimately take minutes: a provider test, a voice preview, opening Chrome. */
+const SLOW_REQUEST_TIMEOUT_MS = 180_000;
+
+/**
+ * `fetch` that gives up after `timeoutMs`. A job that runs for as long as it takes
+ * (a dub, an export, an upload) passes 0 and waits, exactly as before.
+ */
+export const fetchWithTimeout = async (input: RequestInfo | URL, init?: RequestInit, timeoutMs: number = REQUEST_TIMEOUT_MS): Promise<Response> => {
+  if (!timeoutMs) return fetch(input, init);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') {
+      throw new Error('The local processing service did not answer in time.');
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+  }
+};
+
 const readJson = async <T>(input: RequestInfo | URL): Promise<T> => {
   const url = typeof input === 'string' ? `${apiBase}${input}` : input;
-  const response = await fetch(url);
+  const response = await fetchWithTimeout(url, undefined);
   if (!response.ok) {
     throw new Error(`Request failed: ${response.status}`);
   }
@@ -310,13 +337,24 @@ const STAGE_TO_STEP: Record<string, string> = {
 
 let progressSocket: WebSocket | null = null;
 let progressRetryTimer: number | undefined;
+// A service that is starting up or has stopped is asked again after 1, 2, 4, 8 and
+// then every 15 seconds, instead of every 5 seconds for as long as it is down.
+const PROGRESS_RETRY_MIN_DELAY = 1000;
+const PROGRESS_RETRY_MAX_DELAY = 15000;
+let progressRetryDelay = PROGRESS_RETRY_MIN_DELAY;
+
+// Spread onto the voice step when a run starts or ends: the line counts and the
+// rate-limit flag describe one run, and are not worth keeping once it is over.
+const NO_DUB_COUNTS = { segmentsCompleted: undefined, segmentsTotal: undefined, segmentsCached: undefined, rateLimited: false };
 
 const scheduleProgressReconnect = () => {
   if (progressRetryTimer !== undefined) return;
+  const delay = progressRetryDelay;
+  progressRetryDelay = Math.min(PROGRESS_RETRY_MAX_DELAY, delay * 2);
   progressRetryTimer = window.setTimeout(() => {
     progressRetryTimer = undefined;
     connectProgressSocket();
-  }, 5000);
+  }, delay);
 };
 
 const connectProgressSocket = () => {
@@ -332,13 +370,27 @@ const connectProgressSocket = () => {
     return;
   }
   progressSocket = socket;
+  socket.onopen = () => {
+    // Connected: the next drop starts the backoff over from its shortest wait.
+    progressRetryDelay = PROGRESS_RETRY_MIN_DELAY;
+  };
   socket.onmessage = (event) => {
     try {
-      const message = JSON.parse(String(event.data)) as { project_id: string; stage: string; progress: number; message: string; engine?: string | null; type?: string };
+      const message = JSON.parse(String(event.data)) as WorkflowProgressMessage;
       // Live API frames ride the same socket; they are the Live tab's business.
       if (message.type === 'api_event') return;
       useStudioStore.getState().appendLog(`[${message.stage}] ${message.message}`);
       const stepId = STAGE_TO_STEP[message.stage];
+      // Only a dub counts its lines. The counts describe the run in progress, so
+      // they belong on the step while it runs and are not worth keeping after it.
+      const dubCounts = stepId === 'voice' && message.completed_segments !== undefined
+        ? {
+            segmentsCompleted: message.completed_segments,
+            segmentsTotal: message.total_segments,
+            segmentsCached: message.cached_segments,
+            rateLimited: message.rate_limited === true,
+          }
+        : {};
       useStudioStore.setState((state) => {
         if (!state.project.id || message.project_id !== state.project.id) return state;
         return {
@@ -347,7 +399,7 @@ const connectProgressSocket = () => {
           ...(message.stage === 'Separating audio' && message.engine ? { activeSeparateEngine: message.engine } : {}),
           workflowSteps: stepId
             ? state.workflowSteps.map((step) => step.id === stepId
-              ? { ...step, status: 'Active', detail: message.message, progress: message.progress }
+              ? { ...step, status: 'Active', detail: message.message, progress: message.progress, ...dubCounts }
               : step)
             : state.workflowSteps,
         };
@@ -420,11 +472,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().appendLog('Separating original audio into voice and sound effects (this can take a while on CPU)...');
     set((state) => ({ project: { ...state.project, status: 'Processing' }, activeSeparateEngine: null }));
     try {
-      const response = await fetch(`${apiBase}/api/process/separate`, {
+      const response = await fetchWithTimeout(`${apiBase}/api/process/separate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ project_id: projectId, workflow: 'separate' }),
-      });
+      }, 0);
       if (!response.ok) {
         const problem = await response.json().catch(() => ({}));
         throw new Error(problem.detail ?? `Unable to separate the audio (HTTP ${response.status})`);
@@ -460,7 +512,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   downloadModel: async (modelId) => {
     const model = get().models.find((item) => item.id === modelId);
     get().appendLog(`Downloading ${model?.name ?? modelId}...`);
-    const response = await fetch(`${apiBase}/api/models/faster-whisper/${modelId}/download`, { method: 'POST' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/faster-whisper/${modelId}/download`, { method: 'POST' });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       get().appendLog(problem.detail ?? `Unable to start the download (HTTP ${response.status})`, 'error');
@@ -469,7 +521,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     void get().refreshModels();
   },
   deleteModel: async (modelId) => {
-    const response = await fetch(`${apiBase}/api/models/faster-whisper/${modelId}`, { method: 'DELETE' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/faster-whisper/${modelId}`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete the model (HTTP ${response.status})`);
@@ -479,7 +531,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   loadModel: async (modelId) => {
     get().appendLog(`Loading ${modelId} into memory...`);
-    const response = await fetch(`${apiBase}/api/models/faster-whisper/${modelId}/load`, { method: 'POST' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/faster-whisper/${modelId}/load`, { method: 'POST' }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       get().appendLog(problem.detail ?? `Unable to load the model (HTTP ${response.status})`, 'error');
@@ -489,12 +541,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshModels();
   },
   unloadModel: async (modelId) => {
-    await fetch(`${apiBase}/api/models/faster-whisper/${modelId}/unload`, { method: 'POST' });
+    await fetchWithTimeout(`${apiBase}/api/models/faster-whisper/${modelId}/unload`, { method: 'POST' });
     get().appendLog(`Model unloaded from memory: ${modelId}`);
     await get().refreshModels();
   },
   selectModel: async (modelId) => {
-    const response = await fetch(`${apiBase}/api/models/settings`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/settings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ selected_whisper_model: modelId }),
@@ -506,7 +558,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshModels();
   },
   setDevice: async (device) => {
-    const response = await fetch(`${apiBase}/api/models/settings`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/settings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ device }),
@@ -518,15 +570,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   cancelTranscription: async () => {
     const projectId = get().project.id;
-    await fetch(`${apiBase}/api/process/transcribe/cancel`, {
+    await fetchWithTimeout(`${apiBase}/api/process/transcribe/cancel`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ project_id: projectId }),
     }).catch(() => undefined);
     get().appendLog('Cancelling transcription...');
   },
+  cancelDubbing: async () => {
+    const projectId = get().project.id;
+    await fetchWithTimeout(`${apiBase}/api/process/tts/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_id: projectId }),
+    }).catch(() => undefined);
+    get().appendLog('Cancelling dubbing...');
+  },
   downloadQwen: async () => {
-    const response = await fetch(`${apiBase}/api/models/qwen/download`, { method: 'POST' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/qwen/download`, { method: 'POST' });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to start the Qwen download (HTTP ${response.status})`);
@@ -534,7 +595,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     void get().refreshModels();
   },
   deleteQwen: async () => {
-    const response = await fetch(`${apiBase}/api/models/qwen`, { method: 'DELETE' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/qwen`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete Qwen (HTTP ${response.status})`);
@@ -542,7 +603,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshModels();
   },
   downloadNllb: async () => {
-    const response = await fetch(`${apiBase}/api/models/nllb/download`, { method: 'POST' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/nllb/download`, { method: 'POST' });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to start the NLLB download (HTTP ${response.status})`);
@@ -550,7 +611,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     void get().refreshModels();
   },
   deleteNllb: async () => {
-    const response = await fetch(`${apiBase}/api/models/nllb`, { method: 'DELETE' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/nllb`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete NLLB (HTTP ${response.status})`);
@@ -558,7 +619,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshModels();
   },
   downloadDemucs: async () => {
-    const response = await fetch(`${apiBase}/api/models/demucs/download`, { method: 'POST' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/demucs/download`, { method: 'POST' });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to start the Demucs download (HTTP ${response.status})`);
@@ -566,7 +627,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     void get().refreshModels();
   },
   deleteDemucs: async () => {
-    const response = await fetch(`${apiBase}/api/models/demucs`, { method: 'DELETE' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/demucs`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete Demucs (HTTP ${response.status})`);
@@ -574,7 +635,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshModels();
   },
   downloadVoxcpm: async () => {
-    const response = await fetch(`${apiBase}/api/models/voxcpm/download`, { method: 'POST' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/voxcpm/download`, { method: 'POST' });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to start the VoxCPM2 download (HTTP ${response.status})`);
@@ -582,7 +643,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     void get().refreshModels();
   },
   deleteVoxcpm: async () => {
-    const response = await fetch(`${apiBase}/api/models/voxcpm`, { method: 'DELETE' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/voxcpm`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete VoxCPM2 (HTTP ${response.status})`);
@@ -590,7 +651,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshModels();
   },
   downloadGender: async () => {
-    const response = await fetch(`${apiBase}/api/models/gender/download`, { method: 'POST' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/gender/download`, { method: 'POST' });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to start the gender classifier download (HTTP ${response.status})`);
@@ -598,7 +659,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     void get().refreshModels();
   },
   deleteGender: async () => {
-    const response = await fetch(`${apiBase}/api/models/gender`, { method: 'DELETE' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/gender`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete the gender classifier (HTTP ${response.status})`);
@@ -606,7 +667,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshModels();
   },
   downloadCudaPack: async () => {
-    const response = await fetch(`${apiBase}/api/models/cuda-pack/download`, { method: 'POST' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/cuda-pack/download`, { method: 'POST' });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to start the GPU pack download (HTTP ${response.status})`);
@@ -614,7 +675,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     void get().refreshModels();
   },
   deleteCudaPack: async () => {
-    const response = await fetch(`${apiBase}/api/models/cuda-pack`, { method: 'DELETE' });
+    const response = await fetchWithTimeout(`${apiBase}/api/models/cuda-pack`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete the GPU pack (HTTP ${response.status})`);
@@ -623,11 +684,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   detectSpeakers: async () => {
     const projectId = get().project.id;
-    const response = await fetch(`${apiBase}/api/process/speaker`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/process/speaker`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ project_id: projectId }),
-    });
+    }, 0);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Speaker detection failed (HTTP ${response.status})`);
@@ -641,11 +702,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   cutRange: async (start, end, mode) => {
     const projectId = get().project.id;
-    const response = await fetch(`${apiBase}/api/projects/${projectId}/cut`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/cut`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ project_id: projectId, start, end, cut_mode: mode }),
-    });
+    }, 0);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Cutting failed (HTTP ${response.status})`);
@@ -680,7 +741,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().patchSegmentLocal(segmentId, patch);
     let response: Response;
     try {
-      response = await fetch(`${apiBase}/api/projects/${projectId}/segments/${segmentId}`, {
+      response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/segments/${segmentId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
@@ -700,7 +761,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
   generateSegmentAudio: async (projectId, segmentId, options) => {
-    const response = await fetch(`${apiBase}/api/projects/${projectId}/segments/${segmentId}/tts`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/segments/${segmentId}/tts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -709,7 +770,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         target_language: options.targetLanguage,
         speed: options.speed ?? 1,
       }),
-    });
+    }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to generate audio (HTTP ${response.status})`);
@@ -745,9 +806,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     return { gender: genderOf(audio.gender) };
   },
   detectSegmentGenders: async (projectId) => {
-    const response = await fetch(`${apiBase}/api/projects/${projectId}/segments/detect-genders`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/segments/detect-genders`, {
       method: 'POST',
-    });
+    }, 0);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to detect voices (HTTP ${response.status})`);
@@ -769,7 +830,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     };
   },
   createSegment: async (projectId, timing) => {
-    const response = await fetch(`${apiBase}/api/projects/${projectId}/segments`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/segments`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(timing),
@@ -803,7 +864,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     };
     const [text1, text2] = splitText(segment.text);
     const [translation1, translation2] = splitText(segment.translation || '');
-    const response = await fetch(`${apiBase}/api/projects/${projectId}/segments/${segmentId}/split`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/segments/${segmentId}/split`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ at, text1, text2, translation1, translation2 }),
@@ -832,7 +893,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().appendLog('Segment split in two. Re-dub to regenerate the audio.', 'success');
   },
   mergeSegmentWithNext: async (projectId, segmentId) => {
-    const response = await fetch(`${apiBase}/api/projects/${projectId}/segments/${segmentId}/merge-next`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/segments/${segmentId}/merge-next`, {
       method: 'POST',
     });
     if (!response.ok) {
@@ -858,7 +919,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().appendLog('Segments merged. Re-dub to regenerate the audio.', 'success');
   },
   deleteSegment: async (projectId, segmentId) => {
-    const response = await fetch(`${apiBase}/api/projects/${projectId}/segments/${segmentId}`, { method: 'DELETE' });
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/segments/${segmentId}`, { method: 'DELETE' });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete the segment (HTTP ${response.status})`);
@@ -886,7 +947,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
   setProviderKey: async (provider, key) => {
-    const response = await fetch(`${apiBase}/api/providers/${provider}/key`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/providers/${provider}/key`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key }),
@@ -899,12 +960,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshVoiceConfig();
   },
   removeProviderKey: async (provider) => {
-    await fetch(`${apiBase}/api/providers/${provider}/key`, { method: 'DELETE' });
+    await fetchWithTimeout(`${apiBase}/api/providers/${provider}/key`, { method: 'DELETE' });
     get().appendLog(`${provider} API key removed.`);
     await get().refreshVoiceConfig();
   },
   setCustomApi: async (config) => {
-    const response = await fetch(`${apiBase}/api/providers/custom/config`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/providers/custom/config`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config),
@@ -917,7 +978,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshVoiceConfig();
   },
   testProvider: async (provider) => {
-    const response = await fetch(`${apiBase}/api/providers/${provider}/test`, { method: 'POST' });
+    const response = await fetchWithTimeout(`${apiBase}/api/providers/${provider}/test`, { method: 'POST' }, SLOW_REQUEST_TIMEOUT_MS);
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(payload.detail ?? `Connection test failed (HTTP ${response.status})`);
@@ -930,11 +991,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     };
   },
   previewLine: async (payload) => {
-    const response = await fetch(`${apiBase}/api/tts/preview`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/tts/preview`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    });
+    }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Preview failed (HTTP ${response.status})`);
@@ -954,7 +1015,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   saveCharacters: async (characters) => {
     const projectId = get().project.id;
-    const response = await fetch(`${apiBase}/api/projects/${projectId}/characters`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/characters`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ characters }),
@@ -1044,7 +1105,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
   deleteProject: async (projectId) => {
-    const response = await fetch(`${apiBase}/api/projects/${projectId}`, { method: 'DELETE' });
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       throw new Error(`Unable to delete the project (HTTP ${response.status})`);
     }
@@ -1054,7 +1115,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshProjects();
   },
   clearAllProjects: async () => {
-    const response = await fetch(`${apiBase}/api/projects`, { method: 'DELETE' });
+    const response = await fetchWithTimeout(`${apiBase}/api/projects`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
     if (!response.ok) {
       throw new Error(`Unable to clear the project history (HTTP ${response.status})`);
     }
@@ -1063,7 +1124,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().refreshProjects();
   },
   createProject: async (name, mode, targetLanguage = 'Khmer') => {
-    const response = await fetch(`${apiBase}/api/projects`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/projects`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, mode, target_language: targetLanguage }),
@@ -1105,10 +1166,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   uploadMedia: async (projectId, file) => {
     const form = new FormData();
     form.append('file', file);
-    const response = await fetch(`${apiBase}/api/projects/${projectId}/media`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/media`, {
       method: 'POST',
       body: form,
-    });
+    }, 0);
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
       throw new Error(payload.detail ?? `Unable to import video (HTTP ${response.status})`);
@@ -1151,11 +1212,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         : step),
     }));
     try {
-      const response = await fetch(`${apiBase}/api/process/chunk`, {
+      const response = await fetchWithTimeout(`${apiBase}/api/process/chunk`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ project_id: projectId, workflow: 'chunk', chunk_seconds: chunkSeconds }),
-      });
+      }, 0);
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
         throw new Error(payload.detail ?? `Unable to split the video (HTTP ${response.status})`);
@@ -1199,12 +1260,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       activeTranslateEngine: null,
       activeSeparateEngine: null,
       workflowSteps: state.workflowSteps.map((step) => step.id === stepId
-        ? { ...step, status: 'Active', detail: `${label}...`, progress: 20 }
+        // A new dub starts without the counts of the last one; they arrive with its first frame.
+        ? { ...step, status: 'Active', detail: `${label}...`, progress: 20, ...NO_DUB_COUNTS }
         : step),
     }));
 
     try {
-      const response = await fetch(`${apiBase}/api/process/${workflow}`, {
+      const response = await fetchWithTimeout(`${apiBase}/api/process/${workflow}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1225,7 +1287,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           translation_provider: options?.translationProvider ?? 'auto',
           retranslate: Boolean(options?.retranslate),
         }),
-      });
+      }, 0);
 
       if (!response.ok) {
         const problem = await response.json().catch(() => ({}));
@@ -1234,8 +1296,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
       const payload = await response.json();
       const computedProgress = workflow === 'transcribe' ? 58 : workflow === 'translate' ? 82 : 96;
+      // A cancelled dub keeps the lines it finished: pressing Dub again goes on from there.
+      const dubCancelled = workflow === 'tts' && Boolean(payload.result?.cancelled);
       if (workflow === 'transcribe' && payload.result?.cancelled) {
         get().appendLog(`Transcription cancelled — ${payload.result.segments?.length ?? 0} segments kept.`, 'info');
+      } else if (dubCancelled) {
+        get().appendLog(`Dubbing cancelled — ${payload.result.segments?.length ?? 0} line(s) kept. Press Dub to resume where it stopped.`, 'info');
       } else {
         get().appendLog(`${label} complete.`, 'success');
       }
@@ -1247,7 +1313,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           status: 'Ready',
         },
         workflowSteps: state.workflowSteps.map((step) => step.id === stepId
-          ? { ...step, status: 'Completed', detail: `${label} complete`, progress: 100 }
+          ? dubCancelled
+            // Not finished: the bar stays where the dub stopped and says how to go on.
+            ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result.segments?.length ?? 0} line(s) kept. Press Dub to resume`, ...NO_DUB_COUNTS }
+            : { ...step, status: 'Completed', detail: `${label} complete`, progress: 100, ...NO_DUB_COUNTS }
           : step),
         transcript: workflow === 'transcribe' && Array.isArray(payload.result?.segments)
           ? payload.result.segments.map((segment: any, index: number) => ({
@@ -1304,18 +1373,20 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           }))
           : state.dubAudioSegments,
       }));
+      // A cancelled dub keeps its finished lines: the caller says so instead of "complete".
+      return { cancelled: dubCancelled, kept: payload.result?.segments?.length ?? 0 };
     } catch (error) {
       set((state) => ({
         project: { ...state.project, status: 'Ready' },
         workflowSteps: state.workflowSteps.map((step) => step.id === stepId
-          ? { ...step, status: 'Failed', detail: error instanceof Error ? error.message : 'Workflow failed' }
+          ? { ...step, status: 'Failed', detail: error instanceof Error ? error.message : 'Workflow failed', ...NO_DUB_COUNTS }
           : step),
       }));
       throw error;
     }
   },
   runExport: async (options) => {
-    const response = await fetch(`${apiBase}/api/process/export`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/process/export`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1335,7 +1406,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         // The preview and this export read the same normalised design values.
         design: designPayload(useDesignStore.getState()),
       }),
-    });
+    }, 0);
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       const message = problem.detail ?? `Unable to export subtitles (HTTP ${response.status})`;
@@ -1426,7 +1497,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
   selectChromeProfile: async (profileId) => {
-    const response = await fetch(`${apiBase}/api/chrome/profiles/select`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/chrome/profiles/select`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ profile_id: profileId }),
@@ -1444,11 +1515,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().appendLog(`Chrome profile selected (${body.selected?.profile_folder ?? profileId}).`, 'success');
   },
   validateChromeProfile: async (profileId) => {
-    const response = await fetch(`${apiBase}/api/chrome/profiles/validate`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/chrome/profiles/validate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ profile_id: profileId }),
-    });
+    }, SLOW_REQUEST_TIMEOUT_MS);
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(body.detail ?? `Gemini validation failed (HTTP ${response.status})`);
@@ -1467,7 +1538,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
   clearTranslationCache: async () => {
-    const response = await fetch(`${apiBase}/api/translation-cache/clear`, { method: 'POST' });
+    const response = await fetchWithTimeout(`${apiBase}/api/translation-cache/clear`, { method: 'POST' });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(body.detail ?? `Unable to clear the translation memory (HTTP ${response.status})`);
@@ -1477,7 +1548,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     return Number(body.removed ?? 0);
   },
   loadChromeChats: async (limit = 15) => {
-    const response = await fetch(`${apiBase}/api/chrome/profiles/chats?limit=${limit}`);
+    const response = await fetchWithTimeout(`${apiBase}/api/chrome/profiles/chats?limit=${limit}`, undefined, SLOW_REQUEST_TIMEOUT_MS);
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(body.detail ?? `Gemini's chat list could not be read (HTTP ${response.status})`);
@@ -1485,11 +1556,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     return Array.isArray(body.chats) ? (body.chats as string[]) : [];
   },
   setChromeSharedWindow: async (enabled) => {
-    const response = await fetch(`${apiBase}/api/chrome/profiles/shared-window`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/chrome/profiles/shared-window`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled }),
-    });
+    }, SLOW_REQUEST_TIMEOUT_MS);
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(body.detail ?? `Unable to change the shared window mode (HTTP ${response.status})`);
@@ -1501,11 +1572,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     );
   },
   chooseChromeAccount: async (profileId) => {
-    const response = await fetch(`${apiBase}/api/chrome/profiles/choose-account`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/chrome/profiles/choose-account`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ profile_id: profileId }),
-    });
+    }, SLOW_REQUEST_TIMEOUT_MS);
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(body.detail ?? `Google's account chooser could not be opened (HTTP ${response.status})`);
@@ -1513,11 +1584,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     return body as ChromeProfileValidation;
   },
   openChromeProfileManually: async (profileId) => {
-    const response = await fetch(`${apiBase}/api/chrome/profiles/open-manual`, {
+    const response = await fetchWithTimeout(`${apiBase}/api/chrome/profiles/open-manual`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ profile_id: profileId }),
-    });
+    }, SLOW_REQUEST_TIMEOUT_MS);
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(body.detail ?? `Chrome could not be opened (HTTP ${response.status})`);

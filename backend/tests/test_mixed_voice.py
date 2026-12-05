@@ -98,12 +98,12 @@ def test_dub_run_uses_detected_genders_for_mixed(tmp_path, monkeypatch):
 
     used_voices: list[str] = []
 
-    def fake_synthesize_line(text, out_path, **kwargs):
+    async def fake_synthesize_line(text, out_path, **kwargs):
         used_voices.append(str(kwargs['voice_pref']))
         Path(out_path).write_bytes(b'mp3')
         return {'provider': 'edge', 'voice': kwargs['voice_pref'], 'path': out_path}
 
-    monkeypatch.setattr(main.tts_service, 'synthesize_line', fake_synthesize_line)
+    monkeypatch.setattr(main.tts_service, 'synthesize_line_async', fake_synthesize_line)
     pid = 'mixed-gender-dub'
     main.projects[pid] = {
         'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': 'movie.mp4',

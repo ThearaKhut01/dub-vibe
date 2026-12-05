@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,53 @@ GENDER_VOICES = {'male': 'Male Voice A', 'female': 'Female Voice B'}
 def voice_for_gender(gender: str | None) -> str:
     """Map the editor's Male/Female choice to the app's Edge voice label."""
     return GENDER_VOICES.get(str(gender or '').strip().lower(), GENDER_VOICES['male'])
+
+
+# Consecutive lines of one speaker said with less silence than this between them
+# are spoken as one request, as long as the run stays within this many characters.
+MERGE_MAX_GAP = 0.3
+MERGE_MAX_CHARS = 250
+# Cue times are floats rounded to the millisecond; 2.3 - 2.0 is just under 0.3.
+# The tolerance keeps "a pause of exactly 0.3 s" on the side of a real pause.
+_GAP_TOLERANCE = 1e-9
+
+
+def group_lines_for_tts(segments: list[dict[str, Any]], voice_of: Callable[[int], str], *,
+                        max_gap: float = MERGE_MAX_GAP, max_chars: int = MERGE_MAX_CHARS,
+                        can_merge: Callable[[int], bool] | None = None) -> list[list[int]]:
+    """Group consecutive segments to speak as one request: the indexes of each group, in order.
+
+    Two lines join only when the same speaker says them in the same voice with
+    less than `max_gap` seconds of silence in between, and the run stays within
+    `max_chars` characters. A speaker change or a real pause keeps lines apart.
+    `can_merge(i)` rules single lines out, so one with nothing speakable in it is
+    still reported on its own.
+
+    Fewer, longer requests are what keeps a long dub inside the voice service's
+    rate limit. The audio comes back as one clip per line again either way, so
+    every line keeps its own timing.
+    """
+    groups: list[list[int]] = []
+    lengths: list[int] = []
+    # A group that holds a line which may not be merged accepts no further line.
+    closed: list[bool] = []
+    for index, segment in enumerate(segments):
+        text = str(segment.get('translation') or '')
+        mergeable = can_merge is None or can_merge(index)
+        previous = groups[-1] if groups else None
+        if previous and mergeable and not closed[-1]:
+            before = segments[previous[-1]]
+            gap = float(segment.get('start') or 0) - float(before.get('end') or 0)
+            if (gap < max_gap - _GAP_TOLERANCE and before.get('speaker') == segment.get('speaker')
+                    and voice_of(previous[-1]) == voice_of(index)
+                    and lengths[-1] + 1 + len(text) <= max_chars):
+                previous.append(index)
+                lengths[-1] += 1 + len(text)
+                continue
+        groups.append([index])
+        lengths.append(len(text))
+        closed.append(not mergeable)
+    return groups
 
 
 def segment_audio_dir(project_id: str, data_root: Path) -> Path:
@@ -83,6 +131,11 @@ def synthesize_segment(
         'path': str(final_path),
         'generated_text': text,
         'previous_path': previous.get('path') if previous else None,
+        # Set by the voice service: the clip has had its silence padding removed
+        # and its length was measured then. The caller keeps `trimmed` on the
+        # stored entry and takes `clip_seconds` off to fit the clip without a probe.
+        'trimmed': bool(result.get('trimmed')),
+        'clip_seconds': result.get('clip_seconds'),
     }
 
 
@@ -167,28 +220,40 @@ def _media_tool(name: str) -> str | None:
 
 def fit_clip_to_slot(clip_path: str, slot_seconds: float, *,
                      max_tempo: float = MAX_FIT_TEMPO,
-                     ffmpeg: str | None = None, ffprobe: str | None = None) -> dict[str, Any]:
+                     ffmpeg: str | None = None, ffprobe: str | None = None,
+                     clip_seconds: float | None = None) -> dict[str, Any]:
     """Time-compress a clip that runs past its cue; never cut speech, never speed past ``max_tempo``.
 
     ``atempo`` is used (pitch preserved). The file is only rewritten when it really
     overruns, and the returned report says what happened either way.
+
+    ``clip_seconds`` is a length already known for this clip (one served from the
+    saved clips). It is used as the measurement, so nothing is probed unless the
+    clip really has to be compressed.
     """
     slot = max(0.05, float(slot_seconds))
     empty = {'clip_seconds': None, 'slot_seconds': round(slot, 3), 'overrun_seconds': 0.0,
              'fits': True, 'tempo': 1.0}
-    ffprobe = ffprobe or _media_tool('ffprobe')
-    ffmpeg = ffmpeg or _media_tool('ffmpeg')
     target = Path(str(clip_path or ''))
-    if not ffprobe or not ffmpeg or not target.is_file():
+    if not target.is_file():
         return empty
     try:
-        clip_seconds = _probe_seconds(ffprobe, str(target))
-    except (subprocess.SubprocessError, ValueError, OSError):
-        return empty
+        measured = float(clip_seconds) if clip_seconds else None
+    except (TypeError, ValueError):
+        measured = None
+    ffprobe = ffprobe or _media_tool('ffprobe')
+    ffmpeg = ffmpeg or _media_tool('ffmpeg')
+    if measured is None:
+        if not ffprobe or not ffmpeg:
+            return empty
+        try:
+            measured = _probe_seconds(ffprobe, str(target))
+        except (subprocess.SubprocessError, ValueError, OSError):
+            return empty
 
     tempo = 1.0
-    if clip_seconds > slot * MIN_FIT_RATIO:
-        tempo = round(min(clip_seconds / slot, max_tempo), 3)
+    if measured > slot * MIN_FIT_RATIO and ffmpeg and ffprobe:
+        tempo = round(min(measured / slot, max_tempo), 3)
         temp = target.with_name(f'{target.stem}.fit{target.suffix}')
         try:
             subprocess.run(
@@ -197,21 +262,22 @@ def fit_clip_to_slot(clip_path: str, slot_seconds: float, *,
                 capture_output=True, text=True, check=True, timeout=120,
             )
             temp.replace(target)
-            clip_seconds = _probe_seconds(ffprobe, str(target))
+            measured = _probe_seconds(ffprobe, str(target))
         except (subprocess.SubprocessError, OSError):
             temp.unlink(missing_ok=True)
             tempo = 1.0
-    report = fit_report(clip_seconds, slot)
+    report = fit_report(measured, slot)
     report['tempo'] = tempo
     return report
 
 
 def fit_entry(entry: dict[str, Any], *, max_tempo: float = MAX_FIT_TEMPO,
-              ffmpeg: str | None = None, ffprobe: str | None = None) -> dict[str, Any]:
+              ffmpeg: str | None = None, ffprobe: str | None = None,
+              clip_seconds: float | None = None) -> dict[str, Any]:
     """Fit one stored clip to its cue and record the report on the entry."""
     slot = float(entry.get('end') or 0) - float(entry.get('start') or 0)
     report = fit_clip_to_slot(str(entry.get('path') or ''), slot, max_tempo=max_tempo,
-                              ffmpeg=ffmpeg, ffprobe=ffprobe)
+                              ffmpeg=ffmpeg, ffprobe=ffprobe, clip_seconds=clip_seconds)
     entry['fit'] = report
     return report
 

@@ -32,7 +32,7 @@ import {
   ZoomOut,
   ShieldCheck,
 } from 'lucide-react';
-import { useStudioStore } from './store/useStudioStore';
+import { fetchWithTimeout, useStudioStore } from './store/useStudioStore';
 import type { QualityReport } from './types';
 import { usePreviewLayout } from './store/usePreviewLayout';
 import { useDesignStore } from './store/useDesignStore';
@@ -74,6 +74,8 @@ const actionButtons = [
 const trackLabels = ['Video', 'Original Speech', 'Translation', 'Dubbed Voice', 'Subtitle'];
 
 const apiBaseUrl = import.meta.env.DEV ? '' : 'http://127.0.0.1:8001';
+/** The health check answers at once when the service is up; polled every few seconds. */
+const HEALTH_TIMEOUT_MS = 5000;
 
 /** Target languages with their ISO code (the code the capability tables use). */
 const TARGET_LANGUAGES: Array<{ name: string; code: string }> = [
@@ -169,6 +171,7 @@ function App() {
     selectModel,
     setDevice,
     cancelTranscription,
+    cancelDubbing,
     qwenModel,
     downloadQwen,
     deleteQwen,
@@ -589,7 +592,7 @@ function App() {
     setIsRefreshing(true);
     setNotice('Refreshing studio state, tools, and timeline...');
     try {
-      const healthRes = await fetch(`${apiBaseUrl}/health`).catch(() => null);
+      const healthRes = await fetchWithTimeout(`${apiBaseUrl}/health`, undefined, HEALTH_TIMEOUT_MS).catch(() => null);
       setApiAvailable(healthRes?.ok ?? false);
       await hydrateStudio();
       await refreshVoiceConfig();
@@ -877,8 +880,10 @@ function App() {
     let mounted = true;
     const checkApi = () => {
       // Relative in dev (goes through the Vite proxy, so any port works);
-      // absolute sidecar address in the packaged app.
-      void fetch(`${apiBaseUrl}/health`)
+      // absolute sidecar address in the packaged app. It is polled, so it must
+      // give up: a service that stops answering would otherwise hold every
+      // connection the browser allows, and every other request with it.
+      void fetchWithTimeout(`${apiBaseUrl}/health`, undefined, HEALTH_TIMEOUT_MS)
         .then((response) => { if (mounted) setApiAvailable(response.ok); })
         .catch(() => { if (mounted) setApiAvailable(false); });
     };
@@ -1071,7 +1076,7 @@ function App() {
     const workflow = action === 'Transcribe' ? 'transcribe' : action === 'Translate' ? 'translate' : 'tts';
     setBusy(true);
     try {
-      await runWorkflowStep(workflow, undefined, {
+      const result = await runWorkflowStep(workflow, undefined, {
         targetLanguage,
         voice: selectedVoice,
         transcribeLanguage: transcribeLanguage || undefined,
@@ -1086,7 +1091,9 @@ function App() {
         openaiActing,
         openaiReview,
       });
-      setNotice(`${action} complete.`);
+      setNotice(workflow === 'tts' && result.cancelled
+        ? `Dub cancelled — ${result.kept} line(s) kept. Press Dub again to resume where it stopped.`
+        : `${action} complete.`);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : `${action} failed.`);
     } finally {
@@ -1194,8 +1201,9 @@ function App() {
 
   // Per-chunk progress for the Video parts card above the timeline: how many
   // of each chunk's speech segments have dubbed audio already. During the
-  // dubbing (voice) step the parts light up one by one, estimated from the
-  // live step progress until real per-line counts arrive.
+  // dubbing (voice) step the parts light up one by one: by the exact line count
+  // the backend reports, or estimated from the live step progress until the
+  // first count arrives.
   const partStats = useMemo(() => {
     const stats = videoChunks.map((chunk) => {
       const start = chunk.start;
@@ -1216,9 +1224,15 @@ function App() {
   }, [videoChunks, transcript, dubAudioSegments]);
 
   const activeVoiceProgress = activeStep?.id === 'voice' ? activeStep.progress : null;
-  const dubEstimateLines = activeVoiceProgress !== null && partStats.totalSpeech > 0
-    ? Math.min(partStats.totalSpeech, Math.floor((activeVoiceProgress / 100) * partStats.totalSpeech))
-    : null;
+  const dubEstimateLines = activeStep?.id === 'voice' && activeStep.segmentsCompleted !== undefined && partStats.totalSpeech > 0
+    // The count covers the whole run. The transcript can hold a different number
+    // of lines, so the share that is done is applied to it instead of the raw count.
+    ? Math.min(partStats.totalSpeech, activeStep.segmentsTotal
+      ? Math.round((activeStep.segmentsCompleted / activeStep.segmentsTotal) * partStats.totalSpeech)
+      : activeStep.segmentsCompleted)
+    : activeVoiceProgress !== null && partStats.totalSpeech > 0
+      ? Math.min(partStats.totalSpeech, Math.floor((activeVoiceProgress / 100) * partStats.totalSpeech))
+      : null;
 
   const partState = (stat: { speech: number; dubbed: number; cumStart: number; cumEnd: number }): 'complete' | 'processing' | 'pending' | 'no-speech' => {
     if (stat.speech === 0) return 'no-speech';
@@ -1451,8 +1465,10 @@ function App() {
       const voiceOptions = { targetLanguage, voice: selectedVoice, transcribeLanguage: transcribeLanguage || undefined, beamSize, translationProvider, retranslate: retranslateAll, ttsProvider, ttsModel: ttsModel || undefined, emotion: voiceEmotion, intensity: voiceIntensity, speed: voiceSpeed, acting: actingEnabled, openaiActing, openaiReview };
       await runWorkflowStep('transcribe', undefined, voiceOptions);
       await runWorkflowStep('translate', undefined, voiceOptions);
-      await runWorkflowStep('tts', undefined, voiceOptions);
-      setNotice('Dubbing workflow complete. Export when ready.');
+      const dub = await runWorkflowStep('tts', undefined, voiceOptions);
+      setNotice(dub.cancelled
+        ? `Dubbing cancelled — ${dub.kept} line(s) kept. Press Dub to resume where it stopped.`
+        : 'Dubbing workflow complete. Export when ready.');
     } catch (error) {
       console.error('Unable to start dubbing pipeline', error);
       setNotice(error instanceof Error ? error.message : 'Unable to start dubbing pipeline.');
@@ -1765,6 +1781,33 @@ function App() {
                     <p className="text-[10px] leading-tight text-slate-400">
                       {step.id === 'subtitle' && !subtitleSync ? 'Subtitle sync disabled by user' : step.detail}
                     </p>
+                    {step.id === 'voice' && step.status === 'Active' && step.segmentsCompleted !== undefined && step.segmentsTotal ? (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-slate-300">
+                        <span>
+                          {step.segmentsCompleted} / {step.segmentsTotal} lines
+                          {step.segmentsCached ? <span className="text-slate-400"> ({step.segmentsCached} from saved audio)</span> : null}
+                        </span>
+                        {step.rateLimited ? (
+                          <span
+                            className="inline-flex items-center gap-1.5 rounded border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-[9px] uppercase tracking-[0.1em] text-amber-300"
+                            title="The voice service asked the dub to wait. It resumes by itself; nothing is lost."
+                          >
+                            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+                            Cooling down
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {step.id === 'voice' && step.status === 'Active' ? (
+                      // Beside the dub's own progress, where it does not squeeze the project header.
+                      <button
+                        onClick={() => void cancelDubbing()}
+                        title="Stop the dub and keep the lines already spoken. Press Dub to resume where it stopped."
+                        className="mt-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-medium text-rose-200 transition hover:bg-rose-500/20"
+                      >
+                        Cancel dubbing
+                      </button>
+                    ) : null}
                     {step.id === 'subtitle' && (
                       <label className="mt-2 flex cursor-pointer items-center gap-1.5 text-[10px] text-slate-300">
                         <input

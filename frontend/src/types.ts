@@ -46,6 +46,30 @@ export interface WorkflowStep {
   detail: string;
   status: 'Completed' | 'Active' | 'Queued' | 'Failed' | 'Skipped';
   progress: number;
+  /** Dub only, while the step runs: lines with audio so far and lines in the run. */
+  segmentsCompleted?: number;
+  segmentsTotal?: number;
+  /** Of the finished lines, how many came from saved audio instead of a new request. */
+  segmentsCached?: number;
+  /** True while the voice service has asked the dub to wait. It clears by itself. */
+  rateLimited?: boolean;
+}
+
+/** One progress frame the backend sends on `/ws` while a workflow runs. */
+export interface WorkflowProgressMessage {
+  project_id: string;
+  stage: string;
+  progress: number;
+  message: string;
+  engine?: string | null;
+  /** Live-API frames ride the same socket; they are not workflow progress. */
+  type?: string;
+  /** Line counts of a running dub; only sent with a dub's frames. */
+  completed_segments?: number;
+  total_segments?: number;
+  cached_segments?: number;
+  /** True while the dub is backing off after the voice service refused a request. */
+  rate_limited?: boolean;
 }
 
 export interface MediaAsset {
