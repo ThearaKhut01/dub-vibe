@@ -296,6 +296,50 @@ def test_a_second_run_reuses_every_finished_line(dub, monkeypatch):
     assert counts[-1]['completed_segments'] == 10 and counts[-1]['cached_segments'] == 10
 
 
+def test_a_reused_line_keeps_saying_it_was_trimmed(dub):
+    """Otherwise the export would trim and encode the clip a second time."""
+    _install('kept', _spread(4))
+
+    _run('kept')
+    body = _run('kept')
+
+    assert len(dub.requests) == 4, 'nothing is asked for again'
+    assert all(entry.get('trimmed') is True and entry.get('trim_version') == tts_service.TRIM_VERSION
+               for entry in body['result']['segments'])
+
+
+def test_lines_trimmed_by_an_older_rule_are_spoken_again(dub):
+    """A clip trimmed before the rule kept the end of the word has lost that ending. It cannot
+    be put back, so a new run asks for those lines again — once, like any other."""
+    _install('again', _spread(6))
+    _run('again')
+    spoken = len(dub.requests)
+    for entry in main.projects['again']['audio_segments']:
+        entry.pop('trim_version')    # as a project dubbed before the rule changed is stored
+
+    body = _run('again')
+
+    assert len(dub.requests) == spoken + 6, 'every line again'
+    assert all(entry['trim_version'] == tts_service.TRIM_VERSION for entry in body['result']['segments'])
+    _run('again')
+    assert len(dub.requests) == spoken + 6, 'and never again after that'
+
+
+def test_a_line_without_any_trimming_marker_is_not_assumed_intact(dub):
+    """An earlier version dropped the marker when it reused a line, so a line without one may
+    well point at an over-trimmed clip. It is spoken again rather than trusted."""
+    _install('markerless', _spread(4))
+    _run('markerless')
+    spoken = len(dub.requests)
+    for entry in main.projects['markerless']['audio_segments']:
+        entry.pop('trimmed')
+        entry.pop('trim_version')
+
+    _run('markerless')
+
+    assert len(dub.requests) == spoken + 4
+
+
 # --- Which lines may be spoken together ------------------------------------------------
 
 def _line(start: float, end: float, speaker: str = 'Speaker 1', text: str = 'line') -> dict:

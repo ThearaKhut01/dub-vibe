@@ -3309,6 +3309,18 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         profile = characters.get(str(segments[index].get('speaker') or 'Speaker 1')) or {}
         return profile.get('voice') or (mixed_labels[index] if mixed_labels is not None else payload.voice)
 
+    def ending_is_intact(previous: dict[str, Any]) -> bool:
+        """May the audio of a line from an earlier run be reused?
+
+        Only when the end of its last word is known to be there. A clip trimmed by
+        an older rule lost that ending, and it cannot be put back: the line is
+        spoken again (once — the new clip is kept like any other). Cloned lines
+        are never trimmed as they are spoken, so a clone run reuses as before.
+        """
+        if clone_references is not None:
+            return True
+        return previous.get('trim_version') == tts_service.TRIM_VERSION
+
     # Consecutive lines of one speaker, said without a real pause between them,
     # are spoken as one request (see segment_tts.group_lines_for_tts) and come
     # back as one clip per line. A line with nothing speakable in it stays on
@@ -3341,7 +3353,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             previous = previous_by_id.get(str(segment['id']))
             stored_voice = str(previous.get('voice') or '') if previous else ''
             voice_matches = stored_voice == expected_voice or stored_voice.endswith(f":{expected_voice}")
-            if previous and Path(str(previous.get('path') or '')).is_file() and voice_matches:
+            if (previous and Path(str(previous.get('path') or '')).is_file() and voice_matches
+                    and ending_is_intact(previous)):
                 reusable.append({
                     'id': segment['id'],
                     'start': segment['start'],
@@ -3352,6 +3365,10 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                     'gender': segment.get('gender') or _clip_gender(previous.get('voice')),
                     'path': previous['path'],
                     'fit': previous.get('fit'),
+                    # Trimmed by the current rule — that is why it may be reused. Said
+                    # here again, or the export would trim and encode the clip once more.
+                    **({'trimmed': True, 'trim_version': tts_service.TRIM_VERSION}
+                       if previous.get('trim_version') == tts_service.TRIM_VERSION else {}),
                 })
         jobs.append({
             'indexes': group,
@@ -3487,7 +3504,10 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             'path': result['path'],
         }
         if result.get('trimmed'):
-            entry['trimmed'] = True    # its silence padding is gone: never trim this clip again
+            # Its silence padding is gone: never trim this clip again. The rule that
+            # trimmed it is kept too, so a later run can tell it from older audio.
+            entry['trimmed'] = True
+            entry['trim_version'] = tts_service.TRIM_VERSION
         return entry
 
     async def speak_line(index: int, output_path: str, char_name: str) -> tuple[dict[str, Any], bool]:
@@ -4287,7 +4307,6 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                     destination = Path(str(payload.export_folder)).expanduser()
                 else:
                     destination = _default_export_folder(project)
-                destination.mkdir(parents=True, exist_ok=True)
                 copies: list[tuple[Path, Path]] = []
                 if video_path is not None:
                     copies.append((video_path, destination / 'dubbed-video.mp4'))
@@ -4301,10 +4320,21 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                 burned_srt = export_dir / 'dubbed-subtitles.srt'
                 if payload.burn_subtitles and burned_srt.is_file():
                     copies.append((burned_srt, destination / 'dubbed-subtitles.srt'))
-                for source_file, target_file in copies:
-                    # A finished film is gigabytes: copying it must not stall progress frames either.
-                    await run_in_threadpool(shutil.copy2, source_file, target_file)
-                    exported_files.append(target_file.name)
+                try:
+                    destination.mkdir(parents=True, exist_ok=True)
+                    for source_file, target_file in copies:
+                        # A finished film is gigabytes: copying it must not stall progress frames either.
+                        await run_in_threadpool(shutil.copy2, source_file, target_file)
+                except OSError as error:
+                    # Name the folder, and say the film itself is finished: the
+                    # encode took minutes and is not lost when only the copy fails.
+                    update_project(payload.project_id, status='Ready', progress=96)
+                    kept = f' The finished video is kept at {video_path}.' if video_path is not None else ''
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f'Video export failed: could not save into {destination}: {error}.{kept}',
+                    ) from error
+                exported_files.extend(target_file.name for _source_file, target_file in copies)
                 export_destination_path = destination
                 project['export_folder'] = str(destination)
                 persist_project(payload.project_id)
@@ -4351,7 +4381,10 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
 
 
 def _safe_folder_name(name: str) -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*]+', '_', (name or '').strip()).strip(' .')[:60]
+    # Cut first and trim last. Cutting can leave a space or a dot at the end, and
+    # Windows drops those from a folder's own name: the folder is then created
+    # without it, and no file can be saved inside it (WinError 3, "path not found").
+    cleaned = re.sub(r'[<>:"/\\|?*]+', '_', (name or '').strip())[:60].strip(' .')
     return cleaned or 'project'
 
 
@@ -4619,9 +4652,15 @@ def _preferred_start(seg: dict[str, Any]) -> float:
 
 
 def _strip_clip_silence(ffmpeg: str, ffprobe: str, path: str) -> str:
-    """Trim leading and trailing dead silence from dub speech with subtle ~40ms margin.
+    """Trim the silence padding from a dub clip, keeping the end of the last word.
 
-    Returns the path to the trimmed audio file (idempotent, stored in parent/'clean').
+    The rule is tts_service.SILENCE_TRIM_FILTER — the one every clip is trimmed
+    with as it is spoken — so a clip trimmed here ends exactly as they do. The
+    result is kept beside the clip and reused, under a name that carries the
+    trimming rule: a file made by an older rule is never handed out again.
+
+    Returns the path to the trimmed audio file, or the clip's own path when it
+    could not be trimmed.
     """
     try:
         source = Path(path)
@@ -4629,11 +4668,11 @@ def _strip_clip_silence(ffmpeg: str, ffprobe: str, path: str) -> str:
             return path
         clean_dir = source.parent / 'clean'
         clean_dir.mkdir(parents=True, exist_ok=True)
-        target = clean_dir / source.name
+        target = clean_dir / f'{source.stem}.trim{tts_service.TRIM_VERSION}{source.suffix}'
         if not (target.is_file() and target.stat().st_size > 0):
             cmd = [
                 ffmpeg, '-y', '-i', str(source),
-                '-af', 'silenceremove=start_periods=1:start_threshold=-38dB:start_silence=0.04,areverse,silenceremove=start_periods=1:start_threshold=-38dB:start_silence=0.04,areverse',
+                '-af', tts_service.SILENCE_TRIM_FILTER,
                 '-c:a', 'libmp3lame', '-q:a', '4', str(target),
             ]
             res = subprocess.run(cmd, capture_output=True, text=True)

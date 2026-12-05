@@ -119,6 +119,12 @@ def synthesize_segment(
         temp_path.unlink(missing_ok=True)
         raise
 
+    # Set by the voice service: the clip has had its silence padding removed by
+    # trimming rule tts_service.TRIM_VERSION, and its length was measured then. The
+    # caller keeps both on the stored entry: `trimmed` so the clip is never trimmed
+    # again, the version so audio trimmed by an older rule is spoken again.
+    from_trimmed = {'trimmed': True, 'trim_version': tts_service.TRIM_VERSION} if result.get('trimmed') else {}
+
     return {
         'id': segment['id'],
         'start': segment['start'],
@@ -131,10 +137,7 @@ def synthesize_segment(
         'path': str(final_path),
         'generated_text': text,
         'previous_path': previous.get('path') if previous else None,
-        # Set by the voice service: the clip has had its silence padding removed
-        # and its length was measured then. The caller keeps `trimmed` on the
-        # stored entry and takes `clip_seconds` off to fit the clip without a probe.
-        'trimmed': bool(result.get('trimmed')),
+        **from_trimmed,
         'clip_seconds': result.get('clip_seconds'),
     }
 

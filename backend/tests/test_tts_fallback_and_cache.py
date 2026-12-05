@@ -7,6 +7,7 @@ requested — or trimmed, or measured — twice.
 from __future__ import annotations
 
 import asyncio
+import json
 import unicodedata
 from pathlib import Path
 
@@ -377,3 +378,52 @@ def test_a_rate_limited_run_is_raised_or_handed_on_without_repeating_the_retries
 
 async def _nothing():
     return None
+
+
+# --- Audio trimmed by an older rule ---------------------------------------------------
+
+def test_an_edge_clip_trimmed_by_the_older_rule_is_requested_again_and_replaced(monkeypatch, tmp_path):
+    """The saved clips are already trimmed. One trimmed before the rule kept the end of the
+    word has lost that ending for good: its record is a miss, and the line is requested again."""
+    requests: list = []
+    _only(monkeypatch, 'edge')
+    _answering_edge(monkeypatch, requests)
+    monkeypatch.setattr(tts_service, '_trim_and_measure', lambda path: 2.5)
+
+    assert asyncio.run(_line(tmp_path / 'a.mp3'))['cached'] is False
+    record = tts_service.tts_cache_dir('edge') / f'{tts_service.edge_clip_name("en-US-GuyNeural", "hello")}.json'
+    record.write_text('{"seconds": [2.5]}', encoding='utf-8')    # as an earlier version wrote it
+
+    again = asyncio.run(_line(tmp_path / 'b.mp3'))
+
+    assert again['cached'] is False and len(requests) == 2, 'spoken again: a missing ending cannot be put back'
+    assert json.loads(record.read_text(encoding='utf-8')) == {'seconds': [2.5], 'trim': tts_service.TRIM_VERSION}
+    assert asyncio.run(_line(tmp_path / 'c.mp3'))['cached'] is True, 'and the new clip is kept like any other'
+
+
+def test_a_paid_clip_trimmed_by_the_older_rule_is_not_served_again(monkeypatch, tmp_path):
+    from backend.app import acting
+    from backend.app.online_providers import OPENAI_DEFAULT_MODEL
+
+    calls: list[str] = []
+    _only(monkeypatch, 'openai')
+
+    def speak(api_key, text, out_path, **kwargs):
+        calls.append(text)
+        Path(out_path).write_bytes(_clip())
+
+    monkeypatch.setattr(tts_service, 'openai_synthesize', speak)
+    monkeypatch.setattr(tts_service.api_keys, 'get_key', lambda provider: 'test-key')
+    monkeypatch.setattr(tts_service, '_has_audio', lambda path: True)
+    monkeypatch.setattr(tts_service, '_trim_and_measure', lambda path: 2.5)
+    # The same words, stored under the key the previous rule used.
+    style = acting.style_instruction('openai', {})
+    older = tts_service._superseded_cache_keys('openai', OPENAI_DEFAULT_MODEL, 'alloy', 'hello', style, 1.0)[0]
+    stale = tts_service.tts_cache_dir('openai') / f'{older}.mp3'
+    stale.write_bytes(_clip())
+
+    result = asyncio.run(_line(tmp_path / 'a.mp3'))
+
+    assert calls == ['hello'] and result['cached'] is False, 'the over-trimmed copy is not handed out'
+    assert result['trim_version'] == tts_service.TRIM_VERSION
+    assert not stale.exists(), 'and it is removed once the line is spoken again'

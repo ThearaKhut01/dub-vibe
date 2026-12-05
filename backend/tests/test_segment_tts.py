@@ -35,6 +35,30 @@ def test_gender_maps_to_app_voice_labels():
     assert segment_tts.voice_for_gender(None) == 'Male Voice A'
 
 
+def test_a_regenerated_line_records_which_rule_trimmed_it(tmp_path, monkeypatch):
+    """A later Dub reuses a line only when the end of its last word is known to be intact,
+    so the rule that trimmed it is kept on the stored line."""
+    def trimmed_engine(text, out_path, **kwargs):
+        Path(out_path).write_bytes(b'mp3-bytes')
+        return {'provider': 'edge', 'voice': kwargs['voice_pref'], 'path': out_path,
+                'trimmed': True, 'clip_seconds': 1.2}
+
+    monkeypatch.setattr(segment_tts.tts_service, 'synthesize_line', trimmed_engine)
+    entry = segment_tts.synthesize_segment(
+        project_id='p1', data_root=tmp_path, segment=_segment(), previous=None,
+        voice='Male Voice A', provider='edge', language_name='Khmer', lang_code='km',
+    )
+    assert entry['trimmed'] is True
+    assert entry['trim_version'] == segment_tts.tts_service.TRIM_VERSION
+
+    _fake_engine(monkeypatch)    # an engine whose clip was not trimmed says so by saying nothing
+    entry = segment_tts.synthesize_segment(
+        project_id='p1', data_root=tmp_path, segment=_segment(), previous=None,
+        voice='Male Voice A', provider='edge', language_name='Khmer', lang_code='km',
+    )
+    assert 'trimmed' not in entry and 'trim_version' not in entry
+
+
 def test_generate_writes_new_audio_and_reports_voice(tmp_path, monkeypatch):
     calls = _fake_engine(monkeypatch)
     entry = segment_tts.synthesize_segment(

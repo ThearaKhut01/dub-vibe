@@ -85,9 +85,32 @@ def tts_cache_dir(provider: str) -> Path:
     return directory
 
 
-def cache_key(provider: str, model: str, voice: str, text: str, style: str | None, speed: float) -> str:
-    material = '|'.join((provider, model or '', voice, text, style or '', f'{speed:.2f}'))
+def _cache_material(provider: str, model: str | None, voice: str, text: str, style: str | None, speed: float,
+                    trim_version: int | None = None) -> str:
+    parts = [provider, model or '', voice, text, style or '', f'{speed:.2f}']
+    if trim_version is not None and trim_version > 1:
+        # Rule 1 is the original material, without a tag.
+        parts.append(f'trim{trim_version}')
+    return '|'.join(parts)
+
+
+def _cache_digest(material: str) -> str:
     return hashlib.sha256(material.encode('utf-8')).hexdigest()
+
+
+def cache_key(provider: str, model: str, voice: str, text: str, style: str | None, speed: float) -> str:
+    """Key of a stored clip. It includes the trimming rule, so a clip trimmed by an
+    older rule is never handed out (see TRIM_VERSION)."""
+    return _cache_digest(_cache_material(provider, model, voice, text, style, speed, TRIM_VERSION))
+
+
+def _superseded_cache_keys(provider: str, model: str | None, voice: str, text: str, style: str | None,
+                           speed: float) -> list[str]:
+    """The keys the same clip was stored under while older trimming rules were in use."""
+    return [
+        _cache_digest(_cache_material(provider, model, voice, text, style, speed, version))
+        for version in range(1, TRIM_VERSION)
+    ]
 
 
 def _find_cached(provider: str, key: str) -> Path | None:
@@ -95,8 +118,16 @@ def _find_cached(provider: str, key: str) -> Path | None:
     return matches[0] if matches else None
 
 
-def _store_cache(provider: str, key: str, path: Path) -> None:
+def _store_cache(provider: str, key: str, path: Path, *,
+                 superseded: list[str] | None = None) -> None:
     shutil.copy2(path, tts_cache_dir(provider) / f'{key}{path.suffix.lower()}')
+    # The same words under an older trimming rule have lost their ending: they go.
+    for old_key in superseded or []:
+        for old in tts_cache_dir(provider).glob(f'{old_key}.*'):
+            try:
+                old.unlink()
+            except OSError:
+                pass  # a copy that cannot be removed is only never matched again
 
 
 def language_supported(provider: str, lang_code: str) -> bool:
@@ -151,6 +182,23 @@ EDGE_CLIP_RATE = '+0%'
 EDGE_CLIP_PITCH = '+0Hz'
 # Shorter than any spoken syllable. A header-only MP3 (no audio frames) is smaller.
 _EDGE_MIN_CLIP_BYTES = 1024
+
+# How the silence padding is trimmed from a spoken clip: the dead air at the start,
+# then (on the reversed clip) the dead air at the end. The end of a word is often
+# quieter than -38 dB for 100 ms and more — the "v" of "five", the fade of a final
+# vowel — so a trim that gives up at that level stops the clip while the word is
+# still audible. The end is therefore not considered over until it is under -50 dB,
+# 100 ms more is kept for the sound to finish, and the last 20 ms are faded so
+# nothing ever stops dead. FFmpeg never touches the pauses inside a clip.
+SILENCE_TRIM_FILTER = (
+    'silenceremove=start_periods=1:start_threshold=-38dB:start_silence=0.04,'
+    'areverse,silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.10,'
+    'afade=t=in:st=0:d=0.02,areverse'
+)
+# Raised whenever the rule above changes. Audio trimmed by an older rule is never
+# reused — a saved line is spoken again, a saved clip requested again — because
+# the part an older rule cut off cannot be put back.
+TRIM_VERSION = 2
 # Gemini, OpenAI and the local VoxCPM model are called one at a time: the model is
 # not re-entrant and the paid APIs have rate limits of their own. Edge needs no
 # turn — it is the engine a long dub runs several lines of at once.
@@ -188,6 +236,10 @@ def _edge_saved_clips(stem: str, count: int) -> list[dict] | None:
     except (OSError, ValueError):
         return None
     lengths = record.get('seconds') if isinstance(record, dict) else None
+    # A clip trimmed by an older rule has lost its ending: it is asked for again,
+    # and the new clip is stored under this same name.
+    if not isinstance(record, dict) or record.get('trim') != TRIM_VERSION:
+        return None
     if not isinstance(lengths, list) or len(lengths) != count:
         return None
     clips: list[dict] = []
@@ -222,7 +274,8 @@ def _edge_save_clips(stem: str, clips: list[Path], lengths: list[float | None]) 
                 partial.unlink(missing_ok=True)
                 raise
         # The record goes last: until it exists the pieces are ignored.
-        (tts_cache_dir('edge') / f'{stem}.json').write_text(json.dumps({'seconds': lengths}), encoding='utf-8')
+        (tts_cache_dir('edge') / f'{stem}.json').write_text(
+            json.dumps({'seconds': lengths, 'trim': TRIM_VERSION}), encoding='utf-8')
     except OSError:
         pass  # a full or read-only cache only costs a repeat request later
 
@@ -355,7 +408,8 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
         if cached:
             await run_in_threadpool(shutil.copy2, cached, out_path)
             return {'provider': provider, 'voice': voice, 'model': model, 'path': out_path,
-                    'cached': True, 'attempts': attempts, 'trimmed': True, 'clip_seconds': None}
+                    'cached': True, 'attempts': attempts, 'trimmed': True, 'trim_version': TRIM_VERSION,
+                    'clip_seconds': None}
 
         try:
             from_clip_cache, clip_seconds = await _speak(
@@ -402,7 +456,10 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
             clip_seconds = await run_in_threadpool(_trim_and_measure, out_path)
         _unavailable_until.pop((provider, lang_code), None)
         if provider in ('gemini', 'openai'):
-            await run_in_threadpool(_store_cache, provider, key, Path(out_path))
+            await run_in_threadpool(
+                _store_cache, provider, key, Path(out_path),
+                superseded=_superseded_cache_keys(provider, model, voice, text, style, speed),
+            )
         elif provider == 'edge' and not from_clip_cache:
             await run_in_threadpool(_edge_remember, text, voice, language_name, Path(out_path), clip_seconds)
         return {
@@ -413,6 +470,7 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
             'cached': from_clip_cache,
             'attempts': attempts,
             'trimmed': True,
+            'trim_version': TRIM_VERSION,
             'clip_seconds': clip_seconds,
         }
 
@@ -500,7 +558,7 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
                 await run_in_threadpool(shutil.copy2, clip['path'], out_path)
             return [
                 {'provider': 'edge', 'voice': voice, 'model': None, 'path': out_path, 'cached': True,
-                 'attempts': [], 'trimmed': True, 'clip_seconds': clip['seconds']}
+                 'attempts': [], 'trimmed': True, 'trim_version': TRIM_VERSION, 'clip_seconds': clip['seconds']}
                 for clip, out_path in zip(saved, out_paths)
             ]
 
@@ -515,7 +573,7 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
 
         def line_result(out_path: str, seconds: float | None, cached: bool) -> dict:
             return {'provider': 'edge', 'voice': voice, 'model': None, 'path': out_path, 'cached': cached,
-                    'attempts': [], 'trimmed': True, 'clip_seconds': seconds}
+                    'attempts': [], 'trimmed': True, 'trim_version': TRIM_VERSION, 'clip_seconds': seconds}
 
         if spoken is not None and all(_has_audio(Path(out_path)) for out_path in out_paths):
             results = []
@@ -557,9 +615,12 @@ def synthesize_line(text: str, out_path: str, *, provider_pref: str, language_na
 
 
 def strip_audio_silence(path: str) -> None:
-    """Trim dead silence padding from synthesized TTS audio while preserving ~40ms natural breath margin."""
+    """Trim the dead silence padding from a fresh clip, keeping the end of the last word.
+
+    The rule is SILENCE_TRIM_FILTER, shared with the fitter's trim. The file is
+    replaced only by a trim that leaves audible audio; otherwise it is kept as it is.
+    """
     try:
-        import subprocess
         ffmpeg = shutil.which('ffmpeg')
         if not ffmpeg:
             try:
@@ -572,7 +633,7 @@ def strip_audio_silence(path: str) -> None:
         temp_out = Path(path).with_name(f'clean_{Path(path).name}')
         cmd = [
             ffmpeg, '-y', '-i', str(path),
-            '-af', 'silenceremove=start_periods=1:start_threshold=-38dB:start_silence=0.04,areverse,silenceremove=start_periods=1:start_threshold=-38dB:start_silence=0.04,areverse',
+            '-af', SILENCE_TRIM_FILTER,
             '-c:a', 'libmp3lame', '-q:a', '4', str(temp_out),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
