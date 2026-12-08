@@ -123,3 +123,48 @@ def test_combined_export_zero_volume_ducks_when_auto_duck_on_and_drops_bed_when_
     const_final = [cmd for cmd in const_cmds if str(cmd[-1]).endswith('dubbed-video.mp4')][0]
     const_graph = const_final[const_final.index('-filter_complex') + 1]
     assert '[bedbus]' not in const_graph and 'volume=0.000' not in const_graph
+
+
+def test_stem_preview_endpoint_streams_stems_and_builds_combined_bed(tmp_path, monkeypatch):
+    voices = tmp_path / 'original-voices.wav'
+    music = tmp_path / 'original-music.wav'
+    sfx = tmp_path / 'original-sfx.wav'
+    voices.write_bytes(b'RIFFvoices')
+    music.write_bytes(b'RIFFmusic')
+    sfx.write_bytes(b'RIFFsfx')
+
+    built: list[list[str]] = []
+
+    async def fake_run_tool(command: list[str]) -> None:
+        built.append(list(command))
+        Path(command[-1]).write_bytes(b'RIFFcombined-bed')
+
+    monkeypatch.setattr(main, 'find_media_tool', lambda tool: tool)
+    monkeypatch.setattr(main, '_run_tool', fake_run_tool)
+
+    pid = 'stem-preview-test'
+    main.projects[pid] = {
+        'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': None,
+        'duration': '00:00:10', 'target_language': 'Khmer',
+        'stems': {'voices': str(voices), 'music': str(music), 'sfx': str(sfx)},
+        'segments': [], 'audio_segments': [],
+    }
+    try:
+        client = TestClient(main.app)
+        assert client.get(f'/api/projects/{pid}/stems/voices').content == b'RIFFvoices'
+        assert client.get(f'/api/projects/{pid}/stems/music').content == b'RIFFmusic'
+        assert client.get(f'/api/projects/{pid}/stems/sfx').content == b'RIFFsfx'
+
+        # First bed request builds original-bed.wav; second reuses the cached WAV.
+        bed1 = client.get(f'/api/projects/{pid}/stems/bed')
+        assert bed1.status_code == 200 and bed1.content == b'RIFFcombined-bed'
+        assert len(built) == 1
+        bed2 = client.get(f'/api/projects/{pid}/stems/bed')
+        assert bed2.status_code == 200 and bed2.content == b'RIFFcombined-bed'
+        assert len(built) == 1, 'cached bed WAV is reused without re-mixing'
+
+        # Reject invalid stem names (URL-encoded '..' reaches the route parameter instead of normalizing).
+        assert client.get(f'/api/projects/{pid}/stems/%2e%2e').status_code == 404
+        assert client.get(f'/api/projects/{pid}/stems/unknown').status_code == 404
+    finally:
+        main.projects.pop(pid, None)

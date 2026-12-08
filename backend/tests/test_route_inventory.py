@@ -42,6 +42,7 @@ REQUIRED = {
     ('POST', '/api/projects/{project_id}/fix-overlaps'),
     ('POST', '/api/projects/{project_id}/fix-overlaps/apply'),
     ('POST', '/api/projects/{project_id}/fix-overlaps/undo'),
+    ('GET', '/api/projects/{project_id}/stems/{stem_name}'),
     # Chrome Profiles panel (Online AI Providers -> Chrome Profiles).
     ('GET', '/api/chrome/profiles'),
     ('POST', '/api/chrome/profiles/refresh'),

@@ -16,7 +16,10 @@ automatic voice assignment in the Characters profiles.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +38,7 @@ _GENDER_F0_THRESHOLD_HZ = 160.0
 # converges long before, and long videos stay fast.
 _MAX_PITCH_WINDOWS_PER_SPEAKER = 25
 _MIN_PITCH_FRAMES = 10
+_AUDIO_CACHE = threading.local()
 
 
 def is_available() -> bool:
@@ -92,6 +96,7 @@ def assign_speakers(media_path: str, segments: list[dict[str, Any]], ffmpeg: str
         window_centers: list[float] = []
         window_vectors: list[np.ndarray] = []
         window_pitches: list[np.ndarray | None] = []
+        window_voices: list[np.ndarray] = []
 
         positions = list(range(0, max(1, len(audio) - int(0.5 * sample_rate) + 1), hop_len))
         for processed, pos in enumerate(positions):
@@ -106,6 +111,8 @@ def assign_speakers(media_path: str, segments: list[dict[str, Any]], ffmpeg: str
             window_centers.append((pos + window_len / 2) / sample_rate)
             window_vectors.append(encoder.embed_utterance(voiced))
             window_pitches.append(_pitch_track(voiced, sample_rate))
+            if gender_ready:
+                window_voices.append(voiced[:2 * sample_rate])
             if progress_cb:
                 progress_cb(min(99, int(90 * (processed + 1) / len(positions))))
 
@@ -134,7 +141,7 @@ def assign_speakers(media_path: str, segments: list[dict[str, Any]], ffmpeg: str
             if pitch is not None and len(cluster_pitches.get(best_cluster, [])) < _MAX_PITCH_WINDOWS_PER_SPEAKER:
                 cluster_pitches.setdefault(best_cluster, []).append(pitch)
             if gender_ready and len(cluster_voices.get(best_cluster, [])) < gender_classifier._MAX_WINDOWS_PER_SPEAKER:
-                cluster_voices.setdefault(best_cluster, []).append(voiced[:2 * sample_rate])
+                cluster_voices.setdefault(best_cluster, []).append(window_voices[index])
             window_labels.append(cluster_names[best_cluster])
 
         # Majority vote per Whisper segment over overlapping windows.
@@ -170,20 +177,97 @@ def assign_speakers(media_path: str, segments: list[dict[str, Any]], ffmpeg: str
         wav_path.unlink(missing_ok=True)
 
 
+def _classify_audio_slice(audio: np.ndarray, sample_rate: int) -> str | None:
+    """Slice one line's mono PCM array into VAD-trimmed windows and run ECAPA gender voting."""
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    window_len = int(2.0 * sample_rate)
+    hop_len = int(1.0 * sample_rate)
+    min_len = int(0.5 * sample_rate)
+    if len(audio) < min_len:
+        return None
+    windows: list[Any] = []
+    for pos in range(0, max(1, len(audio) - min_len + 1), hop_len):
+        clip = audio[pos:pos + window_len]
+        if len(clip) < min_len:
+            continue
+        try:
+            from resemblyzer import preprocess_wav
+
+            voiced = preprocess_wav(clip, source_sr=sample_rate)
+        except Exception:
+            voiced = clip  # VAD is a quality boost, not a requirement
+        if len(voiced) >= min_len:
+            windows.append(voiced)
+        if len(windows) >= gender_classifier._MAX_WINDOWS_PER_SPEAKER:
+            break
+    result = gender_classifier.classify_speaker_windows(windows, sample_rate)
+    return (result or {}).get('gender')
+
+
+@contextlib.contextmanager
+def open_audio_cache(media_path: str, ffmpeg: str | None):
+    """Decode `media_path` once to mono 16 kHz PCM for a batch of per-line gender checks.
+
+    Avoids spawning an ffmpeg subprocess per subtitle line (hundreds of launches on
+    a long video). Only decodes when the file exists and the ECAPA classifier is
+    ready; callers keep calling `classify_segment_gender` unchanged.
+    """
+    previous = getattr(_AUDIO_CACHE, 'entry', None)
+    loaded = False
+    if (media_path and ffmpeg and Path(media_path).is_file()
+            and gender_classifier.is_available() and gender_classifier.is_downloaded()):
+        wav_path = get_storage_dir('data') / f'gender-batch-{uuid.uuid4().hex[:8]}.wav'
+        try:
+            _extract_audio(str(media_path), wav_path, str(ffmpeg))
+            import soundfile as sf
+
+            audio, sample_rate = sf.read(str(wav_path), dtype='float32')
+            if audio.ndim > 1:
+                audio = audio.mean(axis=1)
+            _AUDIO_CACHE.entry = (str(media_path), audio, int(sample_rate))
+            loaded = True
+        except Exception as error:  # noqa: BLE001 - fall back cleanly to per-line decode
+            logger.warning('Batch audio decode for gender detection failed: %s', error)
+        finally:
+            wav_path.unlink(missing_ok=True)
+    try:
+        yield
+    finally:
+        if loaded:
+            _AUDIO_CACHE.entry = previous
+
+
 def classify_segment_gender(media_path: str, start: float, end: float, ffmpeg: str) -> str | None:
     """Gender of one subtitle line's speaker, heard from that line's own audio.
 
-    Cuts the line to a mono 16 kHz wav, VAD-trims each window, and lets the
-    ECAPA classifier vote over them. Returns None — never a guess — when the
-    model is missing or not downloaded, the clip is too short, or the vote is
-    unsure, so callers keep their previous decision instead of flipping voices.
+    Uses the thread-local decoded audio cache when opened via `open_audio_cache`,
+    otherwise cuts the line to a mono 16 kHz wav with ffmpeg. VAD-trims each
+    window and lets the ECAPA classifier vote over them. Returns None — never a
+    guess — when the model is missing or not downloaded, the clip is too short,
+    or the vote is unsure, so callers keep their previous decision instead of
+    flipping voices.
     """
     duration = float(end or 0) - float(start or 0)
     if not media_path or not ffmpeg or duration < 0.4:
         return None
     if not gender_classifier.is_available() or not gender_classifier.is_downloaded():
         return None  # a 62 MB download is never started silently inside a dub
-    wav_path = get_storage_dir('data') / 'gender-line.wav'
+
+    cached = getattr(_AUDIO_CACHE, 'entry', None)
+    if cached is not None and cached[0] == str(media_path):
+        _, audio, sample_rate = cached
+        s_idx = max(0, int(round(max(0.0, float(start)) * sample_rate)))
+        e_idx = min(len(audio), int(round(max(0.0, float(end)) * sample_rate)))
+        if e_idx <= s_idx:
+            return None
+        try:
+            return _classify_audio_slice(audio[s_idx:e_idx], sample_rate)
+        except Exception as error:  # noqa: BLE001
+            logger.warning('Per-line gender classification failed: %s', error)
+            return None
+
+    wav_path = get_storage_dir('data') / f'gender-line-{uuid.uuid4().hex[:8]}.wav'
     try:
         import subprocess
 
@@ -195,28 +279,7 @@ def classify_segment_gender(media_path: str, start: float, end: float, ffmpeg: s
         import soundfile as sf
 
         audio, sample_rate = sf.read(str(wav_path), dtype='float32')
-        if audio.ndim > 1:
-            audio = audio.mean(axis=1)
-        window_len = int(2.0 * sample_rate)
-        hop_len = int(1.0 * sample_rate)
-        min_len = int(0.5 * sample_rate)
-        windows: list[Any] = []
-        for pos in range(0, max(1, len(audio) - min_len + 1), hop_len):
-            clip = audio[pos:pos + window_len]
-            if len(clip) < min_len:
-                continue
-            try:
-                from resemblyzer import preprocess_wav
-
-                voiced = preprocess_wav(clip, source_sr=sample_rate)
-            except Exception:
-                voiced = clip  # VAD is a quality boost, not a requirement
-            if len(voiced) >= min_len:
-                windows.append(voiced)
-            if len(windows) >= gender_classifier._MAX_WINDOWS_PER_SPEAKER:
-                break
-        result = gender_classifier.classify_speaker_windows(windows, sample_rate)
-        return (result or {}).get('gender')
+        return _classify_audio_slice(audio, int(sample_rate))
     except Exception as error:  # noqa: BLE001 - one unheard line must not fail the dub
         logger.warning('Per-line gender classification failed: %s', error)
         return None

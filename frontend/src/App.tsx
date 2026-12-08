@@ -231,7 +231,19 @@ function App() {
   const [subtitleSync, setSubtitleSync] = useState(() => localStorage.getItem('dubvibe-subtitle-sync') !== 'false');
   const [burnSubtitles, setBurnSubtitles] = useState(() => localStorage.getItem('dubvibe-burn-subtitles') === 'true');
   const [preserveOriginalAudio, setPreserveOriginalAudio] = useState(() => localStorage.getItem('dubvibe-preserve-audio') !== 'false');
-  const [originalAudioVolume, setOriginalAudioVolume] = useState(() => Number(localStorage.getItem('dubvibe-original-volume') ?? '0.25'));
+  const [originalAudioVolume, setOriginalAudioVolume] = useState(() => {
+    const saved = Number(localStorage.getItem('dubvibe-original-volume') ?? '0.25');
+    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.25;
+  });
+  // Separated SFX/music bed has its own default (70%) so muting an unseparated
+  // video to 0% never accidentally crushes separated SFX/music after extraction.
+  const [separatedBedVolume, setSeparatedBedVolume] = useState(() => {
+    const saved = Number(localStorage.getItem('dubvibe-separated-volume') ?? '0.7');
+    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.7;
+  });
+  const [playingStem, setPlayingStem] = useState<'bed' | 'voices' | 'music' | 'sfx' | null>(null);
+  const [stemVersion, setStemVersion] = useState(0);
+  const stemAudioRef = useRef<HTMLAudioElement | null>(null);
   const [exportFiles, setExportFiles] = useState<{ subtitlesUrl: string | null; videoUrl: string | null } | null>(null);
   const [exportMode, setExportMode] = useState(() => localStorage.getItem('dubvibe-export-mode') ?? 'both');
   const [exportFolderInput, setExportFolderInput] = useState(() => localStorage.getItem('dubvibe-export-folder') ?? '');
@@ -1009,6 +1021,63 @@ function App() {
     }
   };
 
+  const effectiveOriginalVolume = separated ? separatedBedVolume : originalAudioVolume;
+
+  const stopStemPreview = () => {
+    if (stemAudioRef.current) {
+      stemAudioRef.current.pause();
+      stemAudioRef.current.src = '';
+      stemAudioRef.current = null;
+    }
+    setPlayingStem(null);
+  };
+
+  useEffect(() => () => {
+    if (stemAudioRef.current) {
+      stemAudioRef.current.pause();
+      stemAudioRef.current.src = '';
+      stemAudioRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    stopStemPreview();
+  }, [project.id]);
+
+  const toggleStemPreview = (stem: 'bed' | 'voices' | 'music' | 'sfx') => {
+    if (!project.id) return;
+    if (playingStem === stem) {
+      stopStemPreview();
+      return;
+    }
+    stopStemPreview();
+    videoRef.current?.pause();
+    dubbedVideoRef.current?.pause();
+    const audio = new Audio(`${apiBaseUrl}/api/projects/${project.id}/stems/${stem}?v=${stemVersion}`);
+    stemAudioRef.current = audio;
+    setPlayingStem(stem);
+    audio.onended = () => {
+      if (stemAudioRef.current === audio) {
+        stemAudioRef.current = null;
+        setPlayingStem(null);
+      }
+    };
+    audio.onerror = () => {
+      if (stemAudioRef.current === audio) {
+        stemAudioRef.current = null;
+        setPlayingStem(null);
+      }
+      setNotice('Could not play that separated audio stem.');
+    };
+    void audio.play().catch(() => {
+      if (stemAudioRef.current === audio) {
+        stemAudioRef.current = null;
+        setPlayingStem(null);
+      }
+      setNotice('Could not start stem preview playback.');
+    });
+  };
+
   const handleExport = async () => {
     if (!hasMedia) {
       setNotice('Import a video before exporting.');
@@ -1021,7 +1090,7 @@ function App() {
         includeSubtitles: subtitleSync,
         burnSubtitles: burnSubtitles && subtitleSync,
         preserveOriginalAudio,
-        originalAudioVolume,
+        originalAudioVolume: effectiveOriginalVolume,
         exportMode: (exportMode as 'single' | 'parts' | 'both'),
         exportFolder: pickedFolder ? null : (exportFolderInput.trim() || defaultExportFolder || null),
         deliverToFolder: !pickedFolder,
@@ -1143,9 +1212,11 @@ function App() {
   };
 
   const handleSeparate = async () => {
+    stopStemPreview();
     setBusy(true);
     try {
       const payload = await runSeparate();
+      setStemVersion((value) => value + 1);
       setNotice(payload?.message ?? 'Audio separated: original voice removed from the export bed.');
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not separate the audio.');
@@ -1489,7 +1560,9 @@ function App() {
       // Optionally extract clean vocals + music/SFX stems before Transcribe & Dub
       // so Whisper, Mixed gender detection, and Export all use clean audio.
       if (autoSeparate && demucsModel?.installed && !separated) {
+        stopStemPreview();
         await runSeparate();
+        setStemVersion((value) => value + 1);
       }
       const voiceOptions = { targetLanguage, voice: selectedVoice, transcribeLanguage: transcribeLanguage || undefined, beamSize, translationProvider, retranslate: retranslateAll, ttsProvider, ttsModel: ttsModel || undefined, emotion: voiceEmotion, intensity: voiceIntensity, speed: voiceSpeed, acting: actingEnabled, openaiActing, openaiReview };
       const transcribed = await runWorkflowStep('transcribe', undefined, voiceOptions);
@@ -2832,6 +2905,34 @@ function App() {
                         Original dialogue: OFF — replaced by the AI dubbed voice. Keep both SFX &amp; Music on for full movie sound (impact SFX like explosions or thunder often sit in the drums/bass layer).
                       </p>
                     )}
+                    <div className="pt-1">
+                      <p className="mb-1 text-[10px] uppercase tracking-[0.14em] text-slate-500">Preview stems</p>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {([
+                          ['bed', 'Music + SFX'],
+                          ['voices', 'Original voice'],
+                          ['music', 'Music only'],
+                          ['sfx', 'SFX only'],
+                        ] as const).map(([stem, label]) => {
+                          const active = playingStem === stem;
+                          return (
+                            <button
+                              key={stem}
+                              type="button"
+                              onClick={() => toggleStemPreview(stem)}
+                              disabled={busy}
+                              className={`flex items-center justify-center gap-1 rounded-md border px-2 py-1 text-[11px] transition disabled:opacity-40 ${active
+                                ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                                : 'border-white/10 bg-slate-900/70 text-slate-300 hover:border-sky-500/40 hover:text-white'
+                                }`}
+                            >
+                              {active ? <Pause size={11} /> : <Play size={11} />}
+                              <span>{active ? 'Stop' : label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
                 )}
                 <label
@@ -2958,18 +3059,23 @@ function App() {
                 )}
                 {preserveOriginalAudio && <label className="mt-3 block text-xs text-slate-400">
                   {separated
-                    ? `SFX/music duck level during dialogue: ${Math.round(originalAudioVolume * 100)}%${originalAudioVolume === 0 ? ' — bed fully ducks, recovers between lines' : ''}`
-                    : `Original audio level: ${Math.round(originalAudioVolume * 100)}%${originalAudioVolume === 0 ? ' — dub voice only, original muted' : ''}`}
+                    ? `${autoDuck ? 'SFX/music duck level during dialogue' : 'SFX/music bed level'}: ${Math.round(effectiveOriginalVolume * 100)}%${effectiveOriginalVolume === 0 ? (autoDuck ? ' — bed ducks to silence during speech, recovers between lines' : ' — dub voice only, bed muted') : ''}`
+                    : `Original audio level: ${Math.round(effectiveOriginalVolume * 100)}%${effectiveOriginalVolume === 0 ? ' — dub voice only, original muted' : ''}`}
                   <input
                     type="range"
                     min="0"
                     max="1"
                     step="0.05"
-                    value={originalAudioVolume}
+                    value={effectiveOriginalVolume}
                     onChange={(event) => {
                       const volume = Number(event.target.value);
-                      setOriginalAudioVolume(volume);
-                      localStorage.setItem('dubvibe-original-volume', String(volume));
+                      if (separated) {
+                        setSeparatedBedVolume(volume);
+                        localStorage.setItem('dubvibe-separated-volume', String(volume));
+                      } else {
+                        setOriginalAudioVolume(volume);
+                        localStorage.setItem('dubvibe-original-volume', String(volume));
+                      }
                       setExportFiles(null);
                     }}
                     className="mt-2 block w-full accent-sky-500"

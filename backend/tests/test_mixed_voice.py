@@ -169,6 +169,42 @@ def test_detect_speakers_listens_to_the_dialogue_stem(tmp_path, monkeypatch):
         main.projects.pop(pid, None)
 
 
+def test_detect_speakers_syncs_cluster_genders_onto_segments_without_overriding_picks(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, 'DATA_ROOT', tmp_path / 'data')
+    monkeypatch.setattr(main, 'find_media_tool', lambda name: 'ffmpeg')
+    monkeypatch.setattr(main.speaker_diarization, 'is_available', lambda: True)
+    monkeypatch.setattr(
+        main.speaker_diarization, 'assign_speakers',
+        lambda media_path, segments, ffmpeg, progress_cb=None: (
+            ['Speaker 1', 'Speaker 2', 'Speaker 1'],
+            {'Speaker 1': {'gender': 'Male'}, 'Speaker 2': {'gender': 'Female'}},
+        ),
+    )
+    media = tmp_path / 'movie.mp4'
+    media.write_bytes(b'video')
+    pid = 'detect-speakers-sync'
+    main.projects[pid] = {
+        'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': str(media),
+        'duration': '00:00:10', 'target_language': 'Khmer',
+        'segments': [
+            {'id': 'a', 'start': 0.0, 'end': 1.0, 'text': 'x', 'translation': 'x'},
+            {'id': 'b', 'start': 1.0, 'end': 2.0, 'text': 'x', 'translation': 'x'},
+            {'id': 'c', 'start': 2.0, 'end': 3.0, 'text': 'x', 'translation': 'x', 'gender': 'Female'},
+        ],
+        'audio_segments': [],
+    }
+    try:
+        response = TestClient(main.app).post(
+            '/api/process/speaker', json={'project_id': pid, 'target_language': 'Khmer'})
+        assert response.status_code == 200, response.text
+        segs = main.projects[pid]['segments']
+        assert [s.get('gender') for s in segs] == ['Male', 'Female', 'Female']
+    finally:
+        main.projects.pop(pid, None)
+
+
 def test_detect_genders_endpoint_classifies_and_persists(tmp_path, monkeypatch):
     """Auto-detect all: every line's gender is heard, saved, and auto-selected."""
     from fastapi.testclient import TestClient

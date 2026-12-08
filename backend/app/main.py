@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import re
 import threading
@@ -1466,18 +1467,19 @@ async def detect_segment_genders(project_id: str) -> dict[str, Any]:
         unsure: list[int] = []
         # The separated dialogue stem (when present) keeps BGM out of the vote.
         listen_source = _dialogue_stem(project) or media_path
-        for index, segment in enumerate(segments):
-            previous_gender = str(segment.get('gender') or '').strip()
-            detected_gender = speaker_diarization.classify_segment_gender(
-                listen_source, float(segment.get('start') or 0), float(segment.get('end') or 0), ffmpeg,
-            )
-            if detected_gender in ('Male', 'Female'):
-                segment['gender'] = detected_gender
-                detected[str(segment.get('id'))] = detected_gender
-            elif previous_gender in ('Male', 'Female'):
-                detected[str(segment.get('id'))] = previous_gender  # keep the saved pick
-            else:
-                unsure.append(index + 1)
+        with speaker_diarization.open_audio_cache(listen_source, ffmpeg):
+            for index, segment in enumerate(segments):
+                previous_gender = str(segment.get('gender') or '').strip()
+                detected_gender = speaker_diarization.classify_segment_gender(
+                    listen_source, float(segment.get('start') or 0), float(segment.get('end') or 0), ffmpeg,
+                )
+                if detected_gender in ('Male', 'Female'):
+                    segment['gender'] = detected_gender
+                    detected[str(segment.get('id'))] = detected_gender
+                elif previous_gender in ('Male', 'Female'):
+                    detected[str(segment.get('id'))] = previous_gender  # keep the saved pick
+                else:
+                    unsure.append(index + 1)
         return detected, unsure
 
     detected, unsure = await run_in_threadpool(detect_all)
@@ -2511,6 +2513,7 @@ async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
     else:
         raise HTTPException(status_code=500, detail='Audio separation produced no music stems')
     shutil.copy2(stems_out / 'other.wav', sfx_path)
+    (stems_dir / 'original-bed.wav').unlink(missing_ok=True)
     shutil.rmtree(work_dir, ignore_errors=True)
 
     project['stems'] = {'voices': str(voices_path), 'music': str(music_path), 'sfx': str(sfx_path)}
@@ -2606,19 +2609,25 @@ def mixed_voice_labels(segments_list: list[dict[str, Any]], characters: dict[str
     labels: list[str] = []
     current = 'Male Voice A'
     classified_any = False
-    for segment in segments_list:
-        gender = known_gender(segment)
-        if gender is None:
-            detected = speaker_diarization.classify_segment_gender(
-                media_path, float(segment.get('start') or 0), float(segment.get('end') or 0), ffmpeg or '',
-            )
-            if detected in ('Male', 'Female'):
-                segment['gender'] = detected  # shown in the editor, reused next run
-                gender = detected
-        if gender in ('Male', 'Female'):
-            classified_any = True
-            current = 'Female Voice B' if gender == 'Female' else 'Male Voice A'
-        labels.append(current)
+    needs_classify = any(known_gender(segment) is None for segment in segments_list)
+    cache_ctx = (
+        speaker_diarization.open_audio_cache(media_path, ffmpeg)
+        if needs_classify else contextlib.nullcontext()
+    )
+    with cache_ctx:
+        for segment in segments_list:
+            gender = known_gender(segment)
+            if gender is None:
+                detected = speaker_diarization.classify_segment_gender(
+                    media_path, float(segment.get('start') or 0), float(segment.get('end') or 0), ffmpeg or '',
+                )
+                if detected in ('Male', 'Female'):
+                    segment['gender'] = detected  # shown in the editor, reused next run
+                    gender = detected
+            if gender in ('Male', 'Female'):
+                classified_any = True
+                current = 'Female Voice B' if gender == 'Female' else 'Male Voice A'
+            labels.append(current)
     if not classified_any:
         # No profile genders, no saved picks, no usable classifier: the timing
         # heuristic is all that is left.
@@ -4566,6 +4575,50 @@ async def get_project_dub_audio(project_id: str, index: int, request: Request):
     return _file_response_with_range(request, Path(audio_path), media_type)
 
 
+@app.get('/api/projects/{project_id}/stems/{stem_name}')
+async def get_project_stem(project_id: str, stem_name: str, request: Request):
+    """Stream one separated audio stem ('voices', 'music', 'sfx', or combined 'bed') for auditioning."""
+    if stem_name not in {'voices', 'music', 'sfx', 'bed'}:
+        raise HTTPException(status_code=404, detail='Audio stem not found')
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    stems = project.get('stems') or {}
+    if stem_name != 'bed':
+        stem_path = Path(str(stems.get(stem_name) or ''))
+        if not stem_path.is_file():
+            raise HTTPException(status_code=404, detail='Audio stem has not been extracted yet')
+        return _file_response_with_range(request, stem_path, 'audio/wav')
+
+    music_path = Path(str(stems.get('music') or ''))
+    sfx_path = Path(str(stems.get('sfx') or ''))
+    sources = [path for path in (music_path, sfx_path) if path.is_file()]
+    if not sources:
+        raise HTTPException(status_code=404, detail='Audio stems have not been extracted yet')
+    if len(sources) == 1:
+        return _file_response_with_range(request, sources[0], 'audio/wav')
+
+    bed_path = sources[0].parent / 'original-bed.wav'
+    latest_source_mtime = max(path.stat().st_mtime for path in sources)
+    if not bed_path.is_file() or bed_path.stat().st_mtime < latest_source_mtime:
+        ffmpeg = find_media_tool('ffmpeg')
+        if not ffmpeg:
+            raise HTTPException(status_code=503, detail='FFmpeg must be installed to build the combined SFX/music preview')
+        tmp_bed = bed_path.with_name('original-bed.tmp.wav')
+        cmd = [
+            ffmpeg, '-y', '-i', str(sources[0]), '-i', str(sources[1]),
+            '-filter_complex', '[0:a][1:a]amix=inputs=2:duration=longest:normalize=0[bed]',
+            '-map', '[bed]', '-c:a', 'pcm_s16le', str(tmp_bed),
+        ]
+        try:
+            await _run_tool(cmd)
+            tmp_bed.replace(bed_path)
+        except Exception as error:
+            tmp_bed.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f'Could not build SFX/music preview: {error}') from error
+    return _file_response_with_range(request, bed_path, 'audio/wav')
+
+
 @app.post('/api/process/speaker')
 async def process_speaker(payload: ProcessingRequest) -> dict[str, Any]:
     """Speaker diarization: label every segment with its speaker's voice."""
@@ -4615,6 +4668,9 @@ async def process_speaker(payload: ProcessingRequest) -> dict[str, Any]:
 
     for segment, speaker in zip(segments, speakers):
         segment['speaker'] = speaker
+        detected_gender = (genders.get(speaker) or {}).get('gender')
+        if detected_gender in ('Male', 'Female') and segment.get('gender') not in ('Male', 'Female'):
+            segment['gender'] = detected_gender
     # Auto-create character profiles so every speaker can keep a persistent
     # voice, and assign a gender-appropriate Edge voice for the target
     # language. A voice the user picked manually is never overwritten.

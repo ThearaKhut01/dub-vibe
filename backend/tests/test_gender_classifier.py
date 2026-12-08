@@ -203,3 +203,94 @@ def test_ecapa_forward_runs_on_the_installed_stack():
     assert output.shape == (1, 2)
     probabilities = torch.softmax(output, dim=1)
     assert pytest.approx(1.0, abs=1e-5) == float(probabilities.sum())
+
+
+# --- Regression: each speaker cluster gets its own audio windows -------------
+
+def test_assign_speakers_passes_each_clusters_own_voiced_windows(tmp_path, monkeypatch):
+    """Regression: Speaker 1 must receive its own audio windows, not the final window of the film."""
+    import sys
+
+    sr = 16000
+    # 0..2 s: Speaker 1 (+0.5); 2..4 s: Speaker 2 (-0.5)
+    speaker1_audio = np.full(2 * sr, 0.5, dtype=np.float32)
+    speaker2_audio = np.full(2 * sr, -0.5, dtype=np.float32)
+    full_audio = np.concatenate([speaker1_audio, speaker2_audio])
+
+    def fake_extract(_media, out_wav, _ffmpeg):
+        import soundfile as sf
+
+        sf.write(str(out_wav), full_audio, sr)
+
+    class FakeEncoder:
+        def __init__(self, device='cpu'):
+            pass
+
+        def embed_utterance(self, wav):
+            # Orthogonal embeddings so Speaker 1 (+0.5) and Speaker 2 (-0.5) form two clusters.
+            return np.array([1.0, 0.0], dtype=np.float32) if float(np.mean(wav)) >= 0 else np.array([0.0, 1.0], dtype=np.float32)
+
+    fake_resemblyzer = types.ModuleType('resemblyzer')
+    fake_resemblyzer.VoiceEncoder = FakeEncoder
+    fake_resemblyzer.preprocess_wav = lambda wav, source_sr=16000: np.asarray(wav, dtype=np.float32)
+    monkeypatch.setitem(sys.modules, 'resemblyzer', fake_resemblyzer)
+    monkeypatch.setattr(speaker_diarization, '_extract_audio', fake_extract)
+    monkeypatch.setattr(speaker_diarization, '_pitch_track', lambda wav, sr: None)
+    monkeypatch.setattr(speaker_diarization, 'get_storage_dir', lambda _name: tmp_path)
+    monkeypatch.setattr(gender_classifier, 'ensure_downloaded', lambda: True)
+
+    def classify_by_sign(windows, sample_rate=16000):
+        assert windows, 'expected voiced windows for the cluster'
+        mean_val = float(np.mean([float(np.mean(w)) for w in windows]))
+        return {'gender': 'Male' if mean_val > 0 else 'Female', 'confidence': 0.99}
+
+    monkeypatch.setattr(gender_classifier, 'classify_speaker_windows', classify_by_sign)
+
+    segments = [
+        {'id': 's1', 'start': 0.0, 'end': 2.0, 'text': 'first'},
+        {'id': 's2', 'start': 2.0, 'end': 4.0, 'text': 'second'},
+    ]
+    labels, genders = speaker_diarization.assign_speakers('movie.mp4', segments, 'ffmpeg')
+
+    assert labels == ['Speaker 1', 'Speaker 2']
+    assert genders['Speaker 1']['gender'] == 'Male'
+    assert genders['Speaker 2']['gender'] == 'Female'
+
+
+def test_open_audio_cache_decodes_once_for_batch_segment_classification(tmp_path, monkeypatch):
+    """Batch per-line gender detection decodes the source once and slices each line from RAM."""
+    import soundfile as sf
+
+    sr = 16000
+    full_audio = np.concatenate([
+        np.full(2 * sr, 0.4, dtype=np.float32),   # 0..2 s -> Male
+        np.full(2 * sr, -0.4, dtype=np.float32),  # 2..4 s -> Female
+    ])
+    media = tmp_path / 'voices.wav'
+    sf.write(str(media), full_audio, sr)
+
+    extract_calls = 0
+
+    def counting_extract(src, out_wav, _ffmpeg):
+        nonlocal extract_calls
+        extract_calls += 1
+        sf.write(str(out_wav), full_audio, sr)
+
+    monkeypatch.setattr(speaker_diarization, '_extract_audio', counting_extract)
+    monkeypatch.setattr(speaker_diarization, 'get_storage_dir', lambda _name: tmp_path)
+    monkeypatch.setattr(gender_classifier, 'is_available', lambda: True)
+    monkeypatch.setattr(gender_classifier, 'is_downloaded', lambda: True)
+
+    def classify_by_sign(windows, sample_rate=16000):
+        mean_val = float(np.mean([float(np.mean(w)) for w in windows]))
+        return {'gender': 'Male' if mean_val > 0 else 'Female', 'confidence': 0.95}
+
+    monkeypatch.setattr(gender_classifier, 'classify_speaker_windows', classify_by_sign)
+
+    with speaker_diarization.open_audio_cache(str(media), 'ffmpeg'):
+        g1 = speaker_diarization.classify_segment_gender(str(media), 0.0, 1.8, 'ffmpeg')
+        g2 = speaker_diarization.classify_segment_gender(str(media), 2.1, 3.9, 'ffmpeg')
+        g3 = speaker_diarization.classify_segment_gender(str(media), 0.2, 1.5, 'ffmpeg')
+
+    assert extract_calls == 1, 'audio decoded once for the entire batch'
+    assert (g1, g2, g3) == ('Male', 'Female', 'Male')
