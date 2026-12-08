@@ -278,8 +278,8 @@ def transcribe_env(tmp_path, monkeypatch):
     return media
 
 
-def test_transcription_saves_the_rejoined_sentence(transcribe_env):
-    pid = 'transcribe-merges'
+def test_transcription_keeps_raw_segments_by_default(transcribe_env):
+    pid = 'transcribe-default-raw'
     main.projects[pid] = {
         'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': str(transcribe_env),
         'duration': '00:04:00', 'target_language': 'Khmer',
@@ -289,19 +289,17 @@ def test_transcription_saves_the_rejoined_sentence(transcribe_env):
         response = TestClient(main.app).post('/api/process/transcribe', json={'project_id': pid})
         assert response.status_code == 200, response.text
         result = response.json()['result']
-        assert len(result['segments']) == 1
-        assert result['segments'][0]['start'] == 114.70
-        assert result['segments'][0]['end'] == 121.02
-        assert result['merged_lines'] == 1
-        # The saved timeline — what translation and the editor read — is the rejoined one.
-        assert len(main.projects[pid]['segments']) == 1
-        assert main.projects[pid]['segments'][0]['text'].endswith('ominous aura.')
+        assert result['merged_lines'] == 0
+        assert len(result['segments']) == 2
+        assert (result['segments'][0]['start'], result['segments'][0]['end']) == (114.70, 119.20)
+        assert (result['segments'][1]['start'], result['segments'][1]['end']) == (119.22, 121.02)
+        assert len(main.projects[pid]['segments']) == 2
     finally:
         main.projects.pop(pid, None)
 
 
-def test_transcription_merging_can_be_switched_off(transcribe_env):
-    pid = 'transcribe-no-merge'
+def test_transcription_saves_the_rejoined_sentence_when_opted_in(transcribe_env):
+    pid = 'transcribe-merges'
     main.projects[pid] = {
         'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': str(transcribe_env),
         'duration': '00:04:00', 'target_language': 'Khmer',
@@ -309,10 +307,17 @@ def test_transcription_merging_can_be_switched_off(transcribe_env):
     }
     try:
         response = TestClient(main.app).post(
-            '/api/process/transcribe', json={'project_id': pid, 'merge_sentences': False},
+            '/api/process/transcribe', json={'project_id': pid, 'merge_sentences': True},
         )
         assert response.status_code == 200, response.text
-        assert len(response.json()['result']['segments']) == 2
+        result = response.json()['result']
+        assert len(result['segments']) == 1
+        assert result['segments'][0]['start'] == 114.70
+        assert result['segments'][0]['end'] == 121.02
+        assert result['merged_lines'] == 1
+        # The saved timeline — what translation and the editor read — is the rejoined one.
+        assert len(main.projects[pid]['segments']) == 1
+        assert main.projects[pid]['segments'][0]['text'].endswith('ominous aura.')
     finally:
         main.projects.pop(pid, None)
 
@@ -351,8 +356,29 @@ def dub_env(tmp_path, monkeypatch):
     return recorder
 
 
-def test_a_dub_rejoins_split_lines_before_speaking_them(dub_env):
-    """An old project still holding half-sentences is fixed by the Dub itself."""
+def test_a_dub_leaves_lines_alone_by_default(dub_env):
+    """By default, Dub synthesizes each segment 1:1 at its exact original timestamps."""
+    pid = 'dub-default-no-merge'
+    _install_project(pid, [
+        _segment(1, 0.0, 4.5, 'x', translation='គាត់ស្ថិតក្នុងវ័យកំពូល'),
+        _segment(2, 4.5, 5.66, 'x', translation='មុតស្រួច។'),
+    ])
+    try:
+        body = asyncio.run(main.process_tts(ProcessingRequest(
+            project_id=pid, target_language='Khmer', tts_provider='edge',
+            voice='Male Voice A', acting=False,
+        )))
+        assert body['result']['merged_lines'] == 0
+        assert dub_env.requests == [['គាត់ស្ថិតក្នុងវ័យកំពូល'], ['មុតស្រួច។']]
+        assert len(main.projects[pid]['segments']) == 2
+        assert len(body['result']['segments']) == 2
+        assert [(seg['start'], seg['end']) for seg in body['result']['segments']] == [(0.0, 4.5), (4.5, 5.66)]
+    finally:
+        main.projects.pop(pid, None)
+
+
+def test_a_dub_rejoins_split_lines_when_opted_in(dub_env):
+    """When merge_lines=True is passed, Dub rejoins half-sentences before speaking them."""
     pid = 'dub-merges'
     _install_project(pid, [
         _segment(1, 0.0, 4.5, 'x', translation='គាត់ស្ថិតក្នុងវ័យកំពូល និងមានទម្រង់មុខ'),
@@ -361,7 +387,7 @@ def test_a_dub_rejoins_split_lines_before_speaking_them(dub_env):
     try:
         body = asyncio.run(main.process_tts(ProcessingRequest(
             project_id=pid, target_language='Khmer', tts_provider='edge',
-            voice='Male Voice A', acting=False,
+            voice='Male Voice A', acting=False, merge_lines=True,
         )))
         assert body['result']['merged_lines'] == 1
         assert dub_env.requests == [['គាត់ស្ថិតក្នុងវ័យកំពូល និងមានទម្រង់មុខមុតស្រួច។']]
@@ -369,23 +395,5 @@ def test_a_dub_rejoins_split_lines_before_speaking_them(dub_env):
         assert len(main.projects[pid]['segments']) == 1
         assert len(body['result']['segments']) == 1
         assert body['result']['timeline'][0]['end'] == 5.66
-    finally:
-        main.projects.pop(pid, None)
-
-
-def test_a_dub_leaves_lines_alone_when_merging_is_off(dub_env):
-    pid = 'dub-no-merge'
-    _install_project(pid, [
-        _segment(1, 0.0, 4.5, 'x', translation='គាត់ស្ថិតក្នុងវ័យកំពូល'),
-        _segment(2, 4.5, 5.66, 'x', translation='មុតស្រួច។'),
-    ])
-    try:
-        body = asyncio.run(main.process_tts(ProcessingRequest(
-            project_id=pid, target_language='Khmer', tts_provider='edge',
-            voice='Male Voice A', acting=False, merge_lines=False,
-        )))
-        assert body['result']['merged_lines'] == 0
-        assert len(main.projects[pid]['segments']) == 2
-        assert len(body['result']['segments']) == 2
     finally:
         main.projects.pop(pid, None)

@@ -99,11 +99,11 @@ def dub(monkeypatch, tmp_path):
     return voice
 
 
-def test_consecutive_lines_of_one_speaker_go_out_as_one_request(dub):
+def test_consecutive_lines_of_one_speaker_go_out_as_one_request_when_opted_in(dub):
     _install('merge', [(0, 1, 'Speaker 1', 'First.'), (1, 2, 'Speaker 1', 'Second.'),
                        (2, 4, 'Speaker 2', 'Reply.'), (4.5, 5, 'Speaker 1', 'Later.')])
 
-    result = _run('merge')['result']
+    result = _run('merge', merge_lines=True)['result']
 
     assert dub.requests == [['First.', 'Second.'], ['Reply.'], ['Later.']]
     # One clip per line again, in timeline order, each attributed to its speaker.
@@ -113,10 +113,10 @@ def test_consecutive_lines_of_one_speaker_go_out_as_one_request(dub):
     assert all(entry['voice'] == 'edge:Male Voice A' and entry['trimmed'] is True for entry in result['segments'])
 
 
-def test_merging_can_be_switched_off(dub):
+def test_lines_are_spoken_one_by_one_by_default(dub):
     _install('no-merge', [(0, 1, 'Speaker 1', 'First.'), (1, 2, 'Speaker 1', 'Second.')])
 
-    _run('no-merge', merge_lines=False)
+    _run('no-merge')
 
     assert dub.requests == [['First.'], ['Second.']]
 
@@ -128,7 +128,7 @@ def test_a_line_with_nothing_speakable_is_never_merged_and_is_still_reported(dub
                              (2, 3, 'Speaker 1', 'អរគុណ។'), (3, 4, 'Speaker 1', 'សូមអរគុណ។')])
 
     with pytest.raises(HTTPException) as caught:
-        _run('unspeakable')
+        _run('unspeakable', merge_lines=True)
 
     assert caught.value.status_code == 422
     assert 'line 2' in caught.value.detail and '3 finished line(s) are kept' in caught.value.detail
