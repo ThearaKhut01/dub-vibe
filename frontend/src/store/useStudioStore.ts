@@ -1340,12 +1340,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
       const payload = await response.json();
       const computedProgress = workflow === 'transcribe' ? 58 : workflow === 'translate' ? 82 : 96;
-      // A cancelled dub keeps the lines it finished: pressing Dub again goes on from there.
-      const dubCancelled = workflow === 'tts' && Boolean(payload.result?.cancelled);
-      if (workflow === 'transcribe' && payload.result?.cancelled) {
-        get().appendLog(`Transcription cancelled — ${payload.result.segments?.length ?? 0} segments kept.`, 'info');
+      // A cancelled transcribe or dub keeps what it finished so the pipeline stops cleanly.
+      const transcribeCancelled = workflow === 'transcribe' && Boolean(payload.cancelled || payload.result?.cancelled);
+      const dubCancelled = workflow === 'tts' && Boolean(payload.cancelled || payload.result?.cancelled);
+      const stepCancelled = transcribeCancelled || dubCancelled;
+      if (transcribeCancelled) {
+        get().appendLog(`Transcription cancelled — ${payload.result?.segments?.length ?? 0} segments kept.`, 'info');
       } else if (dubCancelled) {
-        get().appendLog(`Dubbing cancelled — ${payload.result.segments?.length ?? 0} line(s) kept. Press Dub to resume where it stopped.`, 'info');
+        get().appendLog(`Dubbing cancelled — ${payload.result?.segments?.length ?? 0} line(s) kept. Press Dub to resume where it stopped.`, 'info');
       } else {
         get().appendLog(`${label} complete.`, 'success');
       }
@@ -1357,10 +1359,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           status: 'Ready',
         },
         workflowSteps: state.workflowSteps.map((step) => step.id === stepId
-          ? dubCancelled
-            // Not finished: the bar stays where the dub stopped and says how to go on.
-            ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result.segments?.length ?? 0} line(s) kept. Press Dub to resume`, ...NO_DUB_COUNTS }
-            : { ...step, status: 'Completed', detail: `${label} complete`, progress: 100, ...NO_DUB_COUNTS }
+          ? transcribeCancelled
+            ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result?.segments?.length ?? 0} segment(s) kept`, ...NO_DUB_COUNTS }
+            : dubCancelled
+              // Not finished: the bar stays where the dub stopped and says how to go on.
+              ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result?.segments?.length ?? 0} line(s) kept. Press Dub to resume`, ...NO_DUB_COUNTS }
+              : { ...step, status: 'Completed', detail: `${label} complete`, progress: 100, ...NO_DUB_COUNTS }
           : step),
         transcript: workflow === 'transcribe' && Array.isArray(payload.result?.segments)
           ? payload.result.segments.map((segment: any, index: number) => ({
@@ -1431,8 +1435,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           }))
           : state.dubAudioSegments,
       }));
-      // A cancelled dub keeps its finished lines: the caller says so instead of "complete".
-      return { cancelled: dubCancelled, kept: payload.result?.segments?.length ?? 0 };
+      // A cancelled transcribe or dub keeps its finished work: the caller stops instead of continuing.
+      return { cancelled: stepCancelled, kept: payload.result?.segments?.length ?? 0 };
     } catch (error) {
       set((state) => ({
         project: { ...state.project, status: 'Ready' },

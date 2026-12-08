@@ -35,6 +35,23 @@ def test_an_overrunning_clip_is_time_compressed(tmp_path) -> None:
 
 
 @pytest.mark.skipif(not _ffmpeg() or not _ffprobe(), reason='ffmpeg/ffprobe not on PATH')
+def test_a_130_percent_clip_fits_in_one_pass_under_135_cap(tmp_path) -> None:
+    clip = tmp_path / 'dense.wav'
+    subprocess.run(
+        [_ffmpeg(), '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2.6',
+         '-c:a', 'pcm_s16le', str(clip)],
+        check=True, capture_output=True,
+    )
+
+    report = segment_tts.fit_clip_to_slot(str(clip), 2.0, ffmpeg=_ffmpeg(), ffprobe=_ffprobe())
+
+    assert segment_tts.MAX_FIT_TEMPO == pytest.approx(1.35)
+    assert report['tempo'] == pytest.approx(1.3, abs=0.02)
+    assert report['fits'] is True
+    assert report['clip_seconds'] <= 2.05
+
+
+@pytest.mark.skipif(not _ffmpeg() or not _ffprobe(), reason='ffmpeg/ffprobe not on PATH')
 def test_a_clip_that_fits_is_left_alone(tmp_path) -> None:
     clip = tmp_path / 'short.wav'
     subprocess.run(

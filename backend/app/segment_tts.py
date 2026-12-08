@@ -201,9 +201,10 @@ def fit_report(clip_seconds: float | None, slot_seconds: float) -> dict[str, Any
     }
 
 
-# How far a line may be time-compressed before it is reported instead. 1.2 keeps
-# speech natural (atempo preserves pitch); past that the text itself must shrink.
-MAX_FIT_TEMPO = 1.2
+# How far a line may be time-compressed before it is reported instead. 1.35 matches
+# main._MAX_DUB_TEMPO so clips in 1.20x..1.35x are fitted once cleanly (pitch preserved)
+# instead of being re-encoded a second time during overlap resolution.
+MAX_FIT_TEMPO = 1.35
 MIN_FIT_RATIO = 1.02
 
 

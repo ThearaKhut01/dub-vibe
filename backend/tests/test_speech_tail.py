@@ -218,7 +218,7 @@ def test_a_long_line_is_sped_up_to_its_cue_and_never_cut_to_it(tmp_path):
     report = segment_tts.fit_clip_to_slot(str(clip), 2.0, ffmpeg=FFMPEG, ffprobe=FFPROBE)
 
     assert report['tempo'] == pytest.approx(segment_tts.MAX_FIT_TEMPO), 'as fast as speech stays natural, and no faster'
-    assert 2.35 <= _seconds(clip) <= 2.65, 'the whole line is there, only faster — not the 2 s of its cue'
+    assert _seconds(clip) == pytest.approx(3.0 / segment_tts.MAX_FIT_TEMPO, abs=0.15), 'the whole line is there, only faster — not the 2 s of its cue'
     assert report['fits'] is False, 'what does not fit is reported; it is never removed by cutting'
 
 

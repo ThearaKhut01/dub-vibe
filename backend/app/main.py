@@ -2550,14 +2550,30 @@ def _majority_language(languages: list[str]) -> str | None:
 def _dialogue_stem(project: dict[str, Any]) -> str | None:
     """The separated dialogue stem, when the project was separated and it exists.
 
-    Gender and speaker detection listen to this instead of the raw mix, so
-    music and effects never reach the voice classifier — the same reason the
-    export mixes the bed instead of the full soundtrack. None = no separation
-    yet; callers fall back to the raw media.
+    Transcription, gender detection, and speaker detection listen to this instead
+    of the raw mix, so music and effects never reach Whisper or the voice
+    classifier — the same reason the export mixes the bed instead of the full
+    soundtrack. None = no separation yet; callers fall back to the raw media.
     """
     stems = project.get('stems') or {}
     path = str(stems.get('voices') or '')
     return path if path and Path(path).is_file() else None
+
+
+def _slice_audio_chunk(
+    ffmpeg: str, source: str, dest: Path, start: float, duration: float | None,
+) -> bool:
+    """Slice one chunk window out of a WAV stem with stream copy (fast, lossless)."""
+    cmd = [ffmpeg, '-y', '-ss', f'{max(0.0, float(start)):.3f}']
+    if duration is not None and duration > 0:
+        cmd.extend(['-t', f'{float(duration):.3f}'])
+    cmd.extend(['-i', source, '-c', 'copy', str(dest)])
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=60)
+        return dest.is_file() and dest.stat().st_size > 0
+    except (subprocess.SubprocessError, OSError):
+        dest.unlink(missing_ok=True)
+        return False
 
 
 def mixed_voice_labels(segments_list: list[dict[str, Any]], characters: dict[str, dict[str, Any]],
@@ -2693,8 +2709,13 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
             detail=f'Transcription model "{model_id}" failed to prepare: {error}',
         ) from error
 
-    await emit_progress(payload.project_id, 'Transcribing', 18,
-                        f'Extracting audio and detecting speech · model {model_id} · {device_label}...')
+    dialogue_stem = _dialogue_stem(project)
+    await emit_progress(
+        payload.project_id, 'Transcribing', 18,
+        (f'Detecting speech from separated vocals · model {model_id} · {device_label}...'
+         if dialogue_stem else
+         f'Extracting audio and detecting speech · model {model_id} · {device_label}...'),
+    )
     update_project(payload.project_id, status='Processing', progress=18)
 
     language = _resolve_lang_code(payload.language) if payload.language else None
@@ -2720,8 +2741,27 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
         project['chunks'] = chunks
         persist_project(payload.project_id)
 
+    vocal_chunks_dir = DATA_ROOT / payload.project_id / 'stems' / 'transcribe-chunks'
     try:
         if chunks:
+            ffmpeg = find_media_tool('ffmpeg') if dialogue_stem else None
+            chunk_sources: list[str] = []
+            if dialogue_stem and ffmpeg:
+                shutil.rmtree(vocal_chunks_dir, ignore_errors=True)
+                vocal_chunks_dir.mkdir(parents=True, exist_ok=True)
+            for index, chunk in enumerate(chunks):
+                source_path = str(chunk['path'])
+                if dialogue_stem and ffmpeg:
+                    slice_path = vocal_chunks_dir / f'vocals_{index + 1:04d}.wav'
+                    chunk_start = float(chunk.get('start') or 0)
+                    chunk_dur = float(chunk.get('duration') or 0) or None
+                    sliced = await run_in_threadpool(
+                        _slice_audio_chunk, ffmpeg, dialogue_stem, slice_path, chunk_start, chunk_dur,
+                    )
+                    if sliced:
+                        source_path = str(slice_path)
+                chunk_sources.append(source_path)
+
             merged_segments: list[dict[str, Any]] = []
             total = len(chunks)
             cancelled = False
@@ -2729,7 +2769,7 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
             for index, chunk in enumerate(chunks):
                 chunk_result = await run_in_threadpool(
                     stt.transcribe,
-                    str(chunk['path']),
+                    chunk_sources[index],
                     make_reporter(index, total, float(chunk.get('duration') or 0)),
                     should_cancel,
                     language,
@@ -2764,7 +2804,7 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
                     )
                     redone = await run_in_threadpool(
                         stt.transcribe,
-                        str(chunk['path']),
+                        chunk_sources[index],
                         make_reporter(index, total, float(chunk.get('duration') or 0)),
                         should_cancel,
                         majority,
@@ -2818,18 +2858,20 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
 
             result = await run_in_threadpool(
                 stt.transcribe,
-                media_path,
+                dialogue_stem or media_path,
                 report_transcribe_progress,
                 should_cancel,
                 language,
                 payload.beam_size,
                 payload.word_timestamps,
             )
+            result['source_file'] = media_path
     except Exception as error:
         update_project(payload.project_id, status='Ready', progress=5)
         raise HTTPException(status_code=500, detail=f'Transcription failed: {error}') from error
     finally:
         _transcribe_cancelled.discard(payload.project_id)
+        shutil.rmtree(vocal_chunks_dir, ignore_errors=True)
 
     # A cancel that lands before the first segment yields returns an empty
     # list — keep an existing transcript instead of wiping it.

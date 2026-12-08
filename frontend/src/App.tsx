@@ -239,6 +239,7 @@ function App() {
   const [autoDuck, setAutoDuck] = useState(() => localStorage.getItem('dubvibe-auto-duck') !== 'false');
   const [keepMusic, setKeepMusic] = useState(() => localStorage.getItem('dubvibe-keep-music') !== 'false');
   const [keepSfx, setKeepSfx] = useState(() => localStorage.getItem('dubvibe-keep-sfx') !== 'false');
+  const [autoSeparate, setAutoSeparate] = useState(() => localStorage.getItem('dubvibe-auto-separate') === 'true');
   const [showModels, setShowModels] = useState(false);
   const [modelBusy, setModelBusy] = useState<string | null>(null);
   const [nllbConfirm, setNllbConfirm] = useState(false);
@@ -1105,13 +1106,18 @@ function App() {
         ttsModel: ttsModel || undefined,
         emotion: voiceEmotion,
         intensity: voiceIntensity,
+        speed: voiceSpeed,
         acting: actingEnabled,
         openaiActing,
         openaiReview,
       });
-      setNotice(workflow === 'tts' && result.cancelled
-        ? `Dub cancelled — ${result.kept} line(s) kept. Press Dub again to resume where it stopped.`
-        : `${action} complete.`);
+      setNotice(
+        workflow === 'transcribe' && result.cancelled
+          ? `Transcription cancelled — ${result.kept} segment(s) kept.`
+          : workflow === 'tts' && result.cancelled
+            ? `Dub cancelled — ${result.kept} line(s) kept. Press Dub again to resume where it stopped.`
+            : `${action} complete.`,
+      );
     } catch (error) {
       setNotice(error instanceof Error ? error.message : `${action} failed.`);
     } finally {
@@ -1480,8 +1486,17 @@ function App() {
       if (chunkSelection && videoChunks.length === 0) {
         await runChunk(Number(chunkSelection) * 60);
       }
+      // Optionally extract clean vocals + music/SFX stems before Transcribe & Dub
+      // so Whisper, Mixed gender detection, and Export all use clean audio.
+      if (autoSeparate && demucsModel?.installed && !separated) {
+        await runSeparate();
+      }
       const voiceOptions = { targetLanguage, voice: selectedVoice, transcribeLanguage: transcribeLanguage || undefined, beamSize, translationProvider, retranslate: retranslateAll, ttsProvider, ttsModel: ttsModel || undefined, emotion: voiceEmotion, intensity: voiceIntensity, speed: voiceSpeed, acting: actingEnabled, openaiActing, openaiReview };
-      await runWorkflowStep('transcribe', undefined, voiceOptions);
+      const transcribed = await runWorkflowStep('transcribe', undefined, voiceOptions);
+      if (transcribed.cancelled) {
+        setNotice(`Transcription cancelled — ${transcribed.kept} segment(s) kept.`);
+        return;
+      }
       await runWorkflowStep('translate', undefined, voiceOptions);
       const dub = await runWorkflowStep('tts', undefined, voiceOptions);
       setNotice(dub.cancelled
@@ -2803,6 +2818,24 @@ function App() {
                     <p className="text-[10px] text-slate-500">Original dialogue: OFF — replaced by the AI dubbed voice.</p>
                   </div>
                 )}
+                <label
+                  className={`mt-2 flex items-center gap-2 text-xs ${demucsModel?.installed ? 'text-slate-300' : 'text-slate-500'}`}
+                  title={demucsModel?.installed
+                    ? 'Automatically extract vocals, music, and SFX before Transcribe & Dub when pressing START DUBBING'
+                    : 'Download Demucs 6-stem in AI Models first to enable automatic separation'}
+                >
+                  <input
+                    type="checkbox"
+                    checked={autoSeparate && Boolean(demucsModel?.installed)}
+                    disabled={!demucsModel?.installed}
+                    onChange={(event) => {
+                      setAutoSeparate(event.target.checked);
+                      localStorage.setItem('dubvibe-auto-separate', String(event.target.checked));
+                    }}
+                    className="h-4 w-4 accent-sky-500 disabled:opacity-40"
+                  />
+                  Auto-separate before START DUBBING
+                </label>
                 <button
                   onClick={() => void handleSeparate()}
                   disabled={busy || apiAvailable !== true || !hasMedia}
