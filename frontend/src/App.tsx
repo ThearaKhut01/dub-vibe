@@ -2789,33 +2789,49 @@ function App() {
                 )}
                 {separated && (
                   <div className="mt-2 space-y-1.5">
-                    <label className="flex items-center gap-2 text-xs text-slate-300">
+                    <label
+                      className={`flex items-center gap-2 text-xs ${preserveOriginalAudio ? 'text-slate-300' : 'text-slate-500'}`}
+                      title={preserveOriginalAudio ? undefined : 'Enable "Keep sound & music under dub" below to include sound effects'}
+                    >
                       <input
                         type="checkbox"
-                        checked={keepSfx}
+                        checked={keepSfx && preserveOriginalAudio}
+                        disabled={!preserveOriginalAudio}
                         onChange={(event) => {
                           setKeepSfx(event.target.checked);
                           localStorage.setItem('dubvibe-keep-sfx', String(event.target.checked));
                           setExportFiles(null);
                         }}
-                        className="h-4 w-4 accent-sky-500"
+                        className="h-4 w-4 accent-sky-500 disabled:opacity-40"
                       />
                       Original sound effects &amp; ambience
                     </label>
-                    <label className="flex items-center gap-2 text-xs text-slate-300">
+                    <label
+                      className={`flex items-center gap-2 text-xs ${preserveOriginalAudio ? 'text-slate-300' : 'text-slate-500'}`}
+                      title={preserveOriginalAudio ? undefined : 'Enable "Keep sound & music under dub" below to include music'}
+                    >
                       <input
                         type="checkbox"
-                        checked={keepMusic}
+                        checked={keepMusic && preserveOriginalAudio}
+                        disabled={!preserveOriginalAudio}
                         onChange={(event) => {
                           setKeepMusic(event.target.checked);
                           localStorage.setItem('dubvibe-keep-music', String(event.target.checked));
                           setExportFiles(null);
                         }}
-                        className="h-4 w-4 accent-sky-500"
+                        className="h-4 w-4 accent-sky-500 disabled:opacity-40"
                       />
                       Original music
                     </label>
-                    <p className="text-[10px] text-slate-500">Original dialogue: OFF — replaced by the AI dubbed voice.</p>
+                    {!preserveOriginalAudio ? (
+                      <p className="text-[10px] text-amber-300/80">
+                        Paused — enable &ldquo;Keep sound &amp; music under dub&rdquo; below to include SFX &amp; music in exports.
+                      </p>
+                    ) : (
+                      <p className="text-[10px] leading-4 text-slate-500">
+                        Original dialogue: OFF — replaced by the AI dubbed voice. Keep both SFX &amp; Music on for full movie sound (impact SFX like explosions or thunder often sit in the drums/bass layer).
+                      </p>
+                    )}
                   </div>
                 )}
                 <label

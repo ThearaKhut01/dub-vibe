@@ -4111,7 +4111,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                 original_present = bed_active if separated else has_original_audio
                 use_original = (
                     payload.preserve_original_audio and original_present
-                    and (bed_active or payload.original_audio_volume > 0.001)
+                    and ((bed_active and payload.auto_duck) or payload.original_audio_volume > 0.001)
                 )
                 original_input = '[0:a:0]'
                 group_offset = 1
@@ -4256,7 +4256,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                     part_use_original = (
                         payload.preserve_original_audio
                         and (part_bed_active if separated else has_original_audio)
-                        and (part_bed_active or payload.original_audio_volume > 0.001)
+                        and ((part_bed_active and payload.auto_duck) or payload.original_audio_volume > 0.001)
                     )
                     part_use_ducking = (
                         part_use_original and payload.auto_duck
@@ -4266,8 +4266,9 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                     if not part_segments:
                         # No dubbed speech in this part: still strip the original
                         # dialogue when the audio was separated — ship the chunk
-                        # video with the bed layers (at the chosen level) or
-                        # silent in dub-voice-only mode.
+                        # video with the bed layers (full volume when auto-duck is
+                        # on since there is no speech to duck under, else at the
+                        # constant slider level) or silent in dub-voice-only mode.
                         if part_bed_active:
                             part_command = [ffmpeg, '-y', '-i', str(chunk['path'])]
                             for layer_index, layer in enumerate(part_bed_layers):
@@ -4276,17 +4277,18 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                                 ])
                             if part_use_original:
                                 bed_gain = (
-                                    '' if payload.original_audio_volume > 0.999
+                                    '' if (payload.auto_duck or payload.original_audio_volume > 0.999)
                                     else f'volume={payload.original_audio_volume:.3f},'
                                 )
                                 bed_sources = ''.join(
                                     f'[{layer_index + 1}:a]' for layer_index in range(len(part_bed_layers))
                                 )
                                 bed_graph = (
-                                    f'{bed_sources}amix=inputs={len(part_bed_layers)}:duration=longest:normalize=0,{bed_gain}anull[bed]'
+                                    f'{bed_sources}amix=inputs={len(part_bed_layers)}:duration=longest:normalize=0,'
+                                    f'{bed_gain}loudnorm=I=-16:TP=-1.5:LRA=11[bed]'
                                     if len(part_bed_layers) > 1
                                     # Input 0 is the chunk video, so the first bed layer is input 1.
-                                    else f'[1:a]{bed_gain}anull[bed]'
+                                    else f'[1:a]{bed_gain}loudnorm=I=-16:TP=-1.5:LRA=11[bed]'
                                 )
                                 part_command.extend([
                                     '-filter_complex', bed_graph,
