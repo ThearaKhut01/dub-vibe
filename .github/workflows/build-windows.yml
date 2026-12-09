@@ -87,24 +87,37 @@ jobs:
       - name: Build CPU-only Python release venv
         shell: pwsh
         run: |
-          $venvDir = Join-Path $PWD "src-tauri\target\venv-release"
-          python -m venv $venvDir
+          # Remove any stale skeleton restored by rust-cache under src-tauri\target.
+          Remove-Item -Recurse -Force (Join-Path $PWD "src-tauri\target\venv-release") -ErrorAction SilentlyContinue
+          $venvDir = Join-Path $env:RUNNER_TEMP "dubvibe-venv-release"
+          Remove-Item -Recurse -Force $venvDir -ErrorAction SilentlyContinue
+          python -m venv --clear $venvDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $vpy = Join-Path $venvDir "Scripts\python.exe"
           & $vpy -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $vpy -m pip install -r backend/requirements.txt pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $vpy -m pip install -r backend/requirements-resemblyzer.txt --no-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $vpy -m pip install --no-deps voxcpm==2.0.3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $vpy -m pip install -r backend/requirements-voxcpm.txt --no-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Swap to CPU-only torch/torchaudio and drop CUDA wheels so the installer
-          # stays compact (~480 MB) and runs on any Windows PC (CPU or NVIDIA GPU).
+          # stays compact and runs on any Windows PC (CPU or NVIDIA GPU).
           & $vpy -m pip uninstall -y torch torchaudio nvidia-cublas-cu12 nvidia-cudnn-cu12 typing
           & $vpy -m pip install --no-deps torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $vpy -c "import torch, torchaudio, keyring, fastapi; print('CPU_VENV_OK', torch.__version__, torchaudio.__version__)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_VENV_PYTHON=$vpy"
 
       - name: Build standalone Python backend sidecar (no AI models)
         shell: pwsh
         run: |
-          $argsList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\scripts\build-backend-sidecar.ps1")
+          Remove-Item -Recurse -Force (Join-Path $PWD "src-tauri\target\sidecar-dist"), (Join-Path $PWD "src-tauri\target\pyinstaller") -ErrorAction SilentlyContinue
+          $argsList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\scripts\build-backend-sidecar.ps1", "-PythonExe", $env:RELEASE_VENV_PYTHON)
           if ("${{ inputs.bundle_base_model }}" -eq "true") {
             $argsList += "-BundleBaseModel"
           }
