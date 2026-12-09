@@ -1112,13 +1112,34 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       console.warn('Saved project data could not be restored.', error);
     }
     try {
-      const [providers, projectList, workspace] = await Promise.all([
+      const [providers, projectList] = await Promise.all([
         readJson<Array<{ id: string; name: string; mode: string; connected: boolean; primary: boolean; fallback: boolean }>>('/api/providers'),
         readJson<BackendProject[]>('/api/projects').catch(() => [] as BackendProject[]),
-        savedProjectId
-          ? readJson<WorkspacePayload>(`/api/projects/${savedProjectId}/workspace`)
-          : Promise.resolve(null),
       ]);
+      let workspace: WorkspacePayload | null = null;
+      let staleSavedProject = false;
+      if (savedProjectId) {
+        const existsOnBackend = projectList.some((item) => item.id === savedProjectId);
+        if (existsOnBackend) {
+          try {
+            workspace = await readJson<WorkspacePayload>(`/api/projects/${savedProjectId}/workspace`);
+          } catch (workspaceError) {
+            // A 404 means the project was removed between requests; never treat
+            // a missing project ID as the backend service being offline.
+            if (workspaceError instanceof Error && workspaceError.message.includes('404')) {
+              staleSavedProject = true;
+            } else {
+              throw workspaceError;
+            }
+          }
+        } else {
+          staleSavedProject = true;
+        }
+      }
+      if (staleSavedProject) {
+        localStorage.removeItem('dubvibe-project-id');
+        localStorage.removeItem('dubvibe-project');
+      }
       set({
         providers: providers.length ? providers.map((provider) => ({
           id: provider.id,
@@ -1129,7 +1150,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           fallback: provider.fallback,
         })) : get().providers,
         projectList: projectList.map(toProjectSummary),
-        ...(workspace ? workspaceToPatch(workspace, get()) : {}),
+        ...(workspace
+          ? workspaceToPatch(workspace, get())
+          : staleSavedProject
+            ? {
+                project: initialProject,
+                transcript: initialSegments,
+                workflowSteps: initialWorkflowSteps,
+                dubAudioSegments: [],
+                videoChunks: [],
+                chunkSeconds: null,
+                dubbedVideoReady: false,
+                exportedParts: [],
+                separated: false,
+                mediaLibrary: initialMedia,
+              }
+            : {}),
       });
       if (workspace) localStorage.setItem('dubvibe-project-id', workspace.project.id);
       if (get().project.id) {
