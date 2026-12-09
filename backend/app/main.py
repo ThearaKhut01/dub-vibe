@@ -2453,9 +2453,30 @@ async def merge_project_media(project_id: str, files: list[UploadFile] = File(..
         return {**res, 'merged_count': 1, 'chunks': [], 'method': 'single'}
 
     allowed_exts = {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}
+    validated_uploads: list[tuple[int, UploadFile, str, str]] = []
+    for idx, upload in enumerate(files, start=1):
+        original_name = Path(upload.filename or f'part_{idx:03d}.mp4').name
+        extension = Path(original_name).suffix.lower()
+        if extension not in allowed_exts:
+            for item in files:
+                try:
+                    await item.close()
+                except Exception:
+                    pass
+            raise HTTPException(
+                status_code=415,
+                detail=f'Unsupported video file "{original_name}". Use MP4, MOV, MKV, WebM, AVI, or M4V.',
+            )
+        validated_uploads.append((idx, upload, original_name, extension))
+
     ffmpeg = find_media_tool('ffmpeg')
     ffprobe = find_media_tool('ffprobe')
     if not ffmpeg or not ffprobe:
+        for item in files:
+            try:
+                await item.close()
+            except Exception:
+                pass
         raise HTTPException(status_code=503, detail='FFmpeg and ffprobe must be installed to merge videos')
 
     media_dir = DATA_ROOT / project_id
@@ -2467,14 +2488,7 @@ async def merge_project_media(project_id: str, files: list[UploadFile] = File(..
     part_paths: list[Path] = []
     part_names: list[str] = []
     try:
-        for idx, upload in enumerate(files, start=1):
-            original_name = Path(upload.filename or f'part_{idx:03d}.mp4').name
-            extension = Path(original_name).suffix.lower()
-            if extension not in allowed_exts:
-                raise HTTPException(
-                    status_code=415,
-                    detail=f'Unsupported video file "{original_name}". Use MP4, MOV, MKV, WebM, AVI, or M4V.',
-                )
+        for idx, upload, original_name, extension in validated_uploads:
             part_dest = chunks_dir / f'part_{idx:03d}{extension}'
             with part_dest.open('wb') as out_fh:
                 while chunk := await upload.read(1024 * 1024):

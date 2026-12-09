@@ -62,17 +62,31 @@ def test_argos_choice_allowed_when_pair_available():
 
 
 def _fake_argos(monkeypatch, installed=(), catalogue=()):
-    """Point Argos at a fake catalogue and count index refreshes."""
-    from argostranslate import package as argos_package, translate as argos_translate
+    """Point Argos at a fake catalogue and count index refreshes.
+
+    Injects lightweight stub modules into ``sys.modules`` so these caching
+    unit tests do not require the heavy ``argostranslate`` package in CI.
+    """
+    import sys
+    import types
 
     calls = {'index': 0}
 
     def update_index():
         calls['index'] += 1
 
-    monkeypatch.setattr(argos_package, 'update_package_index', update_index)
-    monkeypatch.setattr(argos_package, 'get_available_packages', lambda: list(catalogue))
-    monkeypatch.setattr(argos_translate, 'get_installed_languages', lambda: list(installed))
+    fake_argos = types.ModuleType('argostranslate')
+    fake_package = types.ModuleType('argostranslate.package')
+    fake_translate = types.ModuleType('argostranslate.translate')
+    fake_package.update_package_index = update_index
+    fake_package.get_available_packages = lambda: list(catalogue)
+    fake_translate.get_installed_languages = lambda: list(installed)
+    fake_argos.package = fake_package
+    fake_argos.translate = fake_translate
+
+    monkeypatch.setitem(sys.modules, 'argostranslate', fake_argos)
+    monkeypatch.setitem(sys.modules, 'argostranslate.package', fake_package)
+    monkeypatch.setitem(sys.modules, 'argostranslate.translate', fake_translate)
     monkeypatch.setattr(ArgosTranslationProvider, '_configure_settings', staticmethod(lambda: None))
     providers.reset_argos_cache()
     return calls

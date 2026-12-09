@@ -9,6 +9,7 @@ falls back to the pause heuristic.
 """
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 
 import pytest
@@ -217,6 +218,8 @@ def test_detect_genders_endpoint_classifies_and_persists(tmp_path, monkeypatch):
         return 'Female' if start == 0.0 else 'Male'
 
     monkeypatch.setattr(main.speaker_diarization, 'classify_segment_gender', classify)
+    monkeypatch.setattr(main, 'find_media_tool', lambda _name: 'ffmpeg')
+    monkeypatch.setattr(main.speaker_diarization, 'open_audio_cache', lambda *_args, **_kw: contextlib.nullcontext())
     media = tmp_path / 'movie.mp4'
     media.write_bytes(b'video')
     pid = 'detect-all'
@@ -255,6 +258,8 @@ def test_detect_genders_keeps_saved_picks_and_reports_unsure(tmp_path, monkeypat
         return None  # this recording is too noisy to hear
 
     monkeypatch.setattr(main.speaker_diarization, 'classify_segment_gender', classify)
+    monkeypatch.setattr(main, 'find_media_tool', lambda _name: 'ffmpeg')
+    monkeypatch.setattr(main.speaker_diarization, 'open_audio_cache', lambda *_args, **_kw: contextlib.nullcontext())
     media = tmp_path / 'movie.mp4'
     media.write_bytes(b'video')
     pid = 'detect-all-unsure'
