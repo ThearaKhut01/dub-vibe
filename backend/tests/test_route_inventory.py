@@ -35,6 +35,7 @@ REQUIRED = {
     ('POST', '/api/tts/preview'),
     ('POST', '/api/process/tts'),
     ('POST', '/api/process/export'),
+    ('POST', '/api/projects/{project_id}/media/merge'),
     ('POST', '/api/projects/{project_id}/segments/{segment_id}/tts'),
     ('POST', '/api/projects/{project_id}/segments'),
     ('POST', '/api/projects/{project_id}/segments/merge-sentences'),

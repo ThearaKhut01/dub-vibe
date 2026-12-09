@@ -2329,6 +2329,231 @@ async def upload_project_media(project_id: str, file: UploadFile = File(...)) ->
     }
 
 
+def _probe_media_stream_info(ffprobe: str, media_path: Path) -> dict[str, Any]:
+    """Read duration, video dimensions/codec, and audio presence via ffprobe."""
+    probe = subprocess.run(
+        [
+            ffprobe, '-v', 'error',
+            '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height,pix_fmt',
+            '-of', 'json',
+            str(media_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    data = json.loads(probe.stdout)
+    streams = data.get('streams') or []
+    vstream = next((s for s in streams if s.get('codec_type') == 'video'), {})
+    astream = next((s for s in streams if s.get('codec_type') == 'audio'), None)
+    return {
+        'duration': max(0.0, float(data.get('format', {}).get('duration', 0) or 0)),
+        'width': int(vstream.get('width') or 0),
+        'height': int(vstream.get('height') or 0),
+        'vcodec': str(vstream.get('codec_name') or ''),
+        'pix_fmt': str(vstream.get('pix_fmt') or ''),
+        'has_audio': astream is not None,
+        'acodec': str(astream.get('codec_name') or '') if astream else '',
+    }
+
+
+def _concat_videos_ffmpeg(ffmpeg: str, part_paths: list[Path], probes: list[dict[str, Any]],
+                          destination: Path, work_dir: Path) -> str:
+    """Concatenate multiple videos into `destination`.
+
+    Tries fast stream-copy concat first when every part shares codec, resolution,
+    and audio layout; falls back cleanly to a normalized H.264/AAC re-encode so
+    mixed resolutions/codecs or silent parts never fail.
+    """
+    concat_list = work_dir / 'concat.txt'
+    lines = []
+    for part in part_paths:
+        escaped = str(part.resolve()).replace('\\', '/').replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    concat_list.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    can_copy = (
+        len({p['vcodec'] for p in probes}) == 1
+        and bool(probes[0]['vcodec'])
+        and len({(p['width'], p['height']) for p in probes}) == 1
+        and probes[0]['width'] > 0 and probes[0]['height'] > 0
+        and len({p['has_audio'] for p in probes}) == 1
+        and len({p['acodec'] for p in probes}) == 1
+    )
+    if can_copy:
+        copy_cmd = [
+            ffmpeg, '-y', '-f', 'concat', '-safe', '0',
+            '-i', str(concat_list),
+            '-c', 'copy', '-movflags', '+faststart',
+            str(destination),
+        ]
+        copy_res = subprocess.run(copy_cmd, capture_output=True, text=True)
+        if copy_res.returncode == 0 and destination.is_file() and destination.stat().st_size > 0:
+            concat_list.unlink(missing_ok=True)
+            return 'copy'
+
+    # Normalized re-encode fallback (handles mixed resolutions, codecs, or silent parts).
+    target_w = next((p['width'] for p in probes if p['width'] > 0), 1280)
+    target_h = next((p['height'] for p in probes if p['height'] > 0), 720)
+    target_w += target_w % 2
+    target_h += target_h % 2
+
+    cmd = [ffmpeg, '-y']
+    for part in part_paths:
+        cmd.extend(['-i', str(part)])
+
+    filters: list[str] = []
+    concat_inputs: list[str] = []
+    for idx, info in enumerate(probes):
+        filters.append(
+            f'[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,'
+            f'pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{idx}]'
+        )
+        if info['has_audio']:
+            filters.append(
+                f'[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{idx}]'
+            )
+        else:
+            dur = max(0.1, float(info['duration'] or 1.0))
+            filters.append(
+                f'anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS[a{idx}]'
+            )
+        concat_inputs.append(f'[v{idx}][a{idx}]')
+
+    filters.append(f'{"".join(concat_inputs)}concat=n={len(part_paths)}:v=1:a=1[outv][outa]')
+    cmd.extend([
+        '-filter_complex', ';'.join(filters),
+        '-map', '[outv]', '-map', '[outa]',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+        '-c:a', 'aac', '-b:a', '192k',
+        '-movflags', '+faststart',
+        str(destination),
+    ])
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+    finally:
+        concat_list.unlink(missing_ok=True)
+    return 'reencode'
+
+
+@app.post('/api/projects/{project_id}/media/merge')
+async def merge_project_media(project_id: str, files: list[UploadFile] = File(...)) -> dict[str, Any]:
+    """Upload multiple part videos and concatenate them into one project timeline.
+
+    Preserves each original part's exact timeline boundary in ``project['chunks']``
+    so Video Parts and per-part export match the uploaded parts immediately.
+    """
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    if not files:
+        raise HTTPException(status_code=400, detail='Select at least one video file to merge')
+    if len(files) == 1:
+        res = await upload_project_media(project_id, files[0])
+        return {**res, 'merged_count': 1, 'chunks': [], 'method': 'single'}
+
+    allowed_exts = {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}
+    ffmpeg = find_media_tool('ffmpeg')
+    ffprobe = find_media_tool('ffprobe')
+    if not ffmpeg or not ffprobe:
+        raise HTTPException(status_code=503, detail='FFmpeg and ffprobe must be installed to merge videos')
+
+    media_dir = DATA_ROOT / project_id
+    media_dir.mkdir(parents=True, exist_ok=True)
+    chunks_dir = media_dir / 'chunks'
+    shutil.rmtree(chunks_dir, ignore_errors=True)
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+
+    part_paths: list[Path] = []
+    part_names: list[str] = []
+    try:
+        for idx, upload in enumerate(files, start=1):
+            original_name = Path(upload.filename or f'part_{idx:03d}.mp4').name
+            extension = Path(original_name).suffix.lower()
+            if extension not in allowed_exts:
+                raise HTTPException(
+                    status_code=415,
+                    detail=f'Unsupported video file "{original_name}". Use MP4, MOV, MKV, WebM, AVI, or M4V.',
+                )
+            part_dest = chunks_dir / f'part_{idx:03d}{extension}'
+            with part_dest.open('wb') as out_fh:
+                while chunk := await upload.read(1024 * 1024):
+                    out_fh.write(chunk)
+            await upload.close()
+            part_paths.append(part_dest)
+            part_names.append(original_name)
+    except Exception:
+        shutil.rmtree(chunks_dir, ignore_errors=True)
+        for upload in files:
+            try:
+                await upload.close()
+            except Exception:
+                pass
+        raise
+
+    try:
+        probes = [await run_in_threadpool(_probe_media_stream_info, ffprobe, p) for p in part_paths]
+        destination = media_dir / 'original.mp4'
+        method = await run_in_threadpool(_concat_videos_ffmpeg, ffmpeg, part_paths, probes, destination, media_dir)
+        final_info = await run_in_threadpool(_probe_media_stream_info, ffprobe, destination)
+    except (OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
+        shutil.rmtree(chunks_dir, ignore_errors=True)
+        detail = error.stderr[-1000:] if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+        raise HTTPException(status_code=415, detail=f'Could not merge uploaded videos: {detail}') from error
+
+    built_chunks: list[dict[str, Any]] = []
+    cursor = 0.0
+    for idx, (part_path, part_name, info) in enumerate(zip(part_paths, part_names, probes), start=1):
+        dur = round(float(info['duration']), 3)
+        built_chunks.append({
+            'index': idx,
+            'start': round(cursor, 3),
+            'end': round(cursor + dur, 3),
+            'duration': dur,
+            'path': str(part_path),
+            'name': part_name,
+        })
+        cursor += dur
+
+    exact_duration = float(final_info['duration'] or cursor)
+    total_sec = int(exact_duration)
+    duration_str = f'{total_sec // 3600:02}:{total_sec // 60 % 60:02}:{total_sec % 60:02}'
+    resolution_str = (
+        f"{final_info['width']}x{final_info['height']}"
+        if final_info['width'] and final_info['height']
+        else 'Unknown'
+    )
+    merged_label = f'{Path(part_names[0]).stem} (+{len(part_names) - 1} parts).mp4'
+
+    project['media_path'] = str(destination)
+    project['media_name'] = merged_label
+    project['has_media'] = True
+    project['segments'] = []
+    project['audio_segments'] = []
+    project['chunks'] = built_chunks
+    project['chunk_seconds'] = None
+    shutil.rmtree(DATA_ROOT / project_id / 'stems', ignore_errors=True)
+    project['stems'] = None
+    project['status'] = 'Ready'
+    project['progress'] = 5
+    project['duration'] = duration_str
+    project['duration_seconds'] = round(exact_duration, 3)
+    project['media_resolution'] = resolution_str
+    project['media_size'] = destination.stat().st_size
+    persist_project(project_id)
+
+    return {
+        'project_id': project_id,
+        'filename': merged_label,
+        'size': destination.stat().st_size,
+        'duration': duration_str,
+        'resolution': resolution_str,
+        'merged_count': len(part_paths),
+        'chunks': built_chunks,
+        'method': method,
+    }
+
+
 def _duck_ratio(level: float) -> float:
     """Sidechain compression ratio that dips full-scale audio to ~level while
     dubbed speech plays (detected at ~0 dBFS against a -30.5 dB threshold).
@@ -4638,18 +4863,23 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                 else:
                     destination = _default_export_folder(project)
                 copies: list[tuple[Path, Path]] = []
+                stem = _safe_folder_name(payload.output_name) if payload.output_name else ''
+                video_filename = f'{stem}_dubbed.mp4' if stem else 'dubbed-video.mp4'
+                vtt_filename = f'{stem}.vtt' if stem else 'dubbed-subtitles.vtt'
+                srt_filename = f'{stem}.srt' if stem else 'dubbed-subtitles.srt'
                 if video_path is not None:
-                    copies.append((video_path, destination / 'dubbed-video.mp4'))
+                    copies.append((video_path, destination / video_filename))
                 if want_parts:
                     for part_file in sorted((export_dir / 'parts').glob('part_*.mp4')):
-                        copies.append((part_file, destination / part_file.name))
+                        part_out_name = f'{stem}_{part_file.name}' if stem else part_file.name
+                        copies.append((part_file, destination / part_out_name))
                 if payload.include_subtitles and project.get('subtitle_path'):
                     subtitle_file = Path(str(project['subtitle_path']))
                     if subtitle_file.is_file():
-                        copies.append((subtitle_file, destination / 'dubbed-subtitles.vtt'))
+                        copies.append((subtitle_file, destination / vtt_filename))
                 burned_srt = export_dir / 'dubbed-subtitles.srt'
                 if payload.burn_subtitles and burned_srt.is_file():
-                    copies.append((burned_srt, destination / 'dubbed-subtitles.srt'))
+                    copies.append((burned_srt, destination / srt_filename))
                 try:
                     destination.mkdir(parents=True, exist_ok=True)
                     for source_file, target_file in copies:

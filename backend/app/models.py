@@ -75,6 +75,9 @@ class ProcessingRequest(BaseModel):
     export_mode: Literal['single', 'parts', 'both'] = 'single'
     # Destination folder written to directly (no zip/downloads). None = default.
     export_folder: str | None = None
+    # Optional custom filename stem when exporting multiple videos into one folder
+    # (e.g. "part_01" -> "part_01_dubbed.mp4", "part_01.vtt", "part_01.srt").
+    output_name: str | None = None
     # False when the browser will deliver the files itself (user picked a folder
     # via the directory picker), so the backend skips its own folder copy.
     deliver_to_folder: bool = True

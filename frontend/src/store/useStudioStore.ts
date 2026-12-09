@@ -135,9 +135,12 @@ interface StudioState {
   clearAllProjects: () => Promise<void>;
   createProject: (name: string, mode: 'EDIT' | 'DUB', targetLanguage?: string) => Promise<ProjectSummary>;
   uploadMedia: (projectId: string, file: File) => Promise<void>;
+  mergeMedia: (projectId: string, files: File[]) => Promise<{ mergedCount: number; method: string; duration: string; resolution: string }>;
   runChunk: (chunkSeconds: number | null) => Promise<{ message?: string } | undefined>;
   runWorkflowStep: (workflow: 'transcribe' | 'translate' | 'tts', projectId?: string, options?: { targetLanguage?: string; voice?: string; transcribeLanguage?: string; beamSize?: number; ttsProvider?: string; ttsModel?: string; emotion?: string; intensity?: number; speed?: number; acting?: boolean; openaiActing?: boolean; openaiReview?: boolean; translationProvider?: string; retranslate?: boolean }) => Promise<{ cancelled: boolean; kept: number }>;
   runExport: (options: {
+    projectId?: string;
+    outputName?: string | null;
     includeSubtitles: boolean;
     burnSubtitles: boolean;
     preserveOriginalAudio: boolean;
@@ -1262,6 +1265,69 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         : step),
     }));
   },
+  mergeMedia: async (projectId, files) => {
+    const form = new FormData();
+    for (const file of files) {
+      form.append('files', file, file.name);
+    }
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/media/merge`, {
+      method: 'POST',
+      body: form,
+    }, 0);
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.detail ?? `Unable to merge videos (HTTP ${response.status})`);
+    }
+    const metadata = await response.json();
+    const chunks: Array<Record<string, any>> = Array.isArray(metadata.chunks) ? metadata.chunks : [];
+    const mergedCount = Number(metadata.merged_count ?? files.length);
+    const method = String(metadata.method ?? 'copy');
+    get().appendLog(
+      `Merged ${mergedCount} videos (${method}) · ${metadata.duration} · ${metadata.resolution}`,
+      'success',
+    );
+    const media: MediaAsset = {
+      id: projectId,
+      name: metadata.filename,
+      type: 'Video',
+      duration: metadata.duration,
+      size: `${(metadata.size / (1024 * 1024)).toFixed(1)} MB`,
+      resolution: metadata.resolution,
+      badge: `${mergedCount} parts`,
+    };
+    set((state) => ({
+      project: {
+        ...state.project,
+        duration: metadata.duration,
+        hasMedia: true,
+        mediaName: metadata.filename,
+        mediaResolution: metadata.resolution,
+        mediaSize: metadata.size,
+      },
+      mediaLibrary: [media, ...state.mediaLibrary.filter((item) => item.type !== 'Video')],
+      videoChunks: chunks.map((chunk, index) => ({
+        index: Number(chunk.index ?? index + 1),
+        start: Number(chunk.start ?? 0),
+        duration: Number(chunk.duration ?? 0),
+      })),
+      chunkSeconds: null,
+      workflowSteps: state.workflowSteps.map((step) => {
+        if (step.id === 'import') {
+          return { ...step, status: 'Completed' as const, detail: `${mergedCount} videos merged`, progress: 100 };
+        }
+        if (step.id === 'chunk' && chunks.length > 0) {
+          return { ...step, status: 'Completed' as const, detail: `${chunks.length} merged parts`, progress: 100 };
+        }
+        return step;
+      }),
+    }));
+    return {
+      mergedCount,
+      method,
+      duration: String(metadata.duration ?? '00:00:00'),
+      resolution: String(metadata.resolution ?? 'Unknown'),
+    };
+  },
   runChunk: async (chunkSeconds) => {
     const projectId = get().project.id;
     get().appendLog(chunkSeconds ? `Splitting video into ${Math.round(chunkSeconds / 60)}-minute parts...` : 'Removing video split...');
@@ -1485,7 +1551,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        project_id: get().project.id,
+        project_id: options.projectId ?? get().project.id,
         workflow: 'export',
         include_subtitles: options.includeSubtitles,
         burn_subtitles: options.burnSubtitles,
@@ -1493,6 +1559,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         original_audio_volume: options.originalAudioVolume,
         export_mode: options.exportMode,
         export_folder: options.exportFolder,
+        output_name: options.outputName ?? null,
         deliver_to_folder: options.deliverToFolder,
         auto_duck: options.autoDuck,
         keep_music: options.keepMusic,

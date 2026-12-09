@@ -31,6 +31,8 @@ import {
   ZoomIn,
   ZoomOut,
   ShieldCheck,
+  Layers,
+  ChevronDown,
 } from 'lucide-react';
 import { fetchWithTimeout, useStudioStore } from './store/useStudioStore';
 import type { QualityReport } from './types';
@@ -46,6 +48,14 @@ import { DesignBar } from './components/DesignBar';
 import { PreviewCanvas } from './components/PreviewCanvas';
 import { DubbingTrackEditor } from './components/DubbingTrackEditor';
 import { TimelineEditor } from './components/TimelineEditor';
+import {
+  MultiVideoModal,
+  extractDroppedVideos,
+  fileRelativePath,
+  naturalSortVideos,
+  videoStem,
+  type MultiVideoItem,
+} from './components/MultiVideoModal';
 import type { ProjectSummary, OverlapProposal, FixOverlapsResponse } from './types';
 
 const toolActions = [
@@ -155,6 +165,7 @@ function App() {
     clearAllProjects,
     createProject,
     uploadMedia,
+    mergeMedia,
     runChunk,
     runSeparate,
     runWorkflowStep,
@@ -262,6 +273,41 @@ function App() {
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
   const [showClearAllConfirm, setShowClearAllConfirm] = useState(false);
   const [showApiKeys, setShowApiKeys] = useState(false);
+  const [showMultiVideo, setShowMultiVideo] = useState(false);
+  const [multiVideoMode, setMultiVideoMode] = useState<'batch' | 'merge'>('batch');
+  const [multiVideoItems, setMultiVideoItems] = useState<MultiVideoItem[]>([]);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchStopRequested, setBatchStopRequested] = useState(false);
+  const batchStopRef = useRef(false);
+  const [mergeBusy, setMergeBusy] = useState(false);
+  const [batchAutoExport, setBatchAutoExport] = useState(() => localStorage.getItem('dubvibe-batch-auto-export') !== 'false');
+  const [batchOutputFolder, setBatchOutputFolder] = useState(() => localStorage.getItem('dubvibe-batch-export-folder') ?? '');
+  const [batchPickedFolder, setBatchPickedFolder] = useState<FileSystemDirectoryHandle | null>(null);
+  const [mergeProjectName, setMergeProjectName] = useState('');
+  const [autoDubAfterMerge, setAutoDubAfterMerge] = useState(false);
+  const [windowDragActive, setWindowDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const [showImportMenu, setShowImportMenu] = useState(false);
+  const importMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showImportMenu) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (importMenuRef.current && !importMenuRef.current.contains(event.target as Node)) {
+        setShowImportMenu(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setShowImportMenu(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showImportMenu]);
   // The API modal holds the single keys, the Chrome profiles and the live view.
   const [apiSettingsTab, setApiSettingsTab] = useState<'keys' | 'chrome' | 'live'>('keys');
   const [geminiKeyInput, setGeminiKeyInput] = useState('');
@@ -1021,6 +1067,244 @@ function App() {
     }
   };
 
+  const enqueueMultiVideos = (files: File[], folderLabel?: string | null) => {
+    const sorted = naturalSortVideos(files);
+    if (!sorted.length) {
+      setNotice('No supported video files (.mp4, .mov, .mkv, .webm, .avi, .m4v) were found.');
+      return;
+    }
+    setMultiVideoItems((prev) => {
+      const seen = new Set(prev.map((item) => `${item.relativePath}|${item.file.size}|${item.file.lastModified}`));
+      const appended: MultiVideoItem[] = [];
+      for (const file of sorted) {
+        const rel = fileRelativePath(file);
+        const sig = `${rel}|${file.size}|${file.lastModified}`;
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        appended.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          file,
+          relativePath: rel,
+          status: 'queued',
+        });
+      }
+      return [...prev, ...appended];
+    });
+    setMergeProjectName((prev) => {
+      if (prev.trim()) return prev;
+      if (folderLabel && folderLabel.trim()) return folderLabel.trim();
+      return `${videoStem(sorted[0].name)} (${sorted.length} parts)`;
+    });
+    setShowMultiVideo(true);
+    setNotice(`Added ${sorted.length} video${sorted.length === 1 ? '' : 's'} to Multi-Video Dub.`);
+  };
+
+  const handleFileSelection = (fileList: FileList | null) => {
+    const files = Array.from(fileList ?? []);
+    if (!files.length) return;
+    if (files.length === 1) {
+      void handleImport(files[0]);
+      return;
+    }
+    enqueueMultiVideos(files, null);
+  };
+
+  const handleFolderSelection = (fileList: FileList | null) => {
+    const files = Array.from(fileList ?? []);
+    if (!files.length) return;
+    const firstRel = fileRelativePath(files[0]);
+    const folderLabel = firstRel.includes('/') ? firstRel.split('/')[0] : null;
+    enqueueMultiVideos(files, folderLabel);
+  };
+
+  const handlePickBatchOutputFolder = async () => {
+    try {
+      const picker = (window as unknown as {
+        showDirectoryPicker: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+      }).showDirectoryPicker;
+      const handle = await picker.call(window, { mode: 'readwrite' });
+      setBatchPickedFolder(handle);
+    } catch {
+      // User cancelled.
+    }
+  };
+
+  const updateMultiItem = (id: string, patch: Partial<MultiVideoItem>) => {
+    setMultiVideoItems((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+  };
+
+  const moveMultiItem = (id: string, direction: -1 | 1) => {
+    setMultiVideoItems((prev) => {
+      const idx = prev.findIndex((item) => item.id === id);
+      const next = idx + direction;
+      if (idx < 0 || next < 0 || next >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(idx, 1);
+      copy.splice(next, 0, moved);
+      return copy;
+    });
+  };
+
+  const handleStartBatchDub = async () => {
+    const snapshot = multiVideoItems.filter((item) => item.status === 'queued');
+    if (!snapshot.length || batchRunning) return;
+    batchStopRef.current = false;
+    setBatchStopRequested(false);
+    setBatchRunning(true);
+    setBusy(true);
+    const voiceOptions = {
+      targetLanguage,
+      voice: selectedVoice,
+      transcribeLanguage: transcribeLanguage || undefined,
+      beamSize,
+      translationProvider,
+      retranslate: retranslateAll,
+      ttsProvider,
+      ttsModel: ttsModel || undefined,
+      emotion: voiceEmotion,
+      intensity: voiceIntensity,
+      speed: voiceSpeed,
+      acting: actingEnabled,
+      openaiActing,
+      openaiReview,
+    };
+
+    let completedCount = 0;
+    let failedCount = 0;
+    try {
+      for (const item of snapshot) {
+        if (batchStopRef.current) break;
+        const stem = videoStem(item.file.name);
+        try {
+          updateMultiItem(item.id, { status: 'uploading', error: undefined });
+          const created = await createProject(stem, 'DUB', targetLanguage);
+          updateMultiItem(item.id, { projectId: created.id });
+          await uploadMedia(created.id, item.file);
+
+          if (autoSeparate && demucsModel?.installed) {
+            updateMultiItem(item.id, { status: 'separating' });
+            stopStemPreview();
+            await runSeparate();
+            setStemVersion((value) => value + 1);
+          }
+
+          updateMultiItem(item.id, { status: 'transcribing' });
+          const transcribed = await runWorkflowStep('transcribe', created.id, voiceOptions);
+          if (transcribed.cancelled) {
+            throw new Error(`Transcription cancelled (${transcribed.kept} segments kept).`);
+          }
+
+          updateMultiItem(item.id, { status: 'translating' });
+          await runWorkflowStep('translate', created.id, voiceOptions);
+
+          updateMultiItem(item.id, { status: 'dubbing' });
+          const dub = await runWorkflowStep('tts', created.id, voiceOptions);
+          if (dub.cancelled) {
+            throw new Error(`Dub cancelled (${dub.kept} lines kept).`);
+          }
+
+          let exportedFiles: string[] = [];
+          let outFolder: string | null = null;
+          if (batchAutoExport) {
+            updateMultiItem(item.id, { status: 'exporting' });
+            const effectiveMixVol = (autoSeparate && demucsModel?.installed) ? separatedBedVolume : originalAudioVolume;
+            const exported = await runExport({
+              projectId: created.id,
+              outputName: stem,
+              includeSubtitles: subtitleSync,
+              burnSubtitles: burnSubtitles && subtitleSync,
+              preserveOriginalAudio,
+              originalAudioVolume: effectiveMixVol,
+              exportMode: 'single',
+              exportFolder: batchPickedFolder ? null : (batchOutputFolder.trim() || null),
+              deliverToFolder: !batchPickedFolder,
+              autoDuck,
+              keepMusic,
+              keepSfx,
+              platformStyle: designPlatform,
+            });
+            exportedFiles = exported.files;
+            outFolder = exported.folder;
+            if (batchPickedFolder) {
+              const deliverables: Array<{ url: string; name: string }> = [];
+              if (exported.videoUrl) deliverables.push({ url: exported.videoUrl, name: `${stem}_dubbed.mp4` });
+              if (exported.vtt) {
+                deliverables.push({
+                  url: `${apiBaseUrl}/api/projects/${created.id}/export/subtitle`,
+                  name: `${stem}.vtt`,
+                });
+              }
+              await writeFilesToFolder(batchPickedFolder, deliverables);
+              exportedFiles = deliverables.map((d) => d.name);
+              outFolder = batchPickedFolder.name;
+            }
+          }
+
+          completedCount += 1;
+          updateMultiItem(item.id, {
+            status: 'done',
+            exportedFiles,
+            exportFolder: outFolder,
+          });
+        } catch (error) {
+          failedCount += 1;
+          updateMultiItem(item.id, {
+            status: 'failed',
+            error: error instanceof Error ? error.message : 'Batch dub failed on this video.',
+          });
+        }
+      }
+      await refreshProjects();
+      setNotice(
+        `Multi-video batch complete: ${completedCount} succeeded`
+        + (failedCount ? `, ${failedCount} failed` : '')
+        + (batchStopRef.current ? ' (stopped early by user).' : '.'),
+      );
+    } finally {
+      setBatchRunning(false);
+      setBatchStopRequested(false);
+      setBusy(false);
+    }
+  };
+
+  const handleRetryFailedBatch = () => {
+    setMultiVideoItems((prev) =>
+      prev.map((item) => (item.status === 'failed' ? { ...item, status: 'queued', error: undefined } : item)),
+    );
+  };
+
+  const handleMergeMultiVideos = async () => {
+    if (multiVideoItems.length < 2 || mergeBusy || batchRunning) return;
+    setMergeBusy(true);
+    setBusy(true);
+    const orderedFiles = multiVideoItems.map((item) => item.file);
+    const combinedName = mergeProjectName.trim() || `${videoStem(orderedFiles[0].name)} (${orderedFiles.length} parts)`;
+    setNotice(`Merging ${orderedFiles.length} videos into "${combinedName}"...`);
+    try {
+      resetWorkspaceUi();
+      const created = await createProject(combinedName, 'DUB', targetLanguage);
+      const merged = await mergeMedia(created.id, orderedFiles);
+      await refreshProjects();
+      setShowMultiVideo(false);
+      setMultiVideoItems([]);
+      setMergeProjectName('');
+      setNotice(
+        `Merged ${merged.mergedCount} videos (${merged.method === 'copy' ? 'fast copy' : 'normalized'}) · ${merged.duration} · ${merged.resolution}. Original part boundaries saved in Video Parts.`,
+      );
+      if (autoDubAfterMerge) {
+        setMergeBusy(false);
+        setBusy(false);
+        await handleStartDub();
+        return;
+      }
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not merge the selected videos.');
+    } finally {
+      setMergeBusy(false);
+      setBusy(false);
+    }
+  };
+
   const effectiveOriginalVolume = separated ? separatedBedVolume : originalAudioVolume;
 
   const stopStemPreview = () => {
@@ -1732,18 +2016,67 @@ function App() {
   );
 
   return (
-    <div data-app-shell className="min-h-screen bg-[#050b14] text-slate-100">
-      <header className="flex h-16 items-center justify-between border-b border-white/10 bg-slate-950/80 px-6 backdrop-blur-xl">
-        <div className="flex items-center gap-4">
-          <img src="/dubvibe-icon.png" alt="" className="h-10 w-10 rounded-xl object-cover shadow-glow" />
-          <div>
+    <div
+      data-app-shell
+      className="relative min-h-screen bg-[#050b14] text-slate-100"
+      onDragEnter={(event) => {
+        if (!event.dataTransfer?.types?.includes('Files')) return;
+        event.preventDefault();
+        dragDepthRef.current += 1;
+        setWindowDragActive(true);
+      }}
+      onDragOver={(event) => {
+        if (!event.dataTransfer?.types?.includes('Files')) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'copy';
+      }}
+      onDragLeave={(event) => {
+        if (!event.dataTransfer?.types?.includes('Files')) return;
+        event.preventDefault();
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setWindowDragActive(false);
+      }}
+      onDrop={(event) => {
+        if (!event.dataTransfer?.types?.includes('Files')) return;
+        event.preventDefault();
+        dragDepthRef.current = 0;
+        setWindowDragActive(false);
+        if (batchRunning || mergeBusy) return;
+        void extractDroppedVideos(event.dataTransfer).then(({ files, folderName }) => {
+          if (!files.length) {
+            setNotice('Drop supported video files (.mp4, .mov, .mkv, .webm, .avi, .m4v) or a folder containing videos.');
+            return;
+          }
+          if (files.length === 1 && !folderName && !showMultiVideo && multiVideoItems.length === 0) {
+            void handleImport(files[0]);
+            return;
+          }
+          enqueueMultiVideos(files, folderName);
+        });
+      }}
+    >
+      {windowDragActive && !showMultiVideo && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm">
+          <div className="rounded-2xl border-2 border-dashed border-sky-400 bg-slate-900/95 px-10 py-8 text-center shadow-2xl">
+            <Layers size={36} className="mx-auto mb-3 text-sky-400" />
+            <p className="text-base font-semibold text-slate-100">Drop video(s) or a folder to dub</p>
+            <p className="mt-1 text-xs text-slate-400">
+              Drop 1 video to open directly, or drop multiple videos / a folder for Multi-Video Batch Dub or Merge.
+            </p>
+          </div>
+        </div>
+      )}
+      <header className="flex h-16 items-center justify-between gap-3 border-b border-white/10 bg-slate-950/80 px-5 backdrop-blur-xl">
+        <div className="flex shrink-0 items-center gap-3">
+          <img src="/dubvibe-icon.png" alt="" className="h-10 w-10 shrink-0 rounded-xl object-cover shadow-glow" />
+          <div className="whitespace-nowrap">
             <p className="text-xs uppercase tracking-[0.24em] text-slate-400">DubVibe</p>
             <h1 className="text-lg font-semibold">AI Dubbing Studio</h1>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
-          <div className="flex items-center overflow-hidden rounded-lg border border-white/10 bg-slate-900/80">
+          <div className="flex shrink-0 items-center overflow-hidden rounded-lg border border-white/10 bg-slate-900/80">
             <button
               onClick={zoomOut}
               title="Zoom out"
@@ -1774,14 +2107,14 @@ function App() {
             title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
             aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
             aria-pressed={theme === 'light'}
-            className="flex items-center rounded-lg border border-white/10 bg-slate-900/80 px-3 py-2 text-slate-200 transition hover:border-sky-500/60 hover:bg-slate-800"
+            className="flex shrink-0 items-center rounded-lg border border-white/10 bg-slate-900/80 px-3 py-2 text-slate-200 transition hover:border-sky-500/60 hover:bg-slate-800"
           >
             {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
           </button>
           <button
             onClick={() => setShowModels(true)}
             title="AI Model Manager"
-            className="flex items-center gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-sm font-medium text-sky-200 transition hover:border-sky-500/60 hover:bg-sky-500/20"
+            className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-sm font-medium text-sky-200 transition hover:border-sky-500/60 hover:bg-sky-500/20"
           >
             <Cpu size={15} />
             AI Models
@@ -1793,18 +2126,106 @@ function App() {
               setShowApiKeys(true);
             }}
             title="Online AI provider settings"
-            className="flex items-center gap-2 rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-sm font-medium text-violet-200 transition hover:border-violet-500/60 hover:bg-violet-500/20"
+            className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-sm font-medium text-violet-200 transition hover:border-violet-500/60 hover:bg-violet-500/20"
           >
             API Keys
           </button>
           {topActions.map(({ label, icon: Icon }) => (
-            <button key={label} onClick={() => handleTopAction(label)} disabled={busy} title={label} className="flex items-center gap-2 rounded-lg border border-white/10 bg-slate-900/80 px-3 py-2 text-sm text-slate-200 transition hover:border-sky-500/60 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40">
-              <Icon size={15} />
-              {label}
-            </button>
+            label === 'Import Video' ? (
+              <div key={label} ref={importMenuRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowImportMenu((open) => !open)}
+                  disabled={busy && !batchRunning}
+                  title="Import single video, multiple videos, or a folder"
+                  aria-expanded={showImportMenu}
+                  className="flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-slate-900/80 px-3 py-2 text-sm text-slate-200 transition hover:border-sky-500/60 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Icon size={15} />
+                  Import
+                  {multiVideoItems.length > 0 && (
+                    <span className="rounded-full bg-emerald-500/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                      {multiVideoItems.length}
+                    </span>
+                  )}
+                  <ChevronDown size={13} className="opacity-70" />
+                </button>
+                {showImportMenu && (
+                  <div className="absolute right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-xl border border-white/15 bg-slate-950 p-1 shadow-2xl">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setShowImportMenu(false);
+                        fileInputRef.current?.click();
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
+                    >
+                      <FileVideo size={14} className="shrink-0 text-sky-400" />
+                      <div>
+                        <p className="font-medium">Import Video(s)</p>
+                        <p className="text-[10px] text-slate-400">1 file opens directly; 2+ queues</p>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setShowImportMenu(false);
+                        folderInputRef.current?.click();
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
+                    >
+                      <FolderOpen size={14} className="shrink-0 text-emerald-400" />
+                      <div>
+                        <p className="font-medium">Open Folder</p>
+                        <p className="text-[10px] text-slate-400">Load all part videos in order</p>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowImportMenu(false);
+                        setShowMultiVideo(true);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs text-slate-200 transition hover:bg-white/10"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Layers size={14} className="shrink-0 text-violet-400" />
+                        <span>
+                          <span className="block font-medium">Multi-Video Queue</span>
+                          <span className="block text-[10px] text-slate-400">Batch dub or merge parts</span>
+                        </span>
+                      </span>
+                      {multiVideoItems.length > 0 && (
+                        <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                          {multiVideoItems.length}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <button key={label} onClick={() => handleTopAction(label)} disabled={busy} title={label} className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-white/10 bg-slate-900/80 px-3 py-2 text-sm text-slate-200 transition hover:border-sky-500/60 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40">
+                <Icon size={15} />
+                {label}
+              </button>
+            )
           ))}
         </div>
-        <input ref={fileInputRef} className="hidden" type="file" accept="video/*" onChange={(event) => { void handleImport(event.target.files?.[0]); event.currentTarget.value = ''; }} />
+        <input ref={fileInputRef} className="hidden" type="file" accept="video/*" multiple onChange={(event) => { handleFileSelection(event.target.files); event.currentTarget.value = ''; }} />
+        <input
+          ref={folderInputRef}
+          className="hidden"
+          type="file"
+          accept="video/*"
+          multiple
+          // @ts-expect-error webkitdirectory is standard in Chromium/WebView2
+          webkitdirectory=""
+          directory=""
+          onChange={(event) => { handleFolderSelection(event.target.files); event.currentTarget.value = ''; }}
+        />
       </header>
 
       <main data-app-main className="grid h-[calc(100vh-64px)] grid-cols-[248px_minmax(0,1fr)_340px]">
@@ -1825,6 +2246,25 @@ function App() {
                   <Sparkles size={14} className="opacity-70" />
                 </button>
               ))}
+              <button
+                type="button"
+                onClick={() => setShowMultiVideo(true)}
+                className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-sm transition ${
+                  showMultiVideo || batchRunning
+                    ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-100'
+                    : 'border-white/5 bg-slate-900/80 text-slate-300 hover:border-emerald-500/40 hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <span>Multi-Video Dub</span>
+                  {multiVideoItems.length > 0 && (
+                    <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                      {multiVideoItems.length}
+                    </span>
+                  )}
+                </span>
+                <Layers size={14} className="text-emerald-400 opacity-80" />
+              </button>
             </div>
             <div className="mt-4 pt-3 border-t border-white/10">
               <button
@@ -4477,6 +4917,57 @@ function App() {
           <button onClick={() => setFixError(null)} className="text-slate-500 hover:text-slate-400">✕</button>
         </div>
       )}
+
+      <MultiVideoModal
+        open={showMultiVideo}
+        onClose={() => setShowMultiVideo(false)}
+        items={multiVideoItems}
+        mode={multiVideoMode}
+        onModeChange={setMultiVideoMode}
+        batchRunning={batchRunning}
+        stopRequested={batchStopRequested}
+        mergeBusy={mergeBusy}
+        autoExport={batchAutoExport}
+        onAutoExportChange={(value) => {
+          setBatchAutoExport(value);
+          localStorage.setItem('dubvibe-batch-auto-export', String(value));
+        }}
+        autoSeparate={autoSeparate}
+        onAutoSeparateChange={(value) => {
+          setAutoSeparate(value);
+          localStorage.setItem('dubvibe-auto-separate', String(value));
+        }}
+        outputFolder={batchOutputFolder}
+        onOutputFolderChange={(value) => {
+          setBatchOutputFolder(value);
+          localStorage.setItem('dubvibe-batch-export-folder', value);
+        }}
+        pickedOutputFolder={batchPickedFolder}
+        folderPickerSupported={folderPickerSupported}
+        onPickOutputFolder={() => void handlePickBatchOutputFolder()}
+        onClearPickedOutputFolder={() => setBatchPickedFolder(null)}
+        mergeProjectName={mergeProjectName}
+        onMergeProjectNameChange={setMergeProjectName}
+        autoDubAfterMerge={autoDubAfterMerge}
+        onAutoDubAfterMergeChange={setAutoDubAfterMerge}
+        onAddFiles={(files, folderLabel) => enqueueMultiVideos(files, folderLabel)}
+        onRemoveItem={(id) => setMultiVideoItems((prev) => prev.filter((item) => item.id !== id))}
+        onMoveItem={moveMultiItem}
+        onClearFinished={() => setMultiVideoItems((prev) => prev.filter((item) => item.status !== 'done'))}
+        onClearAll={() => setMultiVideoItems([])}
+        onStartBatch={() => void handleStartBatchDub()}
+        onStopBatch={() => {
+          batchStopRef.current = true;
+          setBatchStopRequested(true);
+        }}
+        onRetryFailed={handleRetryFailedBatch}
+        onMergeVideos={() => void handleMergeMultiVideos()}
+        onOpenProject={(projectId) => {
+          setShowMultiVideo(false);
+          void handleSwitchProject(projectId);
+        }}
+        settingsSummary={`${transcribeLanguage || 'Auto'} → ${targetLanguage} · Translate: ${translationProvider} · Voice: ${ttsProvider} · ${subtitleSync ? (burnSubtitles ? 'Burned subtitles' : 'Soft subtitles') : 'No subtitles'}`}
+      />
     </div>
   );
 }
