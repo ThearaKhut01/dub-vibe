@@ -219,9 +219,20 @@ export interface TranslationCacheStats {
   enabled?: boolean;
 }
 
-/** One provider's credential state, as the translation-engine picker needs it. */
+/** Safe metadata for one stored API key (never exposes the raw secret). */
+export interface ProviderKeyInfo {
+  id: string;
+  hint: string;
+  active?: boolean;
+  cooling_down?: boolean;
+  cooldown_seconds?: number;
+}
+
+/** One provider's credential state, as the translation-engine picker and API modal need it. */
 export interface ProviderKeyStatus {
   has_key: boolean;
+  key_count?: number;
+  keys?: ProviderKeyInfo[];
 }
 
 /**

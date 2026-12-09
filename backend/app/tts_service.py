@@ -392,12 +392,9 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
             attempts.append(f'{provider}: skipped (rate-limited just now)')
             continue
 
-        api_key = None
-        if provider in ('gemini', 'openai'):
-            api_key = api_keys.get_key(provider)
-            if not api_key:
-                attempts.append(f'{provider}: no API key')
-                continue
+        if provider in ('gemini', 'openai') and not api_keys.ordered_keys(provider):
+            attempts.append(f'{provider}: no API key')
+            continue
 
         model = _model_for(provider, model_pref)
         voice = _default_voice(provider, profile.get('voice') or voice_pref)
@@ -412,10 +409,20 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
                     'clip_seconds': None}
 
         try:
-            from_clip_cache, clip_seconds = await _speak(
-                provider, api_key, text, out_path, language_name=language_name, model=model,
-                voice=voice, style=style, speed=speed, on_rate_limited=on_rate_limited,
-            )
+            if provider in ('gemini', 'openai'):
+                from_clip_cache, clip_seconds = await api_keys.call_with_fallback_async(
+                    provider,
+                    lambda k: _speak(
+                        provider, k, text, out_path, language_name=language_name, model=model,
+                        voice=voice, style=style, speed=speed, on_rate_limited=on_rate_limited,
+                    ),
+                    should_abort=lambda err: isinstance(err, (UnspeakableTextError, _EngineSkipped)),
+                )
+            else:
+                from_clip_cache, clip_seconds = await _speak(
+                    provider, None, text, out_path, language_name=language_name, model=model,
+                    voice=voice, style=style, speed=speed, on_rate_limited=on_rate_limited,
+                )
         except _EngineSkipped as reason:
             attempts.append(f'{provider}: {reason}')
             continue

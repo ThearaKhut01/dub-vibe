@@ -30,6 +30,7 @@ REQUIRED = {
     ('GET', '/api/models/storage'),
     ('GET', '/api/providers/custom/config'),
     ('POST', '/api/providers/custom/config'),
+    ('DELETE', '/api/providers/{provider}/keys/{key_id}'),
     ('GET', '/api/tts/capabilities'),
     ('POST', '/api/tts/preview'),
     ('POST', '/api/process/tts'),

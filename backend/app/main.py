@@ -690,15 +690,24 @@ async def _provider_model_lists(provider: str, key: str) -> tuple[dict[str, Any]
 
 @app.get('/api/providers/keys')
 async def provider_keys_status() -> dict[str, Any]:
-    """Which providers have a stored key (the translation-engine picker reads this)."""
+    """Which providers have stored keys plus safe masked hints for each key."""
     status: dict[str, Any] = {}
     for provider in api_keys.PROVIDERS:
-        status[provider] = {'has_key': api_keys.has_key(provider)}
+        entries = api_keys.list_keys(provider)
+        status[provider] = {
+            'has_key': api_keys.has_key(provider),
+            'key_count': len(entries),
+            'keys': entries,
+        }
     # The browser engine has no key: it is "ready" when a Chrome profile is
     # selected, so the picker can enable it with the same shape.
     from backend.app.providers import GeminiWebTranslationProvider
 
-    status['gemini_web'] = {'has_key': GeminiWebTranslationProvider.is_available()}
+    status['gemini_web'] = {
+        'has_key': GeminiWebTranslationProvider.is_available(),
+        'key_count': 0,
+        'keys': [],
+    }
     return status
 
 
@@ -723,28 +732,75 @@ async def save_custom_api_config(payload: dict[str, Any]) -> dict[str, Any]:
 @app.post('/api/providers/{provider}/key')
 async def set_provider_key(provider: str, payload: dict[str, Any]) -> dict[str, Any]:
     try:
-        api_keys.set_key(provider, str(payload.get('key') or ''))
+        added = api_keys.add_key(provider, str(payload.get('key') or ''))
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    return {'status': 'ok', 'provider': provider, 'key_stored': True}
+    return {
+        'status': 'ok',
+        'provider': provider,
+        'key_stored': True,
+        'key_count': added['count'],
+        'keys': added['keys'],
+    }
 
 
 @app.delete('/api/providers/{provider}/key')
-async def remove_provider_key(provider: str) -> dict[str, Any]:
-    api_keys.delete_key(provider)
-    return {'status': 'ok', 'provider': provider, 'key_stored': False}
+async def remove_provider_key(provider: str, key_id: str | None = None) -> dict[str, Any]:
+    try:
+        api_keys.delete_key(provider, key_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    remaining = api_keys.list_keys(provider)
+    return {
+        'status': 'ok',
+        'provider': provider,
+        'key_stored': bool(remaining),
+        'key_count': len(remaining),
+        'keys': remaining,
+    }
+
+
+@app.delete('/api/providers/{provider}/keys/{key_id}')
+async def remove_provider_key_by_id(provider: str, key_id: str) -> dict[str, Any]:
+    try:
+        api_keys.delete_key(provider, key_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    remaining = api_keys.list_keys(provider)
+    return {
+        'status': 'ok',
+        'provider': provider,
+        'key_stored': bool(remaining),
+        'key_count': len(remaining),
+        'keys': remaining,
+    }
 
 
 @app.post('/api/providers/{provider}/test')
-async def test_provider(provider: str) -> dict[str, Any]:
-    """Live connection test with the provider's stored key."""
+async def test_provider(provider: str, request: Request) -> dict[str, Any]:
+    """Live connection test across all stored keys (or one chosen `key_id`)."""
     if provider not in api_keys.PROVIDERS:
         raise HTTPException(status_code=404, detail=f'Unknown provider: {provider}')
 
-    key = api_keys.get_key(provider)
+    key_id: str | None = None
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get('key_id'):
+            key_id = str(body['key_id']).strip()
+    except Exception:
+        pass
+
+    if key_id:
+        single = api_keys.get_key_by_id(provider, key_id)
+        if not single:
+            raise HTTPException(status_code=404, detail='API key not found')
+        keys_to_test: list[str] = [single]
+    else:
+        keys_to_test = api_keys.ordered_keys(provider)
+
     if provider == 'custom':
         # A custom endpoint may be local and need no key, so it is tested
-        # without one; the base URL and model are the configuration that matters.
+        # without one when no key is stored; otherwise test every stored key.
         from backend.app import custom_api
 
         if not custom_api.is_configured():
@@ -752,44 +808,80 @@ async def test_provider(provider: str) -> dict[str, Any]:
                 status_code=400,
                 detail='Set the custom API base URL and model in API Settings first.',
             )
-        try:
-            result = await run_in_threadpool(custom_api.test, key or '')
-        except Exception as error:
-            raise HTTPException(status_code=502, detail=f'custom connection failed: {error}') from error
+        targets = keys_to_test or ['']
+        first_ok: dict[str, Any] | None = None
+        working = 0
+        failed: list[dict[str, str]] = []
+        for candidate in targets:
+            try:
+                res = await run_in_threadpool(custom_api.test, candidate)
+                if candidate:
+                    api_keys.mark_success('custom', candidate)
+                working += 1
+                if first_ok is None:
+                    first_ok = res
+            except Exception as error:
+                if candidate:
+                    api_keys.mark_failure('custom', candidate, error)
+                failed.append({'hint': api_keys.mask_key(candidate) if candidate else 'no-key', 'error': str(error)})
+        if first_ok is None:
+            raise HTTPException(status_code=502, detail=f'custom connection failed: {failed[-1]["error"]}')
         return {
             'status': 'ok',
             'connected': True,
             'provider': 'custom',
             'via': 'key',
             'tts_models': [],
-            'translation_models': result.get('models', []),
-            'model': result.get('model'),
-            'sample': result.get('sample'),
+            'translation_models': first_ok.get('models', []),
+            'model': first_ok.get('model'),
+            'sample': first_ok.get('sample'),
+            'tested': len(targets),
+            'working': working,
+            'failed': failed,
         }
-    if not key:
+
+    if not keys_to_test:
         raise HTTPException(
             status_code=400,
             detail=f'No API key stored for {provider}. Save a key first.',
         )
-    try:
+
+    async def test_one(candidate: str) -> tuple[dict[str, Any], dict[str, Any]]:
         if provider == 'gemini':
             from backend.app.online_providers import gemini_test, gemini_text_test
 
-            result = await run_in_threadpool(gemini_test, key)
-            text = await run_in_threadpool(gemini_text_test, key)
-        elif provider == 'codecraft':
+            res = await run_in_threadpool(gemini_test, candidate)
+            txt = await run_in_threadpool(gemini_text_test, candidate)
+            return res, txt
+        if provider == 'codecraft':
             from backend.app.online_providers import codecraft_text_test
 
             # CodeCraft is translation-only: it exposes no speech endpoint.
-            result = {'models': []}
-            text = await run_in_threadpool(codecraft_text_test, key)
-        else:
-            from backend.app.online_providers import openai_test, openai_text_test
+            return {'models': []}, await run_in_threadpool(codecraft_text_test, candidate)
+        from backend.app.online_providers import openai_test, openai_text_test
 
-            result = await run_in_threadpool(openai_test, key)
-            text = await run_in_threadpool(openai_text_test, key)
-    except Exception as error:
-        raise HTTPException(status_code=502, detail=f'{provider} connection failed: {error}') from error
+        res = await run_in_threadpool(openai_test, candidate)
+        txt = await run_in_threadpool(openai_text_test, candidate)
+        return res, txt
+
+    first_result: tuple[dict[str, Any], dict[str, Any]] | None = None
+    working = 0
+    failed = []
+    for candidate in keys_to_test:
+        try:
+            pair = await test_one(candidate)
+            api_keys.mark_success(provider, candidate)
+            working += 1
+            if first_result is None:
+                first_result = pair
+        except Exception as error:
+            api_keys.mark_failure(provider, candidate, error)
+            failed.append({'hint': api_keys.mask_key(candidate), 'error': str(error)})
+
+    if first_result is None:
+        raise HTTPException(status_code=502, detail=f'{provider} connection failed: {failed[-1]["error"]}')
+
+    result, text = first_result
     return {
         'status': 'ok',
         'connected': True,
@@ -798,6 +890,9 @@ async def test_provider(provider: str) -> dict[str, Any]:
         'tts_models': result.get('models', []),
         # The same key drives translation, so report the text models too.
         'translation_models': text.get('models', []),
+        'tested': len(keys_to_test),
+        'working': working,
+        'failed': failed,
     }
 
 
@@ -1103,13 +1198,14 @@ async def tts_capabilities(model: str | None = None) -> dict[str, Any]:
 
 @app.get('/api/tts/gemini/models')
 async def gemini_tts_models() -> dict[str, Any]:
-    key = api_keys.get_key('gemini')
-    if not key:
+    if not api_keys.has_key('gemini'):
         raise HTTPException(status_code=400, detail='No Gemini API key stored. Save a key in API Settings first.')
     try:
         from backend.app.online_providers import gemini_list_models
 
-        models = await run_in_threadpool(gemini_list_models, key)
+        models = await run_in_threadpool(
+            lambda: api_keys.call_with_fallback('gemini', gemini_list_models)
+        )
     except Exception as error:
         raise HTTPException(status_code=502, detail=f'Could not list Gemini models: {error}') from error
     return {'status': 'ok', 'models': models}
@@ -3273,24 +3369,24 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
         await emit_progress(payload.project_id, 'Translating', 82, 'Reviewing translations with OpenAI...')
         from backend.app.online_providers import openai_chat
 
-        key = api_keys.get_key('openai')
         reviewed = 0
         for segment in segments:
             translation = segment.get('translation')
             if not translation:
                 continue
             try:
+                review_messages = [
+                    {'role': 'system', 'content': (
+                        f'You review movie-dub subtitles translated to {payload.target_language}. '
+                        'Improve naturalness, character tone, and grammar while keeping the meaning '
+                        'and a subtitle-friendly length. Respond ONLY with the improved translation.'
+                    )},
+                    {'role': 'user', 'content': f'Original: {segment["text"]}' + chr(10) + f'Translation: {translation}'},
+                ]
                 improved = (await run_in_threadpool(
-                    openai_chat,
-                    key,
-                    [
-                        {'role': 'system', 'content': (
-                            f'You review movie-dub subtitles translated to {payload.target_language}. '
-                            'Improve naturalness, character tone, and grammar while keeping the meaning '
-                            'and a subtitle-friendly length. Respond ONLY with the improved translation.'
-                        )},
-                        {'role': 'user', 'content': f'Original: {segment["text"]}' + chr(10) + f'Translation: {translation}'},
-                    ],
+                    lambda msgs=review_messages: api_keys.call_with_fallback(
+                        'openai', lambda k: openai_chat(k, msgs),
+                    ),
                 )).strip()
                 if improved and improved != translation:
                     segment['translation'] = improved

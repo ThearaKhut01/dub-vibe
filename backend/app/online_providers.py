@@ -441,24 +441,28 @@ def gemini_list_chat_models(key: str) -> list[str]:
     return sorted(names)
 
 
-def _billing_block_remaining(provider: str) -> float:
-    """Seconds left before this provider is worth calling again (0 when ready)."""
-    return _billing_blocked_until.get(provider, 0.0) - time.monotonic()
+def _billing_block_remaining(provider: str, key: str = '') -> float:
+    """Seconds left before this provider/key is worth calling again (0 when ready)."""
+    now = time.monotonic()
+    scoped = _billing_blocked_until.get(f'{provider}:{key}', 0.0) - now if key else 0.0
+    bare = _billing_blocked_until.get(provider, 0.0) - now
+    return max(scoped, bare)
 
 
-def _park_billing_error(provider: str, error: urllib.error.HTTPError, label: str) -> RuntimeError:
-    """Park a provider that answered 402 and explain why the chain moves on."""
-    _billing_blocked_until[provider] = time.monotonic() + _BILLING_COOLDOWN_SECONDS
+def _park_billing_error(provider: str, error: urllib.error.HTTPError, label: str, key: str = '') -> RuntimeError:
+    """Park a provider key that answered 402 so another stored key or fallback engine takes over."""
+    slot = f'{provider}:{key}' if key else provider
+    _billing_blocked_until[slot] = time.monotonic() + _BILLING_COOLDOWN_SECONDS
     return RuntimeError(
         f'{label} has no remaining allowance ({_http_error_detail(error)}). '
         f'Skipping {label} for {int(_BILLING_COOLDOWN_SECONDS // 60)} minutes so the '
-        'fallback engine handles this line; top up and restart to use it again.'
+        'fallback key or engine handles this line; top up and restart to use it again.'
     )
 
 
-def _billing_parked(provider: str, label: str) -> RuntimeError | None:
-    """Fast-fail before the network when the provider is still parked."""
-    if _billing_block_remaining(provider) > 0:
+def _billing_parked(provider: str, label: str, key: str = '') -> RuntimeError | None:
+    """Fast-fail before the network when this key/provider is still parked."""
+    if _billing_block_remaining(provider, key) > 0:
         return RuntimeError(
             f'{label} has no remaining allowance (last call returned HTTP 402); '
             'using the fallback engine.'
@@ -466,8 +470,10 @@ def _billing_parked(provider: str, label: str) -> RuntimeError | None:
     return None
 
 
-def _clear_billing_block(provider: str) -> None:
-    """A successful call proves the allowance is back; stop skipping the provider."""
+def _clear_billing_block(provider: str, key: str = '') -> None:
+    """A successful call proves the allowance is back; stop skipping this key/provider."""
+    if key:
+        _billing_blocked_until.pop(f'{provider}:{key}', None)
     _billing_blocked_until.pop(provider, None)
 
 
@@ -797,16 +803,16 @@ def openai_chat(key: str, messages: list[dict], model: str = 'gpt-4o-mini', json
     body: dict = {'model': model, 'messages': messages}
     if json_mode:
         body['response_format'] = {'type': 'json_object'}
-    parked = _billing_parked('openai', 'OpenAI')
+    parked = _billing_parked('openai', 'OpenAI', key)
     if parked is not None:
         raise parked
     try:
         payload = _request_json(f'{OPENAI_BASE}/chat/completions', key, body, timeout=timeout)
     except urllib.error.HTTPError as error:
         if error.code == 402:
-            raise _park_billing_error('openai', error, 'OpenAI') from error
+            raise _park_billing_error('openai', error, 'OpenAI', key) from error
         raise
-    _clear_billing_block('openai')
+    _clear_billing_block('openai', key)
     try:
         return payload['choices'][0]['message']['content']
     except (KeyError, IndexError) as error:
@@ -933,7 +939,7 @@ def codecraft_chat(key: str, messages: list[dict], model: str = CODECRAFT_DEFAUL
     - 429: the limit applies to the key, not one model, so switching models only
       adds load.
     """
-    parked = _billing_parked('codecraft', 'CodeCraft')
+    parked = _billing_parked('codecraft', 'CodeCraft', key)
     if parked is not None:
         raise parked
     url = f'{CODECRAFT_BASE}/chat/completions'
@@ -946,8 +952,8 @@ def codecraft_chat(key: str, messages: list[dict], model: str = CODECRAFT_DEFAUL
             payload = _request_json(url, key, body, timeout=timeout)
         except urllib.error.HTTPError as error:
             if error.code == 402:
-                # No allowance on the account: one request is enough to learn that.
-                raise _park_billing_error('codecraft', error, 'CodeCraft') from error
+                # No allowance on this key: park this key so a second key or fallback engine takes over.
+                raise _park_billing_error('codecraft', error, 'CodeCraft', key) from error
             last_error = RuntimeError(
                 f'CodeCraft translation failed ({_http_error_detail(error)})'
             )
@@ -980,7 +986,7 @@ def codecraft_chat(key: str, messages: list[dict], model: str = CODECRAFT_DEFAUL
             _codecraft_model_cache[cache_key] = candidate
             _save_model_cache(f'codecraft:{cache_key}', candidate)
         dead.discard(candidate)
-        _clear_billing_block('codecraft')
+        _clear_billing_block('codecraft', key)
         return text
     if last_error is not None:
         raise last_error

@@ -1379,24 +1379,30 @@ function App() {
   // Character list follows the loaded project.
   useEffect(() => { void refreshCharacters(); }, [project.id, refreshCharacters]);
 
-  const handleTestKey = async (provider: string) => {
-    setKeyBusy(provider);
+  const handleTestKey = async (provider: string, keyId?: string) => {
+    setKeyBusy(keyId ? `${provider}:${keyId}` : provider);
     setKeyTestMessage('');
     try {
-      const result = await testProvider(provider);
+      const result = await testProvider(provider, keyId);
       const voiceCount = result.models.length;
       const translationCount = result.translationModels.length;
+      const tested = typeof result.tested === 'number' ? result.tested : 0;
+      const working = typeof result.working === 'number' ? result.working : 0;
+      const failedList = Array.isArray(result.failed) ? result.failed : [];
+      const poolSummary = !keyId && tested > 1
+        ? ` (${working}/${tested} keys working` + (failedList.length ? `; ${failedList.length} failed` : '') + ')'
+        : '';
       if (provider === 'custom') {
         const used = result.model ? ` — answering with ${result.model}` : '';
         setKeyTestMessage(
           translationCount
-            ? `custom: connected via the saved endpoint — ${translationCount} model${translationCount === 1 ? '' : 's'} available${used}`
-            : `custom: connected via the saved endpoint${used}`,
+            ? `custom: connected via the saved endpoint${poolSummary} — ${translationCount} model${translationCount === 1 ? '' : 's'} available${used}`
+            : `custom: connected via the saved endpoint${poolSummary}${used}`,
         );
         return;
       }
       setKeyTestMessage(
-        `${provider}: connected via the stored key`
+        `${provider}: connected${poolSummary || ' via the stored key'}`
         + (voiceCount || translationCount
           ? ` — ${voiceCount} TTS model${voiceCount === 1 ? '' : 's'} and `
             + `${translationCount} translation model${translationCount === 1 ? '' : 's'} available`
@@ -1414,15 +1420,33 @@ function App() {
     }
   };
 
-  const handleSaveKey = async (provider: string, key: string) => {
-    if (!key.trim()) { setKeyTestMessage(`${provider}: enter an API key first`); return; }
+  const handleAddKey = async (provider: string, key: string, clearInput?: () => void) => {
+    const trimmed = key.trim();
+    if (!trimmed) { setKeyTestMessage(`${provider}: enter an API key first`); return; }
     setKeyBusy(provider);
     setKeyTestMessage('');
     try {
-      await setProviderKey(provider, key.trim());
+      await setProviderKey(provider, trimmed);
+      clearInput?.();
+      if (provider === 'custom' && !customApi?.configured) {
+        setKeyTestMessage('custom: API key added. Enter Base URL and Model, then click Save endpoint to test.');
+        return;
+      }
       await handleTestKey(provider);
     } catch (error) {
       setKeyTestMessage(`${provider}: ${error instanceof Error ? error.message : 'could not store key'}`);
+    } finally {
+      setKeyBusy(null);
+    }
+  };
+
+  const handleRemoveKey = async (provider: string, keyId?: string) => {
+    setKeyBusy(keyId ? `${provider}:${keyId}` : provider);
+    setKeyTestMessage('');
+    try {
+      await removeProviderKey(provider, keyId);
+    } catch (error) {
+      setKeyTestMessage(`${provider}: ${error instanceof Error ? error.message : 'could not remove key'}`);
     } finally {
       setKeyBusy(null);
     }
@@ -3381,77 +3405,148 @@ function App() {
                   value: codecraftKeyInput, setValue: setCodecraftKeyInput,
                 },
               ] as const).map(({ id: provider, label, placeholder, value, setValue }) => {
-                const keyStored = Boolean(providerKeys[provider]?.has_key);
-                const configured = keyStored;
+                const status = providerKeys[provider];
+                const storedKeys = status?.keys ?? [];
+                const keyCount = status?.key_count ?? storedKeys.length ?? (status?.has_key ? 1 : 0);
+                const configured = Boolean(status?.has_key) || keyCount > 0;
                 return (
                   <div key={provider} className="rounded-xl border border-white/10 bg-slate-900/80 p-3">
-                    <div className="mb-2 flex items-center justify-between">
+                    <div className="mb-2 flex items-center justify-between gap-2">
                       <p className="text-sm font-medium text-slate-200">{label}</p>
                       <span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${configured ? 'bg-emerald-500/20 text-emerald-200' : 'bg-slate-700/60 text-slate-300'}`}>
-                        {keyStored ? '● Key stored' : '○ Not configured'}
+                        {configured
+                          ? `● ${keyCount} ${keyCount === 1 ? 'key' : 'keys'} stored`
+                          : '○ Not configured'}
                       </span>
                     </div>
-                    <input
-                      type="password"
-                      value={value}
-                      onChange={(event) => setValue(event.target.value)}
-                      placeholder={placeholder}
-                      spellCheck={false}
-                      className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-200"
-                    />
-                    <div className="mt-2 flex items-center gap-2">
+                    {storedKeys.length > 0 && (
+                      <div className="mb-2 space-y-1.5">
+                        {storedKeys.map((item, idx) => (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-slate-950/90 px-2.5 py-1.5 text-[11px]"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="font-mono text-[10px] text-slate-500">#{idx + 1}</span>
+                              <span className="truncate font-mono text-slate-200">{item.hint}</span>
+                              {item.cooling_down ? (
+                                <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200">
+                                  Cooldown {item.cooldown_seconds ?? 0}s
+                                </span>
+                              ) : item.active ? (
+                                <span className="shrink-0 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-200">
+                                  Active
+                                </span>
+                              ) : (
+                                <span className="shrink-0 rounded-full bg-slate-700/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
+                                  Fallback
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleTestKey(provider, item.id)}
+                                disabled={keyBusy !== null}
+                                className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                                title="Test this key"
+                              >
+                                {keyBusy === `${provider}:${item.id}` ? '…' : 'Test'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveKey(provider, item.id)}
+                                disabled={keyBusy !== null}
+                                className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                                title="Remove this key"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="password"
+                        value={value}
+                        onChange={(event) => setValue(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' && value.trim() && keyBusy === null) {
+                            event.preventDefault();
+                            void handleAddKey(provider, value, () => setValue(''));
+                          }
+                        }}
+                        placeholder={configured ? `Add backup ${label} API key` : placeholder}
+                        spellCheck={false}
+                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-200"
+                      />
                       <button
-                        onClick={() => void handleSaveKey(provider, value)}
-                        disabled={keyBusy !== null}
-                        className="rounded-lg border border-white/10 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition disabled:opacity-40"
+                        type="button"
+                        onClick={() => void handleAddKey(provider, value, () => setValue(''))}
+                        disabled={keyBusy !== null || !value.trim()}
+                        className="shrink-0 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 transition disabled:opacity-40"
                       >
-                        {keyBusy === provider ? 'Saving…' : 'Save key'}
+                        {keyBusy === provider ? 'Adding…' : '+ Add key'}
                       </button>
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
                       <button
+                        type="button"
                         onClick={() => void handleTestKey(provider)}
                         disabled={keyBusy !== null || !configured}
                         className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
                       >
-                        {keyBusy === provider ? 'Testing…' : 'Test connection'}
+                        {keyBusy === provider ? 'Testing…' : keyCount > 1 ? `Test all ${keyCount} keys` : 'Test connection'}
                       </button>
                       {configured && (
                         <button
-                          onClick={() => { setValue(''); void removeProviderKey(provider); }}
-                          className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition"
+                          type="button"
+                          onClick={() => { setValue(''); void handleRemoveKey(provider); }}
+                          disabled={keyBusy !== null}
+                          className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
                         >
-                          Remove
+                          {keyCount > 1 ? 'Remove all' : 'Remove'}
                         </button>
                       )}
                     </div>
                     {provider === 'gemini' && (
                       <p className="mt-1.5 text-[10px] leading-4 text-slate-500">
-                        Get a key at aistudio.google.com/apikey. Translation into any app language (Khmer included)
-                        works; Gemini <span className="text-slate-400">TTS</span> does not officially list Khmer, so Khmer
-                        dubbing falls back to Edge TTS.
+                        Get keys at aistudio.google.com/apikey. Add as many keys as you want — on 429/quota/auth errors,
+                        the next key takes over automatically. Translation into any app language (Khmer included) works;
+                        Gemini <span className="text-slate-400">TTS</span> falls back to Edge TTS for Khmer.
                       </p>
                     )}
                     {provider === 'openai' && (
                       <p className="mt-1.5 text-[10px] leading-4 text-slate-500">
-                        This is the OpenAI <span className="text-slate-400">API</span> key from platform.openai.com — your ChatGPT subscription is not used here.
-                        It powers OpenAI voice dubbing, translation, acting analysis, and the translation review pass.
+                        OpenAI <span className="text-slate-400">API</span> keys from platform.openai.com — your ChatGPT subscription is not used here.
+                        Add backup keys for automatic fallback across dubbing, translation, acting analysis, and review.
                       </p>
                     )}
                     {provider === 'codecraft' && (
                       <p className="mt-1.5 text-[10px] leading-4 text-slate-500">
-                        Get a key at codecraftapi.com — the free tier includes 1M tokens/month with no card required.
-                        CodeCraft powers <span className="text-slate-400">translation only</span> (OpenAI-compatible
-                        chat models); voice dubbing still uses Edge, Gemini, or OpenAI. The engine is only used when you
-                        pick it in the Translation engine list.
+                        Get keys at codecraftapi.com — free tier includes 1M tokens/month. Add multiple keys for automatic
+                        fallback on rate limits or quota exhaustion (translation only).
                       </p>
                     )}
                   </div>
                 );
               })}
+              {(() => {
+                const customStatus = providerKeys.custom;
+                const customStoredKeys = customStatus?.keys ?? [];
+                const customKeyCount = customStatus?.key_count ?? customStoredKeys.length ?? (customApi?.has_key ? 1 : 0);
+                return (
               <div className="rounded-xl border border-violet-500/25 bg-slate-900/80 p-3">
-                <div className="mb-2 flex items-center justify-between">
+                <div className="mb-2 flex items-center justify-between gap-2">
                   <p className="text-sm font-medium text-slate-200">Custom API (OpenAI-compatible)</p>
                   <span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${customApi?.configured ? 'bg-emerald-500/20 text-emerald-200' : 'bg-slate-700/60 text-slate-300'}`}>
-                    {customApi?.configured ? '● Configured' : '○ Not configured'}
+                    {customApi?.configured
+                      ? customKeyCount > 0
+                        ? `● Configured · ${customKeyCount} ${customKeyCount === 1 ? 'key' : 'keys'}`
+                        : '● Configured'
+                      : '○ Not configured'}
                   </span>
                 </div>
                 <div className="space-y-2">
@@ -3469,36 +3564,104 @@ function App() {
                     spellCheck={false}
                     className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-200"
                   />
-                  <input
-                    type="password"
-                    value={customKeyInput}
-                    onChange={(event) => setCustomKeyInput(event.target.value)}
-                    placeholder="API key (optional — local servers usually need none)"
-                    spellCheck={false}
-                    className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-200"
-                  />
+                  {customStoredKeys.length > 0 && (
+                    <div className="space-y-1.5">
+                      {customStoredKeys.map((item, idx) => (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-slate-950/90 px-2.5 py-1.5 text-[11px]"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="font-mono text-[10px] text-slate-500">#{idx + 1}</span>
+                            <span className="truncate font-mono text-slate-200">{item.hint}</span>
+                            {item.cooling_down ? (
+                              <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200">
+                                Cooldown {item.cooldown_seconds ?? 0}s
+                              </span>
+                            ) : item.active ? (
+                              <span className="shrink-0 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-200">
+                                Active
+                              </span>
+                            ) : (
+                              <span className="shrink-0 rounded-full bg-slate-700/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
+                                Fallback
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleTestKey('custom', item.id)}
+                              disabled={keyBusy !== null || !customApi?.configured}
+                              className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                              title="Test this key"
+                            >
+                              {keyBusy === `custom:${item.id}` ? '…' : 'Test'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveKey('custom', item.id)}
+                              disabled={keyBusy !== null}
+                              className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                              title="Remove this key"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={customKeyInput}
+                      onChange={(event) => setCustomKeyInput(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' && customKeyInput.trim() && keyBusy === null) {
+                          event.preventDefault();
+                          void handleAddKey('custom', customKeyInput, () => setCustomKeyInput(''));
+                        }
+                      }}
+                      placeholder={customKeyCount > 0 ? 'Add backup API key' : 'API key (optional — local servers usually need none)'}
+                      spellCheck={false}
+                      className="min-w-0 flex-1 rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-200"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleAddKey('custom', customKeyInput, () => setCustomKeyInput(''))}
+                      disabled={keyBusy !== null || !customKeyInput.trim()}
+                      className="shrink-0 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 transition disabled:opacity-40"
+                    >
+                      {keyBusy === 'custom' ? 'Adding…' : '+ Add key'}
+                    </button>
+                  </div>
                 </div>
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   <button
+                    type="button"
                     onClick={() => void handleSaveCustom()}
                     disabled={keyBusy !== null}
                     className="rounded-lg border border-white/10 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition disabled:opacity-40"
                   >
-                    {keyBusy === 'custom' ? 'Saving…' : 'Save'}
+                    {keyBusy === 'custom' ? 'Saving…' : 'Save endpoint'}
                   </button>
                   <button
+                    type="button"
                     onClick={() => void handleTestKey('custom')}
                     disabled={keyBusy !== null || !customApi?.configured}
                     className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
                   >
-                    {keyBusy === 'custom' ? 'Testing…' : 'Test connection'}
+                    {keyBusy === 'custom' ? 'Testing…' : customKeyCount > 1 ? `Test all ${customKeyCount} keys` : 'Test connection'}
                   </button>
-                  {customApi?.has_key && (
+                  {customKeyCount > 0 && (
                     <button
-                      onClick={() => { setCustomKeyInput(''); void removeProviderKey('custom'); }}
-                      className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition"
+                      type="button"
+                      onClick={() => { setCustomKeyInput(''); void handleRemoveKey('custom'); }}
+                      disabled={keyBusy !== null}
+                      className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
                     >
-                      Remove key
+                      {customKeyCount > 1 ? 'Remove all keys' : 'Remove key'}
                     </button>
                   )}
                 </div>
@@ -3509,12 +3672,14 @@ function App() {
                   Translation engine list. A bare host gets <span className="text-slate-400">/v1</span> appended.
                 </p>
                 <p className="mt-1 text-[10px] leading-4 text-slate-500">
-                  Separate models with commas to build a fallback chain. If one is busy
-                  (<span className="text-slate-400">429</span> or
-                  <span className="text-slate-400"> 5xx</span>) the next is tried, and the model that answered is
-                  reused for the following lines.
+                  Separate models with commas and add multiple API keys to build a full fallback chain. On
+                  <span className="text-slate-400"> 429</span>, <span className="text-slate-400">402</span>,
+                  <span className="text-slate-400"> 401</span>, or <span className="text-slate-400">5xx</span>,
+                  the next key or model takes over automatically.
                 </p>
               </div>
+                );
+              })()}
               </div>
               {keyTestMessage && (
                 <p className={`rounded-lg border px-3 py-2 text-xs ${keyTestMessage.includes('connected') ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200' : 'border-amber-500/30 bg-amber-500/10 text-amber-200'}`}>

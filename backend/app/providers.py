@@ -1065,8 +1065,18 @@ class OnlineLLMTranslationProvider(TranslationProvider):
         raise NotImplementedError
 
     def _invoke(self, messages: list[dict]) -> str:
-        """One completion through this provider's stored API key."""
-        return self._complete(messages, self._key())
+        """One completion through this provider's stored API key pool (falls back across keys)."""
+        from . import api_keys
+
+        return api_keys.call_with_fallback(
+            self.ENGINE,
+            lambda key: self._complete(messages, key),
+            allow_empty=(self.ENGINE == 'custom'),
+            missing_message=(
+                f'{self._provider_label()} API key is not configured '
+                '(add it in API Settings to translate with this engine).'
+            ),
+        )
 
     @staticmethod
     def _clean_result(result: object) -> str:
@@ -1094,34 +1104,45 @@ class OnlineLLMTranslationProvider(TranslationProvider):
     def _batch_complete(self, system: str, user: str, max_tokens: int,
                         usage: dict[str, int] | None = None,
                         meta: dict[str, Any] | None = None) -> str:
-        """One batched completion through this provider's stored API key."""
-        from . import api_events
+        """One batched completion through this provider's stored API key pool."""
+        from . import api_events, api_keys
 
-        meta = dict(meta or {})
-        meta.setdefault('node_id', f'legacy:{self.ENGINE}')
-        lines = int(meta.get('lines') or 0)
+        base_meta = dict(meta or {})
+        base_meta.setdefault('node_id', f'legacy:{self.ENGINE}')
+        lines = int(base_meta.get('lines') or 0)
         messages = self._batch_messages(system, user)
-        key = self._key()
-        meta['key_hint'] = api_events.hint_for(key)
-        request_id = api_events.start(
-            meta['node_id'], provider=self.ENGINE, model=self.DEFAULT_MODEL,
-            lines=lines, key_hint=meta['key_hint'],
-        )
-        started = time.monotonic()
-        try:
-            text = self._complete(messages, key)
-        except Exception as error:
-            api_events.finish(
-                request_id, meta['node_id'], ok=False, provider=self.ENGINE,
-                lines=lines, latency_ms=int((time.monotonic() - started) * 1000),
-                error=error, key_hint=meta['key_hint'],
+
+        def attempt(key: str) -> str:
+            hint = api_events.hint_for(key)
+            request_id = api_events.start(
+                base_meta['node_id'], provider=self.ENGINE, model=self.DEFAULT_MODEL,
+                lines=lines, key_hint=hint,
             )
-            raise
-        api_events.finish(
-            request_id, meta['node_id'], ok=True, provider=self.ENGINE, lines=lines,
-            latency_ms=int((time.monotonic() - started) * 1000), key_hint=meta['key_hint'],
+            started = time.monotonic()
+            try:
+                text = self._complete(messages, key)
+            except Exception as error:
+                api_events.finish(
+                    request_id, base_meta['node_id'], ok=False, provider=self.ENGINE,
+                    lines=lines, latency_ms=int((time.monotonic() - started) * 1000),
+                    error=error, key_hint=hint,
+                )
+                raise
+            api_events.finish(
+                request_id, base_meta['node_id'], ok=True, provider=self.ENGINE, lines=lines,
+                latency_ms=int((time.monotonic() - started) * 1000), key_hint=hint,
+            )
+            return text
+
+        return api_keys.call_with_fallback(
+            self.ENGINE,
+            attempt,
+            allow_empty=(self.ENGINE == 'custom'),
+            missing_message=(
+                f'{self._provider_label()} API key is not configured '
+                '(add it in API Settings to translate with this engine).'
+            ),
         )
-        return text
 
     def supports_batch(self) -> bool:
         return True
@@ -1268,27 +1289,37 @@ class GeminiTranslationProvider(OnlineLLMTranslationProvider):
     def _batch_complete(self, system: str, user: str, max_tokens: int,
                         usage: dict[str, int] | None = None,
                         meta: dict[str, Any] | None = None) -> str:
-        """Batched request: instruction once, low temperature, no thinking."""
-        from . import api_events
+        """Batched request: instruction once, low temperature, no thinking (with key fallback)."""
+        from . import api_events, api_keys
         from .online_providers import gemini_chat
 
-        meta = dict(meta or {})
-        meta.setdefault('node_id', 'legacy:gemini')
-        key = self._key()
-        meta['key_hint'] = api_events.hint_for(key)
-        text, result_meta = gemini_chat(
-            key,
-            [{'role': 'user', 'content': user}],
-            model=self.model_name(),
-            generation_config={
-                'temperature': self.BATCH_TEMPERATURE,
-                'maxOutputTokens': int(max_tokens),
-                'thinkingConfig': {'thinkingBudget': 0},
-            },
-            system_instruction=system,
-            want_usage=True,
-            prefer_requested=True,
-            api_meta=meta,
+        base_meta = dict(meta or {})
+        base_meta.setdefault('node_id', 'legacy:gemini')
+
+        def attempt(key: str) -> tuple[str, dict[str, Any]]:
+            call_meta = {**base_meta, 'key_hint': api_events.hint_for(key)}
+            return gemini_chat(
+                key,
+                [{'role': 'user', 'content': user}],
+                model=self.model_name(),
+                generation_config={
+                    'temperature': self.BATCH_TEMPERATURE,
+                    'maxOutputTokens': int(max_tokens),
+                    'thinkingConfig': {'thinkingBudget': 0},
+                },
+                system_instruction=system,
+                want_usage=True,
+                prefer_requested=True,
+                api_meta=call_meta,
+            )
+
+        text, result_meta = api_keys.call_with_fallback(
+            'gemini',
+            attempt,
+            missing_message=(
+                f'{self._provider_label()} API key is not configured '
+                '(add it in API Settings to translate with this engine).'
+            ),
         )
         if usage is not None:
             totals = result_meta.get('usage') or {}
@@ -1375,22 +1406,26 @@ class CustomAPITranslationProvider(OnlineLLMTranslationProvider):
     def _batch_complete(self, system: str, user: str, max_tokens: int,
                         usage: dict[str, int] | None = None,
                         meta: dict[str, Any] | None = None) -> str:
-        """Batched request with an explicit output ceiling and token accounting."""
-        from . import api_events, custom_api
+        """Batched request with an explicit output ceiling, token accounting, and key fallback."""
+        from . import api_events, api_keys, custom_api
 
-        meta = dict(meta or {})
-        meta.setdefault('node_id', 'legacy:custom')
+        base_meta = dict(meta or {})
+        base_meta.setdefault('node_id', 'legacy:custom')
         messages = self._batch_messages(system, user)
-        key = self._key()
-        meta['key_hint'] = api_events.hint_for(key)
-        tokens: dict[str, int] = {}
-        text = custom_api.chat(
-            key,
-            messages,
-            max_tokens=int(max_tokens),
-            usage_out=tokens,
-            api_meta=meta,
-        )
+
+        def attempt(key: str) -> tuple[str, dict[str, int]]:
+            call_meta = {**base_meta, 'key_hint': api_events.hint_for(key)}
+            tokens: dict[str, int] = {}
+            text = custom_api.chat(
+                key,
+                messages,
+                max_tokens=int(max_tokens),
+                usage_out=tokens,
+                api_meta=call_meta,
+            )
+            return text, tokens
+
+        text, tokens = api_keys.call_with_fallback('custom', attempt, allow_empty=True)
         if usage is not None:
             for field in ('prompt_tokens', 'candidates_tokens', 'thoughts_tokens'):
                 usage[field] = int(usage.get(field, 0)) + int(tokens.get(field, 0))

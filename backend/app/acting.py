@@ -64,8 +64,7 @@ def openai_analysis(text: str, previous: str | None, following: str | None,
     caller can fall back to the heuristic without breaking the dub."""
     from .online_providers import openai_chat
 
-    key = api_keys.get_key('openai')
-    if not key:
+    if not api_keys.has_key('openai'):
         raise RuntimeError('OpenAI API key is not configured')
     context_lines = [
         f'Character: {character or "Unknown"}',
@@ -74,19 +73,20 @@ def openai_analysis(text: str, previous: str | None, following: str | None,
         f'Next line: {following or "(none)"}',
         f'Dub target language: {target_language}',
     ]
-    content = openai_chat(
-        key,
-        [
-            {'role': 'system', 'content': (
-                'You are a dubbing acting director. Read the scene and decide how the '
-                'current line should be performed. Respond ONLY with JSON: '
-                '{"emotion": one of ' + json.dumps(EMOTIONS[1:]) + ', "intensity": 0-100, '
-                '"style": short speaking-style description, "pacing": "Slow"|"Natural"|"Fast", '
-                '"pause_before": true|false}. Choose acting that sounds like a real actor.'
-            )},
-            {'role': 'user', 'content': '\n'.join(context_lines)},
-        ],
-        json_mode=True,
+    messages = [
+        {'role': 'system', 'content': (
+            'You are a dubbing acting director. Read the scene and decide how the '
+            'current line should be performed. Respond ONLY with JSON: '
+            '{"emotion": one of ' + json.dumps(EMOTIONS[1:]) + ', "intensity": 0-100, '
+            '"style": short speaking-style description, "pacing": "Slow"|"Natural"|"Fast", '
+            '"pause_before": true|false}. Choose acting that sounds like a real actor.'
+        )},
+        {'role': 'user', 'content': '\n'.join(context_lines)},
+    ]
+    content = api_keys.call_with_fallback(
+        'openai',
+        lambda key: openai_chat(key, messages, json_mode=True),
+        missing_message='OpenAI API key is not configured',
     )
     analysis = json.loads(content)
     if analysis.get('emotion') not in EMOTIONS:

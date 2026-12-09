@@ -122,9 +122,9 @@ interface StudioState {
   createSegment: (projectId: string, timing: { start: number; end: number }) => Promise<void>;
   refreshVoiceConfig: () => Promise<void>;
   setProviderKey: (provider: string, key: string) => Promise<void>;
-  removeProviderKey: (provider: string) => Promise<void>;
+  removeProviderKey: (provider: string, keyId?: string) => Promise<void>;
   setCustomApi: (config: { base_url: string; model: string }) => Promise<void>;
-  testProvider: (provider: string) => Promise<{ models: string[]; translationModels: string[]; model?: string | null; sample?: string | null }>;
+  testProvider: (provider: string, keyId?: string) => Promise<{ models: string[]; translationModels: string[]; model?: string | null; sample?: string | null; tested?: number; working?: number; failed?: Array<{ hint: string; error: string }> }>;
   previewLine: (payload: { text: string; provider: string; voice?: string; model?: string; emotion: string; intensity: number; speed?: number; language: string }) => Promise<string>;
   refreshCharacters: () => Promise<void>;
   saveCharacters: (characters: Record<string, Record<string, unknown>>) => Promise<void>;
@@ -1000,12 +1000,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to store the key (HTTP ${response.status})`);
     }
-    get().appendLog(`${provider} API key stored in Windows Credential Manager.`, 'success');
+    const payload = await response.json().catch(() => ({}));
+    const count = Number(payload.key_count ?? 1);
+    get().appendLog(`${provider} API key added in Windows Credential Manager (${count} stored).`, 'success');
     await get().refreshVoiceConfig();
   },
-  removeProviderKey: async (provider) => {
-    await fetchWithTimeout(`${apiBase}/api/providers/${provider}/key`, { method: 'DELETE' });
-    get().appendLog(`${provider} API key removed.`);
+  removeProviderKey: async (provider, keyId) => {
+    const url = keyId
+      ? `${apiBase}/api/providers/${provider}/keys/${encodeURIComponent(keyId)}`
+      : `${apiBase}/api/providers/${provider}/key`;
+    await fetchWithTimeout(url, { method: 'DELETE' });
+    get().appendLog(keyId ? `${provider} API key removed.` : `All ${provider} API keys removed.`);
     await get().refreshVoiceConfig();
   },
   setCustomApi: async (config) => {
@@ -1021,8 +1026,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().appendLog('Custom API configuration saved.', 'success');
     await get().refreshVoiceConfig();
   },
-  testProvider: async (provider) => {
-    const response = await fetchWithTimeout(`${apiBase}/api/providers/${provider}/test`, { method: 'POST' }, SLOW_REQUEST_TIMEOUT_MS);
+  testProvider: async (provider, keyId) => {
+    const response = await fetchWithTimeout(
+      `${apiBase}/api/providers/${provider}/test`,
+      {
+        method: 'POST',
+        ...(keyId ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key_id: keyId }) } : {}),
+      },
+      SLOW_REQUEST_TIMEOUT_MS,
+    );
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(payload.detail ?? `Connection test failed (HTTP ${response.status})`);
@@ -1032,6 +1044,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       models: payload.tts_models ?? [],
       translationModels: payload.translation_models ?? [],
       model: payload.model ?? null,
+      sample: payload.sample ?? null,
+      tested: payload.tested,
+      working: payload.working,
+      failed: payload.failed ?? [],
     };
   },
   previewLine: async (payload) => {
