@@ -1,3 +1,7 @@
+param(
+  [switch]$BundleBaseModel
+)
+
 $ErrorActionPreference = "Stop"
 $projectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $python = Join-Path $projectRoot ".venv\Scripts\python.exe"
@@ -5,10 +9,14 @@ if (-not (Test-Path $python)) {
   throw "DubVibe Python environment not found. Run npm run setup:backend first."
 }
 
+$localFfmpegBin = Join-Path $projectRoot "tools\ffmpeg\bin"
+if (Test-Path $localFfmpegBin) {
+  $env:PATH = "$localFfmpegBin;$env:PATH"
+}
 $ffmpeg = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
 $ffprobe = Get-Command ffprobe.exe -ErrorAction SilentlyContinue
 if (-not $ffmpeg -or -not $ffprobe) {
-  throw "FFmpeg and FFprobe must be installed and available on PATH to build the desktop app."
+  throw "FFmpeg and FFprobe must be installed and available on PATH (or tools\ffmpeg\bin) to build the desktop app."
 }
 
 $binaryDir = Join-Path $projectRoot "src-tauri\binaries"
@@ -88,6 +96,8 @@ $arguments = @(
   "--collect-all", "voxcpm",
   "--collect-all", "librosa",
   "--collect-all", "wetext",
+  "--collect-all", "keyring",
+  "--collect-all", "playwright",
   "--add-binary", "$($ffmpeg.Source);.",
   "--add-binary", "$($ffprobe.Source);.",
   (Join-Path $projectRoot "backend\run_server.py")
@@ -104,23 +114,25 @@ if (-not (Test-Path $sidecar)) {
   throw "PyInstaller finished without creating $sidecar."
 }
 
-# Ship the small Base transcription model inside the bundle so transcription
-# works offline on first launch. Larger models are downloaded via the Model
-# Manager into %LOCALAPPDATA%\DubVibe Studio\models.
-$baseSource = Join-Path $env:LOCALAPPDATA "DubVibe Studio\models\faster-whisper\base"
-$bundleModels = Join-Path (Split-Path $sidecar -Parent) "models\faster-whisper"
-$baseTarget = Join-Path $bundleModels "base"
-$baseSourceFlat = Test-Path (Join-Path $baseSource "model.bin")
-$baseSourceNested = (Test-Path $baseSource) -and ((Get-ChildItem -Path $baseSource -Recurse -Filter "model.bin" | Measure-Object).Count -gt 0)
-if ($baseSourceNested) {
-  Remove-Item -Recurse -Force $baseTarget -ErrorAction SilentlyContinue
-  New-Item -ItemType Directory -Path $bundleModels -Force | Out-Null
-  Copy-Item -Recurse -Force $baseSource $baseTarget
-  Write-Output "Bundled Base transcription model: $baseTarget"
-} elseif (Test-Path $baseTarget) {
-  Write-Output "Keeping previously bundled Base model: $baseTarget"
+# Do NOT bundle AI models by default — users download whichever models they want
+# inside the in-app AI Models manager. Pass -BundleBaseModel to include Whisper base.
+$bundleModelsRoot = Join-Path (Split-Path $sidecar -Parent) "models"
+if ($BundleBaseModel) {
+  $baseSource = Join-Path $env:LOCALAPPDATA "DubVibe Studio\models\faster-whisper\base"
+  $bundleModels = Join-Path $bundleModelsRoot "faster-whisper"
+  $baseTarget = Join-Path $bundleModels "base"
+  $baseSourceNested = (Test-Path $baseSource) -and ((Get-ChildItem -Path $baseSource -Recurse -Filter "model.bin" | Measure-Object).Count -gt 0)
+  if ($baseSourceNested) {
+    Remove-Item -Recurse -Force $baseTarget -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $bundleModels -Force | Out-Null
+    Copy-Item -Recurse -Force $baseSource $baseTarget
+    Write-Output "Bundled Base transcription model: $baseTarget"
+  } else {
+    Write-Warning "Base model not found in AppData - the app will download it on first transcription."
+  }
 } else {
-  Write-Warning "Base model not found in AppData - the app will download it on first transcription."
+  Remove-Item -Recurse -Force $bundleModelsRoot -ErrorAction SilentlyContinue
+  Write-Output "Skipped bundling AI models (users download models inside AI Models)."
 }
 
 # Prune redundant heavy folders so the NSIS data file stays under the 32-bit

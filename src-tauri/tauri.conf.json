@@ -31,13 +31,9 @@
     "icon": [
       "icons/icon.ico"
     ],
-    "resources": {
-      "../backend/app/*.py": "backend/app/",
-      "../backend/requirements.txt": "backend/requirements.txt",
-      "../backend/requirements-resemblyzer.txt": "backend/requirements-resemblyzer.txt",
-      "../backend/requirements-voxcpm.txt": "backend/requirements-voxcpm.txt",
-      "../backend/run_server.py": "backend/run_server.py"
-    },
+    "resources": [
+      "binaries/dubvibe-backend-complete"
+    ],
     "windows": {
       "nsis": {
         "installMode": "currentUser"
