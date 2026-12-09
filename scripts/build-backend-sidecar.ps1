@@ -1,13 +1,23 @@
-param(
-  [switch]$BundleBaseModel
+﻿param(
+  [switch]$BundleBaseModel,
+  [string]$PythonExe = ""
 )
 
 $ErrorActionPreference = "Stop"
 $projectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$python = Join-Path $projectRoot ".venv\Scripts\python.exe"
+$releaseVenvPython = Join-Path $projectRoot "src-tauri\target\venv-release\Scripts\python.exe"
+$devVenvPython = Join-Path $projectRoot ".venv\Scripts\python.exe"
+if ($PythonExe) {
+  $python = $PythonExe
+} elseif (Test-Path $releaseVenvPython) {
+  $python = $releaseVenvPython
+} else {
+  $python = $devVenvPython
+}
 if (-not (Test-Path $python)) {
   throw "DubVibe Python environment not found. Run npm run setup:backend first."
 }
+Write-Output "Using Python for sidecar build: $python"
 
 $localFfmpegBin = Join-Path $projectRoot "tools\ffmpeg\bin"
 if (Test-Path $localFfmpegBin) {
@@ -80,10 +90,6 @@ $arguments = @(
   "--collect-all", "lameenc",
   "--collect-all", "sphn",
   "--collect-all", "torch",
-  # NVIDIA runtime DLLs so CTranslate2 (Faster-Whisper) can use CUDA on GPU PCs
-  "--collect-binaries", "nvidia.cublas",
-  "--collect-binaries", "nvidia.cudnn",
-  "--collect-binaries", "nvidia.cuda_runtime",
   "--collect-all", "tqdm",
   "--collect-all", "llama_cpp",
   "--collect-all", "huggingface_hub",

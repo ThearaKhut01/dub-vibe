@@ -15,3 +15,6 @@ if (Test-Path $tauriCmd) {
 } else {
   npx.cmd tauri build @args
 }
+if ($LASTEXITCODE -ne 0) {
+  exit $LASTEXITCODE
+}
