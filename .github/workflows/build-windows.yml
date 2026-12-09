@@ -1,0 +1,183 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_base_model:
+        description: 'Bundle Whisper base model inside installer (default: false)'
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            frontend/package-lock.json
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          choco install ffmpeg --no-progress -y
+          $ffmpegDir = Split-Path (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue).Source -Parent
+          if (-not $ffmpegDir) {
+            $found = Get-ChildItem "C:\ProgramData\chocolatey\lib\ffmpeg" -Recurse -Filter "ffmpeg.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $ffmpegDir = $found.DirectoryName }
+          }
+          if (-not $ffmpegDir) { throw "ffmpeg.exe not found after Chocolatey install" }
+          Write-Output "FFmpeg dir: $ffmpegDir"
+          Add-Content -Path $env:GITHUB_PATH -Value $ffmpegDir
+
+      - name: Install Node dependencies
+        shell: pwsh
+        run: |
+          npm ci
+          npm --prefix frontend ci
+
+      - name: Build CPU-only Python release venv
+        shell: pwsh
+        run: |
+          $venvDir = Join-Path $PWD "src-tauri\target\venv-release"
+          python -m venv $venvDir
+          $vpy = Join-Path $venvDir "Scripts\python.exe"
+          & $vpy -m pip install --upgrade pip
+          & $vpy -m pip install -r backend/requirements.txt pyinstaller
+          & $vpy -m pip install -r backend/requirements-resemblyzer.txt --no-deps
+          & $vpy -m pip install --no-deps voxcpm==2.0.3
+          & $vpy -m pip install -r backend/requirements-voxcpm.txt --no-deps
+          # Swap to CPU-only torch/torchaudio and drop CUDA wheels so the installer
+          # stays compact (~480 MB) and runs on any Windows PC (CPU or NVIDIA GPU).
+          & $vpy -m pip uninstall -y torch torchaudio nvidia-cublas-cu12 nvidia-cudnn-cu12 typing
+          & $vpy -m pip install --no-deps torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          & $vpy -c "import torch, torchaudio, keyring, fastapi; print('CPU_VENV_OK', torch.__version__, torchaudio.__version__)"
+
+      - name: Build standalone Python backend sidecar (no AI models)
+        shell: pwsh
+        run: |
+          $argsList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\scripts\build-backend-sidecar.ps1")
+          if ("${{ inputs.bundle_base_model }}" -eq "true") {
+            $argsList += "-BundleBaseModel"
+          }
+          powershell @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke-test frozen backend sidecar
+        shell: pwsh
+        run: |
+          python -c @"
+          import json, os, subprocess, time, urllib.request
+          env = os.environ.copy()
+          env['DUBVIBE_PORT'] = '18088'
+          p = subprocess.Popen([r'src-tauri\target\sidecar-dist\dubvibe-backend-complete\dubvibe-backend-complete.exe'], env=env)
+          try:
+              ok = False
+              for _ in range(60):
+                  if p.poll() is not None:
+                      raise RuntimeError(f'Sidecar exited early with code {p.returncode}')
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:18088/health', timeout=2) as r:
+                          health = json.loads(r.read().decode())
+                      with urllib.request.urlopen('http://127.0.0.1:18088/api/providers/keys', timeout=5) as r:
+                          keys = json.loads(r.read().decode())
+                      print('SIDECAR_SMOKE_OK', health, sorted(keys.keys()))
+                      ok = True
+                      break
+                  except Exception:
+                      time.sleep(1)
+              assert ok, 'Sidecar did not answer on /health within 60s'
+          finally:
+              p.terminate()
+              try: p.wait(timeout=5)
+              except Exception: p.kill()
+          "@
+
+      - name: Build frontend and Tauri release exe
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}\src-tauri\target-release
+        run: |
+          .\node_modules\.bin\tauri.cmd build --no-bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows Setup exe with Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found" }
+          Write-Output "Using ISCC: $iscc"
+          & $iscc scripts\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Setup exe via silent install
+        shell: pwsh
+        run: |
+          $setup = Join-Path $PWD "dist-installer\DubVibe Studio_0.1.0_x64-setup.exe"
+          if (-not (Test-Path $setup)) { throw "Setup exe not found: $setup" }
+          Write-Output ("Setup size: " + [math]::Round((Get-Item $setup).Length / 1MB, 2) + " MB")
+          $testDir = Join-Path $env:TEMP "dubvibe-ci-verify"
+          $logFile = Join-Path $env:TEMP "dubvibe-ci-verify.log"
+          Remove-Item -Recurse -Force $testDir, $logFile -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$testDir`"", "/LOG=`"$logFile`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $logFile) { Get-Content $logFile -Tail 40 }
+            throw "Silent install failed with exit code $($p.ExitCode)"
+          }
+          if (-not (Test-Path (Join-Path $testDir "dub-vibe.exe"))) { throw "dub-vibe.exe missing after install" }
+          if (-not (Test-Path (Join-Path $testDir "binaries\dubvibe-backend-complete\dubvibe-backend-complete.exe"))) {
+            throw "dubvibe-backend-complete.exe missing after install"
+          }
+          Write-Output "SILENT_INSTALL_VERIFIED_OK"
+          Remove-Item -Recurse -Force $testDir, $logFile -ErrorAction SilentlyContinue
+
+      - name: Upload Windows Setup exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DubVibe-Studio-Windows-x64-Setup
+          path: dist-installer/DubVibe Studio_0.1.0_x64-setup.exe
+          retention-days: 14
+
+      - name: Attach Setup exe to GitHub Release (on v* tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-installer/DubVibe Studio_0.1.0_x64-setup.exe
