@@ -1438,6 +1438,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       // A cancelled transcribe or dub keeps its finished work: the caller stops instead of continuing.
       return { cancelled: stepCancelled, kept: payload.result?.segments?.length ?? 0 };
     } catch (error) {
+      // A partial Translate or Dub failure (rate limit, unspeakable line) still
+      // persists every finished line on the backend. Pull the saved workspace so
+      // Video parts and the Dubbing Track show the real saved counts immediately
+      // instead of staying at 0/N until a page reload or dev restart.
+      if (currentProjectId && (workflow === 'tts' || workflow === 'translate')) {
+        try {
+          const workspace = await readJson<WorkspacePayload>(`/api/projects/${currentProjectId}/workspace`);
+          const patch = workspaceToPatch(workspace, get());
+          set((state) => ({
+            transcript: patch.transcript,
+            dubAudioSegments: patch.dubAudioSegments,
+            dubAudioVersion: state.dubAudioVersion + 1,
+          }));
+        } catch {
+          // Backend unreachable; keep the state we have.
+        }
+      }
       set((state) => ({
         project: { ...state.project, status: 'Ready' },
         workflowSteps: state.workflowSteps.map((step) => step.id === stepId

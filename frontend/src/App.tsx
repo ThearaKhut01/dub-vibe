@@ -1300,11 +1300,12 @@ function App() {
   // the backend reports, or estimated from the live step progress until the
   // first count arrives.
   const partStats = useMemo(() => {
-    const stats = videoChunks.map((chunk) => {
+    const stats = videoChunks.map((chunk, idx) => {
       const start = chunk.start;
       const end = chunk.start + chunk.duration;
+      const isLast = idx === videoChunks.length - 1;
       const inRange = (segment: { start: number; end: number }) =>
-        segment.start < end && (segment.end || segment.start) > start;
+        segment.start >= start - 1e-6 && (isLast || segment.start < end);
       const speech = transcript.filter(inRange).length;
       const dubbed = dubAudioSegments.filter(inRange).length;
       return { index: chunk.index, start, end, speech, dubbed, cumStart: 0, cumEnd: 0 };
@@ -1318,39 +1319,43 @@ function App() {
     return { stats, totalSpeech: cumulative };
   }, [videoChunks, transcript, dubAudioSegments]);
 
-  const activeVoiceProgress = activeStep?.id === 'voice' ? activeStep.progress : null;
-  const dubEstimateLines = activeStep?.id === 'voice' && activeStep.segmentsCompleted !== undefined && partStats.totalSpeech > 0
-    // The count covers the whole run. The transcript can hold a different number
-    // of lines, so the share that is done is applied to it instead of the raw count.
-    ? Math.min(partStats.totalSpeech, activeStep.segmentsTotal
-      ? Math.round((activeStep.segmentsCompleted / activeStep.segmentsTotal) * partStats.totalSpeech)
-      : activeStep.segmentsCompleted)
-    : activeVoiceProgress !== null && partStats.totalSpeech > 0
-      ? Math.min(partStats.totalSpeech, Math.floor((activeVoiceProgress / 100) * partStats.totalSpeech))
-      : null;
+  const dubEstimateLines = activeStep?.id === 'voice' && partStats.totalSpeech > 0
+    // Only use exact line counts reported by the backend during an active dub;
+    // progress starts at 70% before line 1 is spoken, so never estimate lines from it.
+    ? activeStep.segmentsCompleted !== undefined
+      ? Math.min(partStats.totalSpeech, activeStep.segmentsTotal
+        ? Math.round((activeStep.segmentsCompleted / activeStep.segmentsTotal) * partStats.totalSpeech)
+        : activeStep.segmentsCompleted)
+      : 0
+    : null;
+
+  const partDubbed = (stat: { speech: number; dubbed: number; cumStart: number; cumEnd: number }) => {
+    if (stat.speech === 0) return 0;
+    if (dubEstimateLines !== null) {
+      const live = Math.max(0, Math.min(stat.speech, dubEstimateLines - stat.cumStart));
+      return Math.min(stat.speech, Math.max(stat.dubbed, live));
+    }
+    return Math.min(stat.speech, stat.dubbed);
+  };
 
   const partState = (stat: { speech: number; dubbed: number; cumStart: number; cumEnd: number }): 'complete' | 'processing' | 'pending' | 'no-speech' => {
     if (stat.speech === 0) return 'no-speech';
-    if (stat.dubbed >= stat.speech) return 'complete';
-    if (dubEstimateLines !== null) {
-      if (stat.cumEnd <= dubEstimateLines) return 'complete';
-      if (stat.cumStart < dubEstimateLines) return 'processing';
-      return 'pending';
-    }
-    return stat.dubbed > 0 ? 'processing' : 'pending';
+    const done = partDubbed(stat);
+    if (done >= stat.speech) return 'complete';
+    if (dubEstimateLines !== null && stat.cumStart < dubEstimateLines) return 'processing';
+    return done > 0 ? 'processing' : 'pending';
   };
 
   const partProgress = (stat: { speech: number; dubbed: number; cumStart: number; cumEnd: number }) => {
     const state = partState(stat);
     if (state === 'complete') return 100;
     if (state === 'no-speech' || state === 'pending') return 0;
-    if (dubEstimateLines !== null && stat.speech > 0) {
-      return Math.min(99, Math.max(5, Math.round(((dubEstimateLines - stat.cumStart) / stat.speech) * 100)));
-    }
-    return stat.speech > 0 ? Math.round((stat.dubbed / stat.speech) * 100) : 0;
+    const done = partDubbed(stat);
+    return stat.speech > 0 ? Math.min(99, Math.max(5, Math.round((done / stat.speech) * 100))) : 0;
   };
 
   const completedParts = partStats.stats.filter((stat) => partState(stat) === 'complete').length;
+  const totalDubbedLines = partStats.stats.reduce((sum, stat) => sum + partDubbed(stat), 0);
 
   // Voice provider config (keys status + capability tables). The desktop app
   // starts the Python sidecar in parallel with the UI, so a request issued on
@@ -2437,7 +2442,7 @@ function App() {
                   {videoChunks.length > 0 && (
                     <p className="text-[10px] text-slate-500">
                       <span className="font-semibold text-slate-300">{completedParts}</span> of {videoChunks.length} parts complete
-                      {partStats.totalSpeech > 0 && <> · {partStats.stats.reduce((sum, s) => sum + s.dubbed, 0)}/{partStats.totalSpeech} lines</>}
+                      {partStats.totalSpeech > 0 && <> · {totalDubbedLines}/{partStats.totalSpeech} lines</>}
                     </p>
                   )}
                 </div>
@@ -2451,11 +2456,12 @@ function App() {
                     {partStats.stats.map((stat) => {
                       const state = partState(stat);
                       const progress = partProgress(stat);
+                      const done = partDubbed(stat);
                       return (
                         <button
                           key={stat.index}
                           onClick={() => seekTo(stat.start)}
-                          title={`Part ${stat.index} · ${formatTimecode(stat.start)} – ${formatTimecode(stat.end)} (${formatTimecode(stat.end - stat.start)}) · ${stat.dubbed} of ${stat.speech} lines dubbed`}
+                          title={`Part ${stat.index} · ${formatTimecode(stat.start)} – ${formatTimecode(stat.end)} (${formatTimecode(stat.end - stat.start)}) · ${done} of ${stat.speech} lines dubbed`}
                           className={`rounded-xl border p-2.5 text-left transition hover:border-sky-500/50 ${state === 'complete'
                               ? 'border-emerald-500/30 bg-emerald-500/5'
                               : state === 'processing'
@@ -2494,7 +2500,7 @@ function App() {
                                 />
                               </div>
                               <p className="mt-1 text-[9px] text-slate-500">
-                                {state === 'processing' ? 'Dubbing… ' : ''}{stat.dubbed}/{stat.speech} lines
+                                {state === 'processing' ? 'Dubbing… ' : ''}{done}/{stat.speech} lines
                               </p>
                             </>
                           )}
