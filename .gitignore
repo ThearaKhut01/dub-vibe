@@ -12,6 +12,7 @@ frontend/*.tsbuildinfo
 src-tauri/target/
 src-tauri/target-release/
 src-tauri/gen/schemas/
+/dist-installer/
 
 # --- Sidecar output (created by scripts/build-backend-sidecar.ps1) ---
 # Bundle models are copied in from %LOCALAPPDATA%\DubVibe Studio\models at build time.
