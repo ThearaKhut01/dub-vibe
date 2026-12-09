@@ -4249,6 +4249,17 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                         audio for audio in audio_segments
                         if chunk_start - 1e-6 <= float(audio.get('start') or 0) < chunk_start + chunk_duration
                     ]
+                    part_export_segments: list[dict[str, Any]] = []
+                    if payload.burn_subtitles and export_segments:
+                        chunk_end = chunk_start + chunk_duration
+                        for seg in export_segments:
+                            seg_start = float(seg.get('start') or 0)
+                            seg_end = float(seg.get('end') or seg_start)
+                            if seg_end <= chunk_start or seg_start >= chunk_end:
+                                continue
+                            rel_start = max(0.0, seg_start - chunk_start)
+                            rel_end = min(chunk_duration, max(rel_start + 0.05, seg_end - chunk_start))
+                            part_export_segments.append({**seg, 'start': round(rel_start, 3), 'end': round(rel_end, 3)})
                     part_path = parts_dir / f'part_{chunk_index + 1:03d}.mp4'
                     # Layered bed: SFX/ambience and music are independent toggles
                     # and are never dropped by the 0% rule — the slider is the
@@ -4405,19 +4416,45 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                         part_command.extend([
                             '-filter_complex', ';'.join(part_filters),
                             '-map', '0:v:0', '-map', '[dubbed]',
-                            '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
+                        ])
+                        part_srt_path: Path | None = None
+                        if payload.burn_subtitles and platform_skip and part_export_segments:
+                            part_srt_path = parts_dir / f'part_{chunk_index + 1:03d}.srt'
+                            part_srt_path.write_text(build_srt(part_export_segments), encoding='utf-8')
+                            part_command.extend([
+                                '-vf', f"subtitles='{escape_filter_path(part_srt_path)}'",
+                                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+                            ])
+                        else:
+                            part_command.extend(['-c:v', 'copy'])
+                        part_command.extend([
+                            '-c:a', 'aac', '-b:a', '192k',
                             '-t', f'{chunk_duration:.3f}', str(part_path),
                         ])
-                        await _run_tool(part_command)
+                        try:
+                            await _run_tool(part_command)
+                        finally:
+                            if part_srt_path is not None:
+                                part_srt_path.unlink(missing_ok=True)
                     if not platform_skip and part_path.is_file():
                         styled_part = part_path.with_name(f'styled-{part_path.name}')
-                        # The caption is baked per part only in the combined export;
-                        # parts carry the same frame design without its ASS file.
-                        await run_in_threadpool(
-                            _apply_platform_style, ffmpeg, str(part_path), str(styled_part), target_size[0], target_size[1],
-                            payload.platform_fit, design=design,
-                        )
-                        styled_part.replace(part_path)
+                        part_ass_path: Path | None = None
+                        if (design is not None and payload.burn_subtitles and design.caption
+                                and target_size and part_export_segments):
+                            part_ass_path = parts_dir / f'part_{chunk_index + 1:03d}.ass'
+                            part_ass_path.write_text(
+                                export_design.caption_ass(part_export_segments, target_size[0], target_size[1], design),
+                                encoding='utf-8',
+                            )
+                        try:
+                            await run_in_threadpool(
+                                _apply_platform_style, ffmpeg, str(part_path), str(styled_part), target_size[0], target_size[1],
+                                payload.platform_fit, design=design, caption_file=part_ass_path,
+                            )
+                            styled_part.replace(part_path)
+                        finally:
+                            if part_ass_path is not None:
+                                part_ass_path.unlink(missing_ok=True)
                     parts_list.append({'index': chunk_index + 1, 'name': part_path.name})
                 project['parts_dir'] = str(parts_dir)
                 persist_project(payload.project_id)

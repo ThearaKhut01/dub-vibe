@@ -141,6 +141,102 @@ def test_caption_stays_one_cue_when_the_split_is_off():
     assert '\\N' not in dialogues[0]
 
 
+def test_khmer_captions_use_leelawadee_ui_and_wrap_without_breaking_coeng():
+    khmer = 'គាត់ស្ថិតក្នុងវ័យកំពូលមានពុកចង្ការខ្មៅនិងមានទម្រង់មុខមុតស្រួចណាស់។'
+    ass = caption_ass([{'start': 0.0, 'end': 4.0, 'text': khmer}], 1080, 1920, design())
+    assert 'WrapStyle: 0' in ass
+    assert 'Style: Default,Leelawadee UI,' in ass
+    dialogues = [line for line in ass.splitlines() if line.startswith('Dialogue:')]
+    assert len(dialogues) == 1
+    body = dialogues[0].split('}', 1)[1]
+    assert '\\N' in body, 'long Khmer line wraps so it cannot clip off a 9:16 vertical frame'
+    # No line break may sever a Khmer coeng (U+17D2) from its subscript consonant.
+    for part in body.split('\\N'):
+        assert not part.endswith('\u17d2')
+        assert not part.startswith('\u17d2')
+
+
+def test_khmer_spaceless_text_splits_when_words_per_line_is_set():
+    khmer = 'គាត់ស្ថិតក្នុងវ័យកំពូលមានពុកចង្ការខ្មៅនិងមានទម្រង់មុខមុតស្រួចណាស់។'
+    ass = caption_ass([{'start': 0.0, 'end': 4.0, 'text': khmer}], 1080, 1920, design(subtitle={'wordsPerLine': 2}))
+    dialogues = [line for line in ass.splitlines() if line.startswith('Dialogue:')]
+    assert len(dialogues) >= 2
+
+
+def test_parts_export_burns_chunk_relative_ass_captions(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, 'DATA_ROOT', tmp_path / 'data')
+    monkeypatch.setattr(main, 'find_media_tool', lambda tool: tool)
+    monkeypatch.setattr(main, '_probe_audio_duration', lambda ffprobe, path: 0.5)
+    monkeypatch.setattr(main, '_is_readable_audio', lambda ffprobe, path: True)
+    probe = subprocess.CompletedProcess(
+        [], 0,
+        stdout=json.dumps({
+            'format': {'duration': '10.0'},
+            'streams': [{'codec_type': 'audio'}, {'codec_type': 'video', 'width': 160, 'height': 90}],
+        }),
+        stderr='',
+    )
+    styled_captions: list[tuple[str, str]] = []
+
+    def fake_style(ffmpeg, src, dest, w, h, fit, design=None, caption_file=None):
+        assert caption_file is not None and caption_file.is_file()
+        styled_captions.append((Path(src).name, caption_file.read_text(encoding='utf-8')))
+        Path(dest).write_bytes(b'styled')
+
+    async def fake_threadpool(fn, *args, **kwargs):
+        if fn is subprocess.run:
+            return probe
+        return fn(*args, **kwargs)
+
+    async def fake_run_tool(command: list[str]) -> None:
+        Path(command[-1]).parent.mkdir(parents=True, exist_ok=True)
+        Path(command[-1]).write_bytes(b'part')
+
+    monkeypatch.setattr(main, 'run_in_threadpool', fake_threadpool)
+    monkeypatch.setattr(main, '_run_tool', fake_run_tool)
+    monkeypatch.setattr(main, '_apply_platform_style', fake_style)
+
+    media = tmp_path / 'movie.mp4'
+    c1, c2, clip1, clip2 = tmp_path / 'c1.mkv', tmp_path / 'c2.mkv', tmp_path / 'l1.mp3', tmp_path / 'l2.mp3'
+    for f in (media, c1, c2, clip1, clip2):
+        f.write_bytes(b'x')
+
+    pid = 'parts-burn-test'
+    main.projects[pid] = {
+        'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': str(media),
+        'duration': '00:00:10', 'duration_seconds': 10.0, 'target_language': 'Khmer',
+        'chunks': [
+            {'index': 1, 'path': str(c1), 'start': 0.0, 'duration': 5.0},
+            {'index': 2, 'path': str(c2), 'start': 5.0, 'duration': 5.0},
+        ],
+        'segments': [
+            {'id': 's1', 'start': 1.0, 'end': 2.0, 'speaker': 'Speaker 1', 'text': 'a', 'translation': 'សួស្តី។'},
+            {'id': 's2', 'start': 6.0, 'end': 7.5, 'speaker': 'Speaker 1', 'text': 'b', 'translation': 'អរគុណ។'},
+        ],
+        'audio_segments': [
+            {'id': 's1', 'start': 1.0, 'end': 2.0, 'source_start': 1.0, 'text': 'សួស្តី។', 'voice': 'edge:Male Voice A', 'path': str(clip1), 'trimmed': True},
+            {'id': 's2', 'start': 6.0, 'end': 7.5, 'source_start': 6.0, 'text': 'អរគុណ។', 'voice': 'edge:Male Voice A', 'path': str(clip2), 'trimmed': True},
+        ],
+    }
+    try:
+        response = TestClient(main.app).post('/api/process/export', json={
+            'project_id': pid, 'include_subtitles': True, 'burn_subtitles': True,
+            'export_mode': 'parts', 'deliver_to_folder': False,
+            'design': {'platform': 'vertical', 'subtitle': {'enabled': True, 'x': 0.5, 'y': 0.88, 'size': 0.06}},
+        })
+        assert response.status_code == 200, response.text
+        assert [name for name, _ in styled_captions] == ['part_001.mp4', 'part_002.mp4']
+        # Both clips have mocked 0.5 s duration, so Part 1 is 1.0..1.5 and Part 2 (6.0..6.5 - 5.0) is 1.0..1.5.
+        assert '0:00:01.00,0:00:01.50' in styled_captions[0][1] and 'សួស្តី។' in styled_captions[0][1]
+        assert '0:00:01.00,0:00:01.50' in styled_captions[1][1] and 'អរគុណ។' in styled_captions[1][1]
+        assert 'Style: Default,Leelawadee UI,' in styled_captions[0][1]
+        assert not list((tmp_path / 'data' / pid / 'export' / 'parts').glob('*.ass'))
+    finally:
+        main.projects.pop(pid, None)
+
+
 def test_request_model_accepts_a_design():
     from backend.app.models import ProcessingRequest
 

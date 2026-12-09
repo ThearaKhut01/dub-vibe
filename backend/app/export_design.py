@@ -255,15 +255,116 @@ def _ass_text(value: Any) -> str:
     return text.replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ') or ' '
 
 
+def _has_sea_script(text: str) -> bool:
+    """True when text contains Khmer, Thai, or Lao characters (Arial lacks these glyphs)."""
+    return any('\u1780' <= ch <= '\u17ff' or '\u0e00' <= ch <= '\u0eff' for ch in text)
+
+
+def _grapheme_clusters(text: str) -> list[str]:
+    """Split text into visual clusters without breaking Khmer coeng subscripts or combining marks."""
+    clusters: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        cluster = text[index]
+        index += 1
+        while index < length:
+            ch = text[index]
+            code = ord(ch)
+            # Khmer coeng (U+17D2) binds the next consonant as a subscript; keep both attached.
+            if code == 0x17D2:
+                cluster += ch
+                index += 1
+                if index < length:
+                    cluster += text[index]
+                    index += 1
+                continue
+            # Combining vowels, signs, zero-width joiners, and general combining marks.
+            if (0x17B4 <= code <= 0x17DD) or (0x0300 <= code <= 0x036F) or code in (0x200B, 0x200C, 0x200D):
+                cluster += ch
+                index += 1
+                continue
+            break
+        clusters.append(cluster)
+    return clusters
+
+
+def _wrap_ass_line(text: str, max_chars: int) -> str:
+    """Wrap a long cue with ASS ``\\N`` breaks so ``{\\pos}`` lines never clip off-screen.
+
+    Short lines stay untouched (no ``\\N``). Spaced text wraps on word boundaries;
+    unspaced Khmer/CJK wraps on safe grapheme clusters so subscripts never tear.
+    """
+    body = str(text or '').strip()
+    if not body:
+        return ' '
+    clusters = _grapheme_clusters(body)
+    if len(clusters) <= max_chars:
+        return body
+
+    # If the text has enough spaces to wrap cleanly by words, prefer word boundaries.
+    words = body.split()
+    if len(words) > 1 and max(len(_grapheme_clusters(word)) for word in words) <= max_chars:
+        lines: list[str] = []
+        current = ''
+        current_len = 0
+        for word in words:
+            word_len = len(_grapheme_clusters(word))
+            if current and current_len + 1 + word_len > max_chars:
+                lines.append(current)
+                current = word
+                current_len = word_len
+            else:
+                current = f'{current} {word}' if current else word
+                current_len = current_len + (1 if current_len else 0) + word_len
+        if current:
+            lines.append(current)
+        return r'\N'.join(lines)
+
+    # Space-less script (e.g. Khmer): pack grapheme clusters cleanly within max_chars,
+    # preferring a natural break after spaces or punctuation when available.
+    lines = []
+    start = 0
+    total = len(clusters)
+    break_after = frozenset(' ។៕៖,.;!?')
+    while start < total:
+        end = min(total, start + max_chars)
+        if end < total:
+            soft = None
+            for pos in range(end, max(start + max_chars // 2, start + 1), -1):
+                if clusters[pos - 1] in break_after:
+                    soft = pos
+                    break
+            if soft is not None:
+                end = soft
+        piece = ''.join(clusters[start:end]).strip()
+        if piece:
+            lines.append(piece)
+        start = end
+    return r'\N'.join(lines) if lines else body
+
+
 def _split_cue_words(text: str, words: int) -> list[str]:
-    """The cue's text cut into pieces of at most `words` words (0 = one piece)."""
+    """The cue's text cut into pieces of at most `words` words (0 = one piece).
+
+    Space-less scripts like Khmer have no word spaces; when `words > 0` and the
+    line has no spaces, split into balanced grapheme-cluster chunks (~5 clusters per word).
+    """
     body = str(text or '').strip()
     if not body:
         return []
     if words <= 0:
         return [body]
     parts = body.split()
-    return [' '.join(parts[index:index + words]) for index in range(0, len(parts), words)]
+    if len(parts) > 1:
+        return [' '.join(parts[index:index + words]) for index in range(0, len(parts), words)]
+    clusters = _grapheme_clusters(body)
+    chunk_size = max(5, words * 5)
+    if len(clusters) <= chunk_size:
+        return [body]
+    return [''.join(clusters[index:index + chunk_size]).strip()
+            for index in range(0, len(clusters), chunk_size)
+            if ''.join(clusters[index:index + chunk_size]).strip()]
 
 
 def caption_ass(segments: Iterable[dict[str, Any]], width: int, height: int,
@@ -273,30 +374,35 @@ def caption_ass(segments: Iterable[dict[str, Any]], width: int, height: int,
     PlayRes is the final frame, so ``\\pos`` and the font size are the same
     normalised numbers the preview uses — no per-platform recolouring.
     """
+    segment_list = list(segments)
     font_size = max(8, int(round(design.caption_size * height)))
     pos_x = int(round(design.caption_x * width))
     pos_y = int(round(design.caption_y * height))
     outline = max(1, int(round(height / 360)))
+    margin_x = max(24, int(round(width * 0.06)))
+    all_text = ' '.join(str(seg.get('text') or seg.get('translation') or '') for seg in segment_list)
+    font_name = 'Leelawadee UI' if _has_sea_script(all_text) else 'Arial'
+    max_chars = max(18, int((width * 0.90) / max(1.0, font_size * 0.45)))
 
     lines = [
         '[Script Info]',
         'ScriptType: v4.00+',
         f'PlayResX: {width}',
         f'PlayResY: {height}',
-        'WrapStyle: 2',
+        'WrapStyle: 0',
         'ScaledBorderAndShadow: yes',
         '',
         '[V4+ Styles]',
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, '
         'BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, '
         'BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-        f'Style: Default,Arial,{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,'
-        f'1,0,0,0,100,100,0,0,1,{outline},0,5,0,0,0,1',
+        f'Style: Default,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,'
+        f'1,0,0,0,100,100,0,0,1,{outline},0,5,{margin_x},{margin_x},0,1',
         '',
         '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
     ]
-    for segment in segments:
+    for segment in segment_list:
         text = segment.get('text') or segment.get('translation') or ''
         if not str(text).strip():
             continue
@@ -310,8 +416,10 @@ def caption_ass(segments: Iterable[dict[str, Any]], width: int, height: int,
         # preview uses (chunk index = elapsed / duration * chunk count).
         span = max(0.01, end - start) / len(chunks)
         for index, chunk in enumerate(chunks):
+            escaped = _ass_text(chunk)
+            wrapped = _wrap_ass_line(escaped, max_chars)
             lines.append(
                 f'Dialogue: 0,{_ass_time(start + index * span)},{_ass_time(start + (index + 1) * span)},'
-                f'Default,,0,0,0,,{{\\pos({pos_x},{pos_y})}}{_ass_text(chunk)}'
+                f'Default,,0,0,0,,{{\\pos({pos_x},{pos_y})}}{wrapped}'
             )
     return '\n'.join(lines) + '\n'
