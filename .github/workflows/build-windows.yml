@@ -51,14 +51,32 @@ jobs:
         shell: pwsh
         run: |
           choco install ffmpeg --no-progress -y
-          $ffmpegDir = Split-Path (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue).Source -Parent
-          if (-not $ffmpegDir) {
-            $found = Get-ChildItem "C:\ProgramData\chocolatey\lib\ffmpeg" -Recurse -Filter "ffmpeg.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($found) { $ffmpegDir = $found.DirectoryName }
+          # Never pick C:\ProgramData\chocolatey\bin\ffmpeg.exe — that is a ~392 KB
+          # Chocolatey shim that fails on any PC without Chocolatey installed.
+          $realFfmpeg = Get-ChildItem "C:\ProgramData\chocolatey\lib\ffmpeg" -Recurse -Filter "ffmpeg.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Length -gt 5MB } |
+            Select-Object -First 1
+          if (-not $realFfmpeg) {
+            throw "Real ffmpeg.exe (>5 MB) not found under C:\ProgramData\chocolatey\lib\ffmpeg"
           }
-          if (-not $ffmpegDir) { throw "ffmpeg.exe not found after Chocolatey install" }
-          Write-Output "FFmpeg dir: $ffmpegDir"
-          Add-Content -Path $env:GITHUB_PATH -Value $ffmpegDir
+          $ffmpegDir = $realFfmpeg.DirectoryName
+          $realFfprobe = Join-Path $ffmpegDir "ffprobe.exe"
+          if (-not (Test-Path $realFfprobe) -or (Get-Item $realFfprobe).Length -le 5MB) {
+            throw "Real ffprobe.exe (>5 MB) not found next to $($realFfmpeg.FullName)"
+          }
+          $stagedDir = Join-Path $PWD "tools\ffmpeg\bin"
+          New-Item -ItemType Directory -Path $stagedDir -Force | Out-Null
+          Copy-Item -Path $realFfmpeg.FullName -Destination (Join-Path $stagedDir "ffmpeg.exe") -Force
+          Copy-Item -Path $realFfprobe -Destination (Join-Path $stagedDir "ffprobe.exe") -Force
+          Get-ChildItem -Path $ffmpegDir -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination (Join-Path $stagedDir $_.Name) -Force
+          }
+          Write-Output ("Staged real FFmpeg: " + [math]::Round((Get-Item (Join-Path $stagedDir "ffmpeg.exe")).Length / 1MB, 1) + " MB, FFprobe: " + [math]::Round((Get-Item (Join-Path $stagedDir "ffprobe.exe")).Length / 1MB, 1) + " MB")
+          & (Join-Path $stagedDir "ffmpeg.exe") -version | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { throw "Staged ffmpeg.exe failed -version" }
+          & (Join-Path $stagedDir "ffprobe.exe") -version | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { throw "Staged ffprobe.exe failed -version" }
+          Add-Content -Path $env:GITHUB_PATH -Value $stagedDir
 
       - name: Install Node dependencies
         shell: pwsh
@@ -166,7 +184,25 @@ jobs:
           if (-not (Test-Path (Join-Path $testDir "binaries\dubvibe-backend-complete\dubvibe-backend-complete.exe"))) {
             throw "dubvibe-backend-complete.exe missing after install"
           }
-          Write-Output "SILENT_INSTALL_VERIFIED_OK"
+          $instFfmpeg = Join-Path $testDir "binaries\dubvibe-backend-complete\_internal\ffmpeg.exe"
+          $instFfprobe = Join-Path $testDir "binaries\dubvibe-backend-complete\_internal\ffprobe.exe"
+          foreach ($tool in @($instFfmpeg, $instFfprobe)) {
+            if (-not (Test-Path $tool)) { throw "Bundled tool missing after install: $tool" }
+            if ((Get-Item $tool).Length -le 5MB) {
+              throw "Bundled tool looks like a shim ($(Get-Item $tool | Select-Object -ExpandProperty Length) bytes): $tool"
+            }
+          }
+          # Generate and probe a real 1-second MP4 using ONLY the installed tools (no PATH dependency).
+          $sampleMp4 = Join-Path $env:TEMP "dubvibe-ci-probe-test.mp4"
+          Remove-Item -Force $sampleMp4 -ErrorAction SilentlyContinue
+          & $instFfmpeg -y -f lavfi -i color=c=black:s=160x90:d=1 -f lavfi -i anullsrc=r=44100:cl=stereo -t 1 -c:v libx264 -c:a aac $sampleMp4
+          if ($LASTEXITCODE -ne 0) { throw "Installed ffmpeg.exe failed to create test MP4 (exit $LASTEXITCODE)" }
+          $probeJson = & $instFfprobe -v error -show_entries format=duration:stream=width,height -of json $sampleMp4
+          if ($LASTEXITCODE -ne 0 -or -not ($probeJson -match '"width":\s*160')) {
+            throw "Installed ffprobe.exe failed to probe test MP4 (exit $LASTEXITCODE): $probeJson"
+          }
+          Remove-Item -Force $sampleMp4 -ErrorAction SilentlyContinue
+          Write-Output "SILENT_INSTALL_AND_FFMPEG_VERIFIED_OK"
           Remove-Item -Recurse -Force $testDir, $logFile -ErrorAction SilentlyContinue
 
       - name: Upload Windows Setup exe artifact

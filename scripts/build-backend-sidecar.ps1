@@ -1,4 +1,4 @@
-﻿param(
+param(
   [switch]$BundleBaseModel,
   [string]$PythonExe = ""
 )
@@ -27,6 +27,12 @@ $ffmpeg = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
 $ffprobe = Get-Command ffprobe.exe -ErrorAction SilentlyContinue
 if (-not $ffmpeg -or -not $ffprobe) {
   throw "FFmpeg and FFprobe must be installed and available on PATH (or tools\ffmpeg\bin) to build the desktop app."
+}
+foreach ($tool in @($ffmpeg, $ffprobe)) {
+  $item = Get-Item $tool.Source
+  if ($tool.Source -match '\\chocolatey\\bin\\' -or $item.Length -lt 1MB) {
+    throw "Refusing to bundle shim/stub binary ($($item.Length) bytes): $($tool.Source). Place the real ffmpeg.exe and ffprobe.exe in tools\ffmpeg\bin."
+  }
 }
 
 $binaryDir = Join-Path $projectRoot "src-tauri\target\sidecar-dist"
@@ -105,9 +111,13 @@ $arguments = @(
   "--collect-all", "keyring",
   "--collect-all", "playwright",
   "--add-binary", "$($ffmpeg.Source);.",
-  "--add-binary", "$($ffprobe.Source);.",
-  (Join-Path $projectRoot "backend\run_server.py")
+  "--add-binary", "$($ffprobe.Source);."
 )
+$ffmpegToolDir = Split-Path $ffmpeg.Source -Parent
+Get-ChildItem -Path $ffmpegToolDir -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+  $arguments += @("--add-binary", "$($_.FullName);.")
+}
+$arguments += (Join-Path $projectRoot "backend\run_server.py")
 
 & $python -m PyInstaller @arguments
 if ($LASTEXITCODE -ne 0) {
