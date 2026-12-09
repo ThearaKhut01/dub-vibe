@@ -94,6 +94,7 @@ def assign_speakers(media_path: str, segments: list[dict[str, Any]], ffmpeg: str
         window_len = int(window_sec * sample_rate)
         hop_len = int(hop_sec * sample_rate)
         window_centers: list[float] = []
+        window_spans: list[tuple[float, float]] = []
         window_vectors: list[np.ndarray] = []
         window_pitches: list[np.ndarray | None] = []
         window_voices: list[np.ndarray] = []
@@ -108,7 +109,10 @@ def assign_speakers(media_path: str, segments: list[dict[str, Any]], ffmpeg: str
             voiced = preprocess_wav(clip, source_sr=sample_rate)
             if len(voiced) < int(0.5 * sample_rate):
                 continue  # window is mostly silence
-            window_centers.append((pos + window_len / 2) / sample_rate)
+            w_start = pos / sample_rate
+            w_end = (pos + len(clip)) / sample_rate
+            window_spans.append((w_start, w_end))
+            window_centers.append((w_start + w_end) / 2.0)
             window_vectors.append(encoder.embed_utterance(voiced))
             window_pitches.append(_pitch_track(voiced, sample_rate))
             if gender_ready:
@@ -144,21 +148,30 @@ def assign_speakers(media_path: str, segments: list[dict[str, Any]], ffmpeg: str
                 cluster_voices.setdefault(best_cluster, []).append(window_voices[index])
             window_labels.append(cluster_names[best_cluster])
 
-        # Majority vote per Whisper segment over overlapping windows.
+        # Overlap-weighted majority vote per Whisper segment over overlapping windows.
         labels: list[str] = []
         for segment in segments:
             start = float(segment.get('start') or 0)
             end = float(segment.get('end') or start)
-            votes: list[str] = []
-            for center, label in zip(window_centers, window_labels):
-                if start - hop_sec <= center <= end + hop_sec:
-                    votes.append(label)
-            if votes:
-                labels.append(max(set(votes), key=votes.count))
-            elif window_labels:
-                labels.append(window_labels[0])
+            scores: dict[str, float] = {}
+            for (w_start, w_end), label in zip(window_spans, window_labels):
+                overlap = min(end, w_end) - max(start, w_start)
+                if overlap > 0.0:
+                    scores[label] = scores.get(label, 0.0) + overlap
+            if scores:
+                # Deterministic tie-break by cluster appearance order (never unordered set()).
+                labels.append(max(scores.items(), key=lambda item: (item[1], -cluster_names.index(item[0])))[0])
             else:
-                labels.append('Speaker 1')
+                votes = [
+                    label for center, label in zip(window_centers, window_labels)
+                    if start - hop_sec <= center <= end + hop_sec
+                ]
+                if votes:
+                    labels.append(max(dict.fromkeys(votes), key=votes.count))
+                elif window_labels:
+                    labels.append(window_labels[0])
+                else:
+                    labels.append('Speaker 1')
         # Renumber by first appearance so speakers are Speaker 1, 2, ... in
         # dialogue order (transitional windows may leave gaps in the raw IDs).
         order: list[str] = []
