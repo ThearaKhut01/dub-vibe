@@ -14,6 +14,7 @@ what the Live tab draws.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
 import threading
 import time
@@ -39,7 +40,7 @@ RESPONSE_SELECTORS = (
     'message-content',
     '.model-response-text',
 )
-POLL_INTERVAL_MS = 700
+POLL_INTERVAL_MS = 450
 # Gemini assigns the conversation id and saves the chat right after an answer.
 # Closing the tab the instant the text stops growing loses that round trip (the
 # chat then never shows up in Gemini's history), so give it a moment first.
@@ -66,9 +67,11 @@ def _language_label(language: str) -> str:
     """'zh' -> 'Chinese': a name the model understands instead of a bare code."""
     code = str(language or '').strip().lower()
     return _LANGUAGE_NAMES.get(code, str(language or '').strip())
-# Gemini web answers a numbered list reliably up to about this many lines; more
-# than that and it starts merging or skipping entries.
-BATCH_SIZE = 20
+# Gemini web answers a numbered/SRT list reliably up to ~30 lines per turn;
+# reusing the same chat across up to MAX_TURNS_PER_CHAT batches keeps character
+# names consistent and avoids launching Chrome / creating a new chat every batch.
+BATCH_SIZE = 30
+MAX_TURNS_PER_CHAT = 6
 # When a batch answer skips lines (or drifts to Thai/Chinese), retrying the same
 # large group can skip them again. Small groups are far more reliable.
 RETRY_BATCH_SIZE = 5
@@ -320,66 +323,78 @@ def translate_lines(
     glossary: str = '',
     cues: list[tuple[float, float]] | None = None,
     context: list[str] | None = None,
+    automator: Any | None = None,
 ) -> list[str | None]:
-    """Translate subtitle lines through the selected profile, one message per batch.
+    """Translate subtitle lines through the selected profile, reusing one chat session.
 
-    A line the answer skipped, or answered in the wrong language, is retried in
-    one message with the rest of the bad lines (split into small groups when the
-    group is large); if it is still missing the entry stays ``None`` so the caller
-    can report it instead of dubbing it.
+    Opens one browser session and keeps subsequent batches and retries in the
+    same Gemini conversation (rotating to a fresh chat only after
+    ``MAX_TURNS_PER_CHAT`` turns so context never bloats). A line the answer
+    skipped, or answered in the wrong language, is retried in one message with
+    the rest of the bad lines (split into small groups when large); if it is
+    still missing the entry stays ``None`` so the caller can report it instead
+    of dubbing it.
     """
-    automator = GeminiWebAutomator()
-    results: list[str | None] = []
-    for start in range(0, len(lines), BATCH_SIZE):
-        batch = lines[start:start + BATCH_SIZE]
-        batch_cues = cues[start:start + BATCH_SIZE] if cues else None
-        prompt = build_batch_prompt(batch, target_language, source_language, glossary,
-                                    cues=batch_cues, context=context)
-        answer = automator.ask(prompt, timeout_s=timeout_s, lines=len(batch))
-        if not answer.get('success'):
-            raise GeminiWebError(str(answer.get('message') or 'Gemini web did not answer.'), answer.get('status', 'error'))
-        parsed = parse_numbered_answer(answer.get('reply', ''), len(batch))
-        invalid = [
-            index for index, item in enumerate(parsed)
-            if not _answer_is_translation(item, batch[index], target_language)
-        ]
-        # A wrong-language answer is not a translation: drop it before the retry,
-        # otherwise it would survive whenever the retry also fails.
-        for index in invalid:
-            parsed[index] = None
-        if invalid:
-            # Re-ask for whatever the answer skipped or wrote in the wrong
-            # language. One message for a handful of lines; a large group is
-            # split into small groups, because the same size that failed once
-            # tends to fail again. Still a few chats, never one per line.
-            if len(invalid) <= RETRY_BATCH_SIZE * 2:
-                groups = [invalid]
-            else:
-                groups = [
-                    invalid[position:position + RETRY_BATCH_SIZE]
-                    for position in range(0, len(invalid), RETRY_BATCH_SIZE)
-                ]
-            for group in groups:
-                _retry_indices(
-                    automator, parsed, batch, group, target_language, source_language,
-                    glossary, batch_cues, timeout_s,
+    owns_session = automator is None
+    active_automator = automator if automator is not None else GeminiWebAutomator()
+
+    def _run() -> list[str | None]:
+        results: list[str | None] = []
+        for start in range(0, len(lines), BATCH_SIZE):
+            batch = lines[start:start + BATCH_SIZE]
+            batch_cues = cues[start:start + BATCH_SIZE] if cues else None
+            batch_context = context if start == 0 else None
+            prompt = build_batch_prompt(batch, target_language, source_language, glossary,
+                                        cues=batch_cues, context=batch_context)
+            answer = active_automator.ask(prompt, timeout_s=timeout_s, lines=len(batch))
+            if not answer.get('success'):
+                raise GeminiWebError(str(answer.get('message') or 'Gemini web did not answer.'), answer.get('status', 'error'))
+            parsed = parse_numbered_answer(answer.get('reply', ''), len(batch))
+            invalid = [
+                index for index, item in enumerate(parsed)
+                if not _answer_is_translation(item, batch[index], target_language)
+            ]
+            # A wrong-language answer is not a translation: drop it before the retry,
+            # otherwise it would survive whenever the retry also fails.
+            for index in invalid:
+                parsed[index] = None
+            if invalid:
+                # Re-ask for whatever the answer skipped or wrote in the wrong
+                # language in the same conversation. One message for a handful of
+                # lines; a large group is split into small groups.
+                if len(invalid) <= RETRY_BATCH_SIZE * 2:
+                    groups = [invalid]
+                else:
+                    groups = [
+                        invalid[position:position + RETRY_BATCH_SIZE]
+                        for position in range(0, len(invalid), RETRY_BATCH_SIZE)
+                    ]
+                for group in groups:
+                    _retry_indices(
+                        active_automator, parsed, batch, group, target_language, source_language,
+                        glossary, batch_cues, timeout_s,
+                    )
+            # Last resort, capped: a single line at a time for at most three lines.
+            leftovers = [
+                index for index, item in enumerate(parsed)
+                if not _answer_is_translation(item, batch[index], target_language)
+            ][:3]
+            for index in leftovers:
+                single = active_automator.ask(
+                    build_translation_prompt(batch[index], target_language, source_language),
+                    timeout_s=timeout_s,
                 )
-        # Last resort, capped: a single line at a time for at most three lines.
-        leftovers = [
-            index for index, item in enumerate(parsed)
-            if not _answer_is_translation(item, batch[index], target_language)
-        ][:3]
-        for index in leftovers:
-            single = automator.ask(
-                build_translation_prompt(batch[index], target_language, source_language),
-                timeout_s=timeout_s,
-            )
-            if single.get('success'):
-                candidate = str(single.get('reply') or '').strip().strip('"“”') or None
-                if _answer_is_translation(candidate, batch[index], target_language):
-                    parsed[index] = candidate
-        results.extend(parsed)
-    return results
+                if single.get('success'):
+                    candidate = str(single.get('reply') or '').strip().strip('"“”') or None
+                    if _answer_is_translation(candidate, batch[index], target_language):
+                        parsed[index] = candidate
+            results.extend(parsed)
+        return results
+
+    if owns_session and hasattr(active_automator, 'conversation'):
+        with active_automator.conversation():
+            return _run()
+    return _run()
 
 
 def build_translation_prompt(text: str, target_language: str = 'Khmer', source_language: str = '') -> str:
@@ -409,14 +424,54 @@ class GeminiWebError(RuntimeError):
 
 
 class GeminiWebAutomator:
-    """One-shot prompts in the selected profile.
+    """Drive Gemini web in the selected Chrome profile.
 
-    Each call opens the profile, sends the prompt, reads the answer and closes
-    the browser, because Playwright's sync API is tied to the calling thread.
+    Use ``with automator.conversation():`` to keep one browser session and one
+    Gemini chat open across an entire translation run (rotating cleanly to a
+    fresh chat every ``MAX_TURNS_PER_CHAT`` turns). Calling ``ask()`` outside a
+    conversation context keeps the single-prompt open/ask/close behaviour.
     """
 
     def __init__(self, manager: chrome_profiles.ChromeProfileManager | None = None) -> None:
         self.manager = manager or chrome_profiles.manager()
+        self._active_session: Any | None = None
+        self._active_page: Any | None = None
+        self._chat_turns: int = 0
+        self._max_turns_per_chat: int = MAX_TURNS_PER_CHAT
+
+    @contextmanager
+    def conversation(self, max_turns_per_chat: int = MAX_TURNS_PER_CHAT):
+        """Keep one Chrome profile session and Gemini chat open across multiple asks."""
+        if self._active_session is not None:
+            # Already inside an open conversation on this automator.
+            yield self
+            return
+        if not chrome_profiles.playwright_available():
+            raise GeminiWebError(chrome_profiles.MISSING_PLAYWRIGHT_MESSAGE, 'error')
+        with _ASK_LOCK:
+            try:
+                with self.manager.launch_selected_profile() as session:
+                    page = session.page
+                    state, message, _url_val = chrome_profiles.gemini_state(page)
+                    if state != 'ready':
+                        raise GeminiWebError(message, state)
+                    self._active_session = session
+                    self._active_page = page
+                    self._chat_turns = 0
+                    self._max_turns_per_chat = max(1, int(max_turns_per_chat))
+                    try:
+                        yield self
+                    finally:
+                        if self._chat_turns > 0:
+                            try:
+                                _wait_for_conversation(page)
+                            except Exception:
+                                pass
+                        self._active_session = None
+                        self._active_page = None
+                        self._chat_turns = 0
+            except chrome_profiles.ChromeProfileError as error:
+                raise GeminiWebError(str(error), error.status) from error
 
     def status(self) -> dict[str, Any]:
         """Selected profile + whether the browser path can run at all."""
@@ -457,9 +512,80 @@ class GeminiWebAutomator:
         return result
 
     def _ask_in_profile(self, text: str, timeout_s: float) -> dict[str, Any]:
+        if self._active_session is not None and self._active_page is not None:
+            return self._ask_in_open_session(self._active_session, self._active_page, text, timeout_s)
         # One browser session at a time: launching another closes this one's page.
         with _ASK_LOCK:
             return self._ask_locked(text, timeout_s)
+
+    def _ask_in_open_session(self, session: Any, page: Any, text: str, timeout_s: float) -> dict[str, Any]:
+        if self._chat_turns >= self._max_turns_per_chat:
+            # Rotate cleanly to a fresh chat only after several batches so the
+            # conversation stays sharp without flooding the user's sidebar.
+            try:
+                _wait_for_conversation(page)
+            except Exception:
+                pass
+            state, message, url = chrome_profiles.gemini_state(page)
+            if state != 'ready':
+                return {
+                    'success': False,
+                    'status': state,
+                    'message': message,
+                    'url': url,
+                    'profile_id': session.profile['id'],
+                }
+            self._chat_turns = 0
+        result = self._send_and_read(session, page, text, timeout_s, wait_for_save=False)
+        if result.get('success'):
+            self._chat_turns += 1
+        return result
+
+    def _send_and_read(self, session: Any, page: Any, text: str, timeout_s: float, *,
+                       wait_for_save: bool) -> dict[str, Any]:
+        before = _response_count(page)
+        try:
+            _submit(page, text)
+            reply = _read_answer(page, before, timeout_s)
+        except GeminiWebError as error:
+            # A page we cannot drive is a result for the panel, not a crash.
+            return {
+                'success': False,
+                'status': error.status,
+                'message': str(error),
+                'url': _url(page),
+                'profile_id': session.profile['id'],
+            }
+        except Exception as error:
+            return {
+                'success': False,
+                'status': 'error',
+                'message': f'Reading Gemini\'s answer failed: {str(error).splitlines()[0][:300]}',
+                'url': _url(page),
+                'profile_id': session.profile['id'],
+            }
+        if not reply:
+            return {
+                'success': False,
+                'status': 'error',
+                'message': (
+                    'Gemini accepted the prompt but no answer appeared in time. '
+                    'The page layout may have changed, or the account hit its limit.'
+                ),
+                'url': _url(page),
+                'profile_id': session.profile['id'],
+            }
+        if wait_for_save:
+            # Keep the tab alive until Gemini has committed the chat.
+            _wait_for_conversation(page)
+        return {
+            'success': True,
+            'status': 'ready',
+            'reply': reply,
+            'url': _url(page),
+            'profile_id': session.profile['id'],
+            'via': session.via,
+        }
 
     def _ask_locked(self, text: str, timeout_s: float) -> dict[str, Any]:
         try:
@@ -474,48 +600,7 @@ class GeminiWebAutomator:
                         'url': url,
                         'profile_id': session.profile['id'],
                     }
-                before = _response_count(page)
-                try:
-                    _submit(page, text)
-                    reply = _read_answer(page, before, timeout_s)
-                except GeminiWebError as error:
-                    # A page we cannot drive is a result for the panel, not a crash.
-                    return {
-                        'success': False,
-                        'status': error.status,
-                        'message': str(error),
-                        'url': _url(page),
-                        'profile_id': session.profile['id'],
-                    }
-                except Exception as error:
-                    return {
-                        'success': False,
-                        'status': 'error',
-                        'message': f'Reading Gemini\'s answer failed: {str(error).splitlines()[0][:300]}',
-                        'url': _url(page),
-                        'profile_id': session.profile['id'],
-                    }
-                if not reply:
-                    return {
-                        'success': False,
-                        'status': 'error',
-                        'message': (
-                            'Gemini accepted the prompt but no answer appeared in time. '
-                            'The page layout may have changed, or the account hit its limit.'
-                        ),
-                        'url': _url(page),
-                        'profile_id': session.profile['id'],
-                    }
-                # Keep the tab alive until Gemini has committed the chat.
-                _wait_for_conversation(page)
-                return {
-                    'success': True,
-                    'status': 'ready',
-                    'reply': reply,
-                    'url': _url(page),
-                    'profile_id': session.profile['id'],
-                    'via': session.via,
-                }
+                return self._send_and_read(session, page, text, timeout_s, wait_for_save=True)
         except chrome_profiles.ChromeProfileError as error:
             return {'success': False, 'status': error.status, 'message': str(error)}
 

@@ -3348,7 +3348,7 @@ function App() {
                     <>
                       Keys are stored in Windows Credential Manager — never in the browser. Gemini and OpenAI keys enable
                       <span className="text-slate-300"> dubbing (TTS)</span> and
-                      <span className="text-slate-300"> translation</span> (batched, up to 40 lines per request, using the
+                      <span className="text-slate-300"> translation</span> (batched, up to 60 lines per request, using the
                       selected Gemini model); the CodeCraft key adds
                       <span className="text-slate-300"> free-tier translation</span>, and a custom endpoint adds
                       <span className="text-slate-300"> your own OpenAI-compatible API</span>.

@@ -3053,22 +3053,29 @@ def _translation_tone(emotion: str | None) -> str:
 def _translation_batch_workers(translator: Any, total_batches: int) -> int:
     """How many batches may run at once for this engine.
 
-    A browser or a local model serves one request at a time. A second batch
-    would close the first one's page (or fight for the model), that batch would
-    fail, and the run would fall back to one request per line — which on the
-    Gemini web path means one new chat per subtitle line. Paid keyed endpoints
-    can overlap two batches safely, so they keep the old parallelism.
+    A browser, Google Translate, or a local model serves one request at a time.
+    Paid keyed endpoints scale up with the number of healthy API keys stored
+    (2 workers for 1 key, 4 for 2 keys, up to 6 for 3+ keys) while round-robin
+    spreads batches across keys.
     """
     if total_batches <= 1:
         return 1
-    limit = 2
+    first = getattr(translator, 'first_engine', lambda: None)()
+    if first in ('google', 'nllb', 'qwen', *BROWSER_TRANSLATION_ENGINES):
+        return 1
+    key_limit = 2
+    if first in ('gemini', 'openai', 'codecraft', 'custom'):
+        healthy = api_keys.healthy_key_count(first)
+        key_limit = min(6, max(2, healthy * 2))
+    limit = key_limit
     if hasattr(translator, 'max_parallel_lines'):
         try:
-            limit = min(limit, max(1, int(translator.max_parallel_lines())))
+            parallel = max(1, int(translator.max_parallel_lines()))
+            if parallel <= 1:
+                return 1
+            limit = min(limit, max(parallel, key_limit))
         except Exception:
             limit = 1
-    elif getattr(translator, 'first_engine', lambda: None)() in ('google', 'nllb', 'qwen'):
-        limit = 1
     return max(1, min(limit, total_batches))
 
 
@@ -3247,7 +3254,19 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
             return
 
         positions = {id(segment): index for index, segment in enumerate(segments)}
-        batches = split_translation_batches(ordered)
+        engine_name = getattr(translator, 'first_engine', lambda: None)()
+        if engine_name in BROWSER_TRANSLATION_ENGINES:
+            from backend.app import gemini_web
+            batches = split_translation_batches(ordered, max_lines=gemini_web.BATCH_SIZE, max_chars=4500)
+        elif engine_name == 'google':
+            from backend.app.providers import GoogleTranslateProvider
+            batches = split_translation_batches(
+                ordered,
+                max_lines=GoogleTranslateProvider.GOOGLE_BATCH_MAX_LINES,
+                max_chars=GoogleTranslateProvider.GOOGLE_BATCH_MAX_CHARS,
+            )
+        else:
+            batches = split_translation_batches(ordered)
 
         def context_for(batch: list[str]) -> list[str]:
             first = remaining[batch[0]][0]
@@ -3274,24 +3293,82 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
             )
             return batch, result, local
 
+        def record_batch_result(batch: list[str], result: list[str | None], local: dict[str, int],
+                                completed: int, total_batches: int) -> None:
+            nonlocal translated_count
+            usage['batches'] += 1
+            usage['lines'] += len(batch)
+            for field in ('requests', 'retries', 'prompt_tokens', 'candidates_tokens', 'thoughts_tokens'):
+                usage[field] += int(local.get(field, 0))
+            for text, value in zip(batch, result):
+                if not value:
+                    continue
+                members = remaining.pop(text, [])
+                for member in members:
+                    member['translation'] = value
+                translated_count += len(members)
+                translation_memory.remember(
+                    text, value, source_language, payload.target_language,
+                    model_hint, glossary, provider=active_engine or '',
+                )
+            asyncio.run_coroutine_threadsafe(
+                emit_progress(
+                    payload.project_id, 'Translating',
+                    52 + int(28 * (already_done + translated_count) / total),
+                    f'Translated batch {completed} of {total_batches}.',
+                ),
+                loop,
+            )
+
         total_batches = len(batches)
-        # One browser or one local model serves one batch at a time; paid keyed
-        # endpoints can overlap two. See _translation_batch_workers.
         batch_workers = _translation_batch_workers(translator, total_batches)
-        with ThreadPoolExecutor(max_workers=batch_workers) as pool:
-            futures = [pool.submit(run_batch, batch) for batch in batches]
-            for completed, future in enumerate(as_completed(futures), start=1):
+        from contextlib import nullcontext
+        session_cm = translator.session_context() if hasattr(translator, 'session_context') else nullcontext()
+        with session_cm:
+            if batch_workers <= 1:
+                # Run directly on this thread so thread-affine browser sessions
+                # (Playwright sync API) reuse one Chrome tab and one chat safely.
+                for completed, batch in enumerate(batches, start=1):
+                    try:
+                        b, result, local = run_batch(batch)
+                    except Exception as error:
+                        if first_error is None:
+                            first_error = error
+                        continue
+                    record_batch_result(b, result, local, completed, total_batches)
+            else:
+                with ThreadPoolExecutor(max_workers=batch_workers) as pool:
+                    futures = [pool.submit(run_batch, batch) for batch in batches]
+                    for completed, future in enumerate(as_completed(futures), start=1):
+                        try:
+                            b, result, local = future.result()
+                        except Exception as error:
+                            if first_error is None:
+                                first_error = error
+                            continue
+                        record_batch_result(b, result, local, completed, total_batches)
+
+        # 2) Lines a batch could not fill.
+        # Browser engines already retried inside the same chat; do not flood with
+        # single-line calls. For API engines, re-batch larger leftover sets in
+        # compact groups of 8 before falling back to 1-by-1 for stubborn lines.
+        if engine_name in BROWSER_TRANSLATION_ENGINES:
+            if remaining and first_error is None:
+                first_error = RuntimeError('the browser did not answer every line in this run')
+            return
+
+        leftovers = [item for item in ordered if item in remaining]
+        if len(leftovers) >= 3:
+            for small_batch in split_translation_batches(leftovers, max_lines=8, max_chars=1500):
                 try:
-                    batch, result, local = future.result()
+                    b, result, local = run_batch(small_batch)
                 except Exception as error:
                     if first_error is None:
                         first_error = error
                     continue
-                usage['batches'] += 1
-                usage['lines'] += len(batch)
                 for field in ('requests', 'retries', 'prompt_tokens', 'candidates_tokens', 'thoughts_tokens'):
                     usage[field] += int(local.get(field, 0))
-                for text, value in zip(batch, result):
+                for text, value in zip(b, result):
                     if not value:
                         continue
                     members = remaining.pop(text, [])
@@ -3302,25 +3379,7 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
                         text, value, source_language, payload.target_language,
                         model_hint, glossary, provider=active_engine or '',
                     )
-                asyncio.run_coroutine_threadsafe(
-                    emit_progress(
-                        payload.project_id, 'Translating',
-                        52 + int(28 * (already_done + translated_count) / total),
-                        f'Translated batch {completed} of {total_batches}.',
-                    ),
-                    loop,
-                )
 
-        # 2) Lines a batch could not fill: the old one-line request, for those only.
-        # A browser engine opens a new chat for every request, so retrying the
-        # leftovers line by line would flood the account with chats (and each
-        # chat costs a full answer). The batch already gave every line its
-        # retry; the run reports what is left and the next press of Translate
-        # resumes it as a batch.
-        if translator.first_engine() in BROWSER_TRANSLATION_ENGINES:
-            if remaining and first_error is None:
-                first_error = RuntimeError('the browser did not answer every line in this run')
-            return
         for text in [item for item in ordered if item in remaining]:
             try:
                 value = translator.translate(text, payload.target_language, source_language)
@@ -3364,33 +3423,46 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
         )
 
     if payload.openai_review and api_keys.has_key('openai'):
-        # Optional quality pass: OpenAI reviews the local translations line by
-        # line. Failures keep the local translation — never the reverse.
+        # Optional quality pass: batched OpenAI review (40 lines per call instead
+        # of 1 per line). Failures keep the existing translation cleanly.
         await emit_progress(payload.project_id, 'Translating', 82, 'Reviewing translations with OpenAI...')
         from backend.app.online_providers import openai_chat
+        from backend.app.providers import parse_batch_reply
 
+        review_targets = [segment for segment in segments if str(segment.get('translation') or '').strip()]
         reviewed = 0
-        for segment in segments:
-            translation = segment.get('translation')
-            if not translation:
-                continue
+        review_batch_size = 40
+        for start_idx in range(0, len(review_targets), review_batch_size):
+            batch_segs = review_targets[start_idx:start_idx + review_batch_size]
+            body_lines = [
+                f'{i}|Original: {seg["text"]} => Translation: {seg["translation"]}'
+                for i, seg in enumerate(batch_segs, start=1)
+            ]
+            review_messages = [
+                {'role': 'system', 'content': (
+                    f'You review movie-dub subtitles translated to {payload.target_language}. '
+                    'Improve naturalness, character tone, and grammar while keeping the meaning '
+                    'and a subtitle-friendly length. Output ONLY "ID|improved_translation" lines '
+                    'in the exact same ID order, one per input line, no notes.'
+                )},
+                {'role': 'user', 'content': '\n'.join(body_lines)},
+            ]
             try:
-                review_messages = [
-                    {'role': 'system', 'content': (
-                        f'You review movie-dub subtitles translated to {payload.target_language}. '
-                        'Improve naturalness, character tone, and grammar while keeping the meaning '
-                        'and a subtitle-friendly length. Respond ONLY with the improved translation.'
-                    )},
-                    {'role': 'user', 'content': f'Original: {segment["text"]}' + chr(10) + f'Translation: {translation}'},
-                ]
-                improved = (await run_in_threadpool(
+                raw_reply = await run_in_threadpool(
                     lambda msgs=review_messages: api_keys.call_with_fallback(
-                        'openai', lambda k: openai_chat(k, msgs),
+                        'openai', lambda k: openai_chat(k, msgs), rotate=True,
                     ),
-                )).strip()
-                if improved and improved != translation:
-                    segment['translation'] = improved
-                    reviewed += 1
+                )
+                parsed_review = parse_batch_reply(raw_reply, set(range(1, len(batch_segs) + 1)))
+                for i, seg in enumerate(batch_segs, start=1):
+                    improved = str(parsed_review.get(i) or '').strip()
+                    if (
+                        improved
+                        and improved != seg.get('translation')
+                        and _translation_ok(str(seg.get('text') or ''), improved, source_language, payload.target_language)
+                    ):
+                        seg['translation'] = improved
+                        reviewed += 1
             except Exception:
                 continue
         persist_project(payload.project_id)

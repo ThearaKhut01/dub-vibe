@@ -33,6 +33,8 @@ _T = TypeVar('_T')
 _cooldown_until: dict[tuple[str, str], float] = {}
 # Last key that answered successfully for a provider — tried first while healthy.
 _preferred_key: dict[str, str] = {}
+# Round-robin cursor per provider for load-balanced multi-key calls.
+_rr_cursor: dict[str, int] = {}
 
 _COOLDOWN_AUTH_SECONDS = 300.0
 _COOLDOWN_QUOTA_SECONDS = 300.0
@@ -276,19 +278,40 @@ def mark_failure(provider: str, key: str, error: BaseException | str) -> None:
 
 
 def reset_runtime_state(provider: str | None = None) -> None:
-    """Clear runtime cooldowns and preferred-key memory (used by tests and manual resets)."""
+    """Clear runtime cooldowns, preferred-key memory, and round-robin cursors."""
     with _LOCK:
         if provider is None:
             _cooldown_until.clear()
             _preferred_key.clear()
+            _rr_cursor.clear()
             return
         for pair in [k for k in _cooldown_until if k[0] == provider]:
             _cooldown_until.pop(pair, None)
         _preferred_key.pop(provider, None)
+        _rr_cursor.pop(provider, None)
 
 
-def ordered_keys(provider: str) -> list[str]:
-    """All stored keys for `provider`, ordered best-first: preferred ready key -> other ready keys -> cooling-down keys."""
+def healthy_key_count(provider: str) -> int:
+    """Count stored keys for `provider` that are not currently cooling down."""
+    if provider not in PROVIDERS:
+        return 0
+    if get_key is not _default_get_key:
+        return 1 if get_key(provider) else 0
+    with _LOCK:
+        now = time.monotonic()
+        return sum(
+            1 for _kid, secret in _read_entries_locked(provider)
+            if _cooldown_until.get((provider, secret), 0.0) <= now
+        )
+
+
+def ordered_keys(provider: str, *, rotate: bool = False) -> list[str]:
+    """All stored keys for `provider`, ordered best-first.
+
+    When ``rotate=True`` and multiple healthy keys exist, advances a per-provider
+    round-robin cursor so concurrent batches spread load evenly across keys
+    instead of hammering key #1 until it hits 429.
+    """
     if provider not in PROVIDERS:
         return []
     # Respect tests that monkeypatch `api_keys.get_key` directly.
@@ -310,7 +333,11 @@ def ordered_keys(provider: str) -> list[str]:
                 cooling.append((until, secret))
             else:
                 ready.append(secret)
-        if preferred and preferred in ready:
+        if rotate and len(ready) >= 2:
+            offset = _rr_cursor.get(provider, 0) % len(ready)
+            _rr_cursor[provider] = (offset + 1) % len(ready)
+            ready = ready[offset:] + ready[:offset]
+        elif preferred and preferred in ready:
             ready.remove(preferred)
             ready.insert(0, preferred)
         cooling.sort(key=lambda item: item[0])
@@ -340,9 +367,10 @@ def call_with_fallback(
     *,
     allow_empty: bool = False,
     missing_message: str | None = None,
+    rotate: bool = False,
 ) -> _T:
     """Run `fn(key)` across every stored key for `provider`, falling back on failure."""
-    keys = ordered_keys(provider)
+    keys = ordered_keys(provider, rotate=rotate)
     if not keys:
         if allow_empty:
             return fn('')
@@ -376,9 +404,10 @@ async def call_with_fallback_async(
     allow_empty: bool = False,
     missing_message: str | None = None,
     should_abort: Callable[[BaseException], bool] | None = None,
+    rotate: bool = False,
 ) -> _T:
     """Async version of `call_with_fallback` for TTS and async endpoints."""
-    keys = ordered_keys(provider)
+    keys = ordered_keys(provider, rotate=rotate)
     if not keys:
         if allow_empty:
             return await fn('')

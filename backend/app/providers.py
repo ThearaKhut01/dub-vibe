@@ -14,6 +14,7 @@ import unicodedata
 import wave
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from urllib.error import HTTPError
@@ -809,6 +810,82 @@ class GoogleTranslateProvider(TranslationProvider):
             f'Google Translate failed after {self.max_attempts} attempts: {last_error}'
         ) from last_error
 
+    GOOGLE_BATCH_MAX_LINES = 15
+    GOOGLE_BATCH_MAX_CHARS = 1200
+
+    def supports_batch(self) -> bool:
+        return True
+
+    def translate_batch(
+        self,
+        lines: list[str],
+        context: list[str] | None = None,
+        glossary: str = '',
+        *,
+        source_language: str = 'auto',
+        target_language: str = 'Khmer',
+        tone: str = 'natural and consistent',
+        usage: dict[str, int] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> list[str | None]:
+        """Translate lines in ~15-line newline-joined groups to cut requests by ~10-15x.
+
+        Falls back to per-line translation only if Google merges/splits newlines
+        so line alignment is never silently shifted.
+        """
+        if not lines:
+            return []
+        results: list[str | None] = [None] * len(lines)
+        chunks = split_translation_batches(
+            list(lines),
+            max_lines=self.GOOGLE_BATCH_MAX_LINES,
+            max_chars=self.GOOGLE_BATCH_MAX_CHARS,
+        )
+        cursor = 0
+        for chunk in chunks:
+            size = len(chunk)
+            sanitized = [' '.join(str(item or '').splitlines()).strip() for item in chunk]
+            if size == 1:
+                try:
+                    results[cursor] = self.translate(sanitized[0], target_language, source_language)
+                    if usage is not None:
+                        usage['requests'] = int(usage.get('requests', 0)) + 1
+                except Exception:
+                    if self._cooldown_remaining() > 0:
+                        raise
+                cursor += 1
+                continue
+
+            joined = '\n'.join(sanitized)
+            batch_ok = False
+            try:
+                raw = self.translate(joined, target_language, source_language)
+                if usage is not None:
+                    usage['requests'] = int(usage.get('requests', 0)) + 1
+                parts = [part.strip() for part in str(raw or '').splitlines()]
+                if len(parts) == size and all(
+                    part and _translation_script_ok(part, src, source_language, target_language)
+                    for part, src in zip(parts, sanitized)
+                ):
+                    for offset, part in enumerate(parts):
+                        results[cursor + offset] = part
+                    batch_ok = True
+            except Exception:
+                if self._cooldown_remaining() > 0:
+                    raise
+
+            if not batch_ok:
+                for offset, src in enumerate(sanitized):
+                    try:
+                        results[cursor + offset] = self.translate(src, target_language, source_language)
+                        if usage is not None:
+                            usage['requests'] = int(usage.get('requests', 0)) + 1
+                    except Exception:
+                        if self._cooldown_remaining() > 0:
+                            raise
+            cursor += size
+        return results
+
 
 # ---------------------------------------------------------------------------
 # Batch translation: one request for a group of subtitle lines
@@ -819,14 +896,17 @@ class GoogleTranslateProvider(TranslationProvider):
 # video the system prompt alone was sent 300 times. Lines are now grouped into
 # requests that are bounded by BOTH a line count and a character budget, so a
 # batch never turns into a huge single completion either.
-TRANSLATION_BATCH_MAX_LINES = 40
-TRANSLATION_BATCH_MAX_CHARS = 3000
+TRANSLATION_BATCH_MAX_LINES = 60
+TRANSLATION_BATCH_MAX_CHARS = 5000
 TRANSLATION_CONTEXT_LINES = 3
 TRANSLATION_BATCH_RETRIES = 2
 TRANSLATION_OUTPUT_TOKEN_CAP = 8192
 
-# "1|text" (the id is batch-local, 1-based) — tolerant of the spacing models add.
-_BATCH_LINE = re.compile(r'^\s*(\d+)\s*\|\s?(.*)$')
+# "1|text" (the id is batch-local, 1-based) — tolerant of spacing and bolding.
+_BATCH_LINE = re.compile(r'^\s*(?:\*{1,2})?\[?(\d+)\]?(?:\*{1,2})?\s*\|\s*(?:\*{1,2})?\s?(.*)$')
+# Fallback numbered formats ("1. text", "1) text", "1: text", "[1] text") so
+# valid model replies are not thrown away into costly retries + 1-by-1 calls.
+_BATCH_LINE_ALT = re.compile(r'^\s*(?:\*{1,2})?(?:\[(\d+)\]|(\d+))(?:\*{1,2})?\s*(?:[.):\-–]\s+|\s+)(.+)$')
 
 _TRANSLATION_SYSTEM_TEMPLATE = (
     'You are a professional dubbing translator. Translate subtitle lines into '
@@ -948,25 +1028,41 @@ def split_translation_batches(
     return batches
 
 
-def parse_batch_reply(raw: str, expected_ids: list[int] | None = None) -> dict[int, str]:
+def parse_batch_reply(raw: str, expected_ids: list[int] | set[int] | None = None) -> dict[int, str]:
     """``ID|translation`` lines from a model answer, keyed by ID.
 
-    Tolerant of markdown fences, blank lines and prose the model adds around the
-    answer: only lines that start with an id and a pipe are kept. Duplicate ids
-    keep the last answer (reasoning models sometimes restate a line).
+    Tolerant of markdown fences, blank lines, prose around the answer, and
+    common numbered formats (``1. text``, ``1) text``, ``1: text``, ``[1] text``)
+    when a model omits the pipe separator. Duplicate ids keep the last answer
+    (reasoning models sometimes restate a line).
     """
     text = _strip_reasoning(raw)
     text = re.sub(r'```[a-zA-Z]*', '', text)
     parsed: dict[int, str] = {}
+    alt_parsed: dict[int, str] = {}
     for line in text.splitlines():
-        match = _BATCH_LINE.match(line.strip())
-        if not match:
+        stripped = line.strip()
+        if not stripped:
             continue
-        identifier = int(match.group(1))
-        if expected_ids is not None and identifier not in expected_ids:
+        match = _BATCH_LINE.match(stripped)
+        if match:
+            identifier = int(match.group(1))
+            if expected_ids is not None and identifier not in expected_ids:
+                continue
+            value = match.group(2).strip()
+            if value:
+                parsed[identifier] = value
             continue
-        value = match.group(2).strip()
-        if value:
+        alt = _BATCH_LINE_ALT.match(stripped)
+        if alt:
+            identifier = int(alt.group(1) or alt.group(2))
+            if expected_ids is not None and identifier not in expected_ids:
+                continue
+            value = alt.group(3).strip()
+            if value:
+                alt_parsed[identifier] = value
+    for identifier, value in alt_parsed.items():
+        if identifier not in parsed:
             parsed[identifier] = value
     return parsed
 
@@ -1138,6 +1234,7 @@ class OnlineLLMTranslationProvider(TranslationProvider):
             self.ENGINE,
             attempt,
             allow_empty=(self.ENGINE == 'custom'),
+            rotate=True,
             missing_message=(
                 f'{self._provider_label()} API key is not configured '
                 '(add it in API Settings to translate with this engine).'
@@ -1316,6 +1413,7 @@ class GeminiTranslationProvider(OnlineLLMTranslationProvider):
         text, result_meta = api_keys.call_with_fallback(
             'gemini',
             attempt,
+            rotate=True,
             missing_message=(
                 f'{self._provider_label()} API key is not configured '
                 '(add it in API Settings to translate with this engine).'
@@ -1425,7 +1523,7 @@ class CustomAPITranslationProvider(OnlineLLMTranslationProvider):
             )
             return text, tokens
 
-        text, tokens = api_keys.call_with_fallback('custom', attempt, allow_empty=True)
+        text, tokens = api_keys.call_with_fallback('custom', attempt, allow_empty=True, rotate=True)
         if usage is not None:
             for field in ('prompt_tokens', 'candidates_tokens', 'thoughts_tokens'):
                 usage[field] = int(usage.get(field, 0)) + int(tokens.get(field, 0))
@@ -1457,6 +1555,23 @@ class GeminiWebTranslationProvider(TranslationProvider):
 
     def __init__(self, style_hint: str | None = None) -> None:
         self.style_hint = style_hint
+        self._session_automator: Any | None = None
+
+    @contextmanager
+    def session_context(self):
+        """Keep one Chrome profile + Gemini chat open for all batches of a run."""
+        from . import gemini_web
+
+        if self._session_automator is not None:
+            yield
+            return
+        automator = gemini_web.GeminiWebAutomator()
+        with automator.conversation():
+            self._session_automator = automator
+            try:
+                yield
+            finally:
+                self._session_automator = None
 
     @staticmethod
     def is_available() -> bool:
@@ -1477,7 +1592,8 @@ class GeminiWebTranslationProvider(TranslationProvider):
 
         if not str(text or '').strip():
             return ''
-        result = gemini_web.GeminiWebAutomator().ask(
+        automator = self._session_automator or gemini_web.GeminiWebAutomator()
+        result = automator.ask(
             gemini_web.build_translation_prompt(text, target_language, source_language),
         )
         if not result.get('success'):
@@ -1499,6 +1615,7 @@ class GeminiWebTranslationProvider(TranslationProvider):
             list(lines), target_language, source, glossary=glossary,
             cues=[(float(start), float(end)) for start, end in cues] if cues else None,
             context=context,
+            automator=self._session_automator,
         )
         if usage is not None:
             usage['lines'] = int(usage.get('lines', 0)) + len(lines)
@@ -1729,6 +1846,16 @@ class HybridTranslationProvider(TranslationProvider):
                     nllb_local.nllb_code(language)
                 except ValueError as error:
                     raise RuntimeError(f'{error}. Choose Google Translate or another engine.') from error
+
+    @contextmanager
+    def session_context(self):
+        """Open a run-scoped persistent session when the primary engine uses one (e.g. Chrome web chat)."""
+        first = self.first_engine()
+        if first == 'gemini_web' and self._gemini_web is not None and hasattr(self._gemini_web, 'session_context'):
+            with self._gemini_web.session_context():
+                yield
+            return
+        yield
 
     def supports_batch(self) -> bool:
         """True when the engine that would run can translate a whole group at once."""

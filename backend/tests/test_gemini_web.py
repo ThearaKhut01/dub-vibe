@@ -497,3 +497,69 @@ def test_cues_and_context_reach_the_prompt(monkeypatch: pytest.MonkeyPatch) -> N
     assert 'Earlier line.' in prompts[0]
 
 
+def test_conversation_reuses_one_browser_session_and_one_chat_across_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multiple batches stay in one Chrome session and one chat until max_turns_per_chat."""
+    monkeypatch.setattr(chrome_profiles, 'playwright_available', lambda: True)
+    navigations: list[str] = []
+    launches: list[int] = []
+
+    def fake_gemini_state(page):
+        navigations.append(page.url)
+        return 'ready', 'signed in', page.url
+
+    monkeypatch.setattr(chrome_profiles, 'gemini_state', fake_gemini_state)
+
+    class MultiTurnPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(answer='')
+            self.turns = 0
+
+        def locator(self, selector: str) -> _Nodes:
+            if selector == 'rich-textarea':
+                return _Nodes(self, 1)
+            if selector in gemini_web.RESPONSE_SELECTORS:
+                return _Nodes(self, self.turns)
+            return _Nodes(self, 0)
+
+    class MultiTurnBox(_Box):
+        def fill(self, text: str) -> None:
+            super().fill(text)
+            self.page.turns += 1
+            self.page.answer = f'1. បកប្រែទី {self.page.turns}'
+
+    class MultiTurnNodes(_Nodes):
+        @property
+        def first(self) -> _Box:
+            return MultiTurnBox(self.page)
+
+        @property
+        def last(self) -> _Box:
+            return MultiTurnBox(self.page)
+
+    class TrackingPage(MultiTurnPage):
+        def locator(self, selector: str) -> _Nodes:
+            if selector == 'rich-textarea':
+                return MultiTurnNodes(self, 1)
+            if selector in gemini_web.RESPONSE_SELECTORS:
+                return MultiTurnNodes(self, self.turns)
+            return MultiTurnNodes(self, 0)
+
+    class CountingManager(_Manager):
+        def launch_selected_profile(self, headless=None) -> _Session:
+            launches.append(1)
+            return _Session(self.page)
+
+    page = TrackingPage()
+    automator = gemini_web.GeminiWebAutomator(CountingManager(page))
+    with automator.conversation(max_turns_per_chat=3):
+        r1 = automator.ask('prompt 1')
+        r2 = automator.ask('prompt 2')
+        r3 = automator.ask('prompt 3')
+        r4 = automator.ask('prompt 4')
+
+    assert [r['success'] for r in (r1, r2, r3, r4)] == [True, True, True, True]
+    assert len(launches) == 1, 'all 4 turns must reuse ONE Chrome session'
+    assert len(navigations) == 2, '1 initial chat for turns 1-3, then 1 fresh chat rotation on turn 4'
+
+
+

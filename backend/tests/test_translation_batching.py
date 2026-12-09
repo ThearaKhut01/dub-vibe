@@ -28,16 +28,16 @@ from backend.app.providers import (
 # ---------------------------------------------------------------------------
 
 def test_batches_respect_line_cap():
-    texts = [f'line {index}' for index in range(95)]
+    texts = [f'line {index}' for index in range(135)]
     batches = split_translation_batches(texts)
-    assert [len(batch) for batch in batches] == [40, 40, 15]
+    assert [len(batch) for batch in batches] == [60, 60, 15]
     assert [text for batch in batches for text in batch] == texts
 
 
 def test_batches_respect_character_cap_and_keep_order():
-    texts = ['a' * 1200, 'b' * 1200, 'c' * 1200]
+    texts = ['a' * 2000, 'b' * 2000, 'c' * 2000]
     batches = split_translation_batches(texts)
-    # 1200 + 8 per line: only two fit under 3000 characters.
+    # 2000 + 8 per line: only two fit under 5000 characters.
     assert [len(batch) for batch in batches] == [2, 1]
     assert batches[0] == texts[:2]
 
@@ -588,3 +588,117 @@ def test_browser_engine_does_not_retry_leftovers_one_chat_per_line(monkeypatch, 
     assert response.status_code == 502
     assert 'did not answer every line' in response.json()['detail']
     assert 'Press Translate again' in response.json()['detail']
+
+
+def test_parse_accepts_common_numbered_formats_without_pipe():
+    raw = (
+        'Here you go:\n'
+        '1. សួស្តី\n'
+        '2) លាហើយ\n'
+        '3: អរគុណ\n'
+        '[4] សូមអភ័យទោស\n'
+        '**5|** មិនអីទេ\n'
+        'random trailing note\n'
+    )
+    parsed = parse_batch_reply(raw, {1, 2, 3, 4, 5})
+    assert parsed == {
+        1: 'សួស្តី',
+        2: 'លាហើយ',
+        3: 'អរគុណ',
+        4: 'សូមអភ័យទោស',
+        5: 'មិនអីទេ',
+    }
+
+
+def test_google_translate_provider_batches_lines_and_falls_back_on_line_shift(monkeypatch):
+    calls: list[str] = []
+
+    def fake_translate(self, text, target_language, source_language='en'):
+        calls.append(text)
+        if '\n' in text:
+            return '\n'.join(f'បកប្រែ {idx}' for idx, _ in enumerate(text.splitlines(), start=1))
+        return f'បកប្រែ {text}'
+
+    monkeypatch.setattr(providers.GoogleTranslateProvider, 'translate', fake_translate)
+    google = providers.GoogleTranslateProvider()
+    assert google.supports_batch() is True
+    out = google.translate_batch(['One', 'Two', 'Three'], target_language='Khmer', source_language='en')
+    assert out == ['បកប្រែ 1', 'បកប្រែ 2', 'បកប្រែ 3']
+    assert len(calls) == 1, 'three lines must cost a single batched request'
+
+    # If Google collapses newlines, fall back per-line so alignment is never shifted.
+    calls.clear()
+
+    def shifted_translate(self, text, target_language, source_language='en'):
+        calls.append(text)
+        if '\n' in text:
+            return 'បកប្រែ តែមួយបន្ទាត់'  # 1 line instead of 2
+        return f'បកប្រែ {text}'
+
+    monkeypatch.setattr(providers.GoogleTranslateProvider, 'translate', shifted_translate)
+    out2 = google.translate_batch(['One', 'Two'], target_language='Khmer', source_language='en')
+    assert out2 == ['បកប្រែ One', 'បកប្រែ Two']
+    assert len(calls) == 3  # 1 batched attempt + 2 safe per-line fallbacks
+
+
+def test_round_robin_spreads_batches_across_multiple_healthy_keys(monkeypatch):
+    from backend.app import api_keys, main
+
+    store: dict[str, str] = {}
+    monkeypatch.setattr(api_keys, '_kr_get', lambda account: store.get(account))
+    monkeypatch.setattr(api_keys, '_kr_set', lambda account, value: store.__setitem__(account, value))
+    monkeypatch.setattr(api_keys, '_kr_delete', lambda account: store.pop(account, None))
+    api_keys.reset_runtime_state()
+    try:
+        api_keys.add_key('gemini', 'AIzaKeyAlpha1111\nAIzaKeyBeta2222\nAIzaKeyGamma3333')
+        first_keys = [api_keys.ordered_keys('gemini', rotate=True)[0] for _ in range(4)]
+        assert first_keys == [
+            'AIzaKeyAlpha1111',
+            'AIzaKeyBeta2222',
+            'AIzaKeyGamma3333',
+            'AIzaKeyAlpha1111',
+        ]
+        # 3 healthy keys scale worker count up to 6.
+        class _FakeGeminiHybrid:
+            def first_engine(self):
+                return 'gemini'
+
+            def max_parallel_lines(self):
+                return 4
+
+        assert main._translation_batch_workers(_FakeGeminiHybrid(), 10) == 6
+    finally:
+        api_keys.reset_runtime_state()
+
+
+def test_openai_review_is_batched_instead_of_one_request_per_line(monkeypatch, tmp_path):
+    from backend.app import api_keys, online_providers
+
+    texts = [f'Line {i}' for i in range(6)]
+    main, project_id = _prepare_project(monkeypatch, tmp_path, texts)
+    for idx, seg in enumerate(main.projects[project_id]['segments'], start=1):
+        seg['translation'] = f'ប្រយោគដើមទី {idx}'
+
+    review_calls: list[list[dict]] = []
+    monkeypatch.setattr(api_keys, 'has_key', lambda provider: provider == 'openai')
+    monkeypatch.setattr(api_keys, 'get_key', lambda provider: 'sk-test-review' if provider == 'openai' else None)
+
+    def fake_openai_chat(key, messages, **kwargs):
+        review_calls.append(messages)
+        return '\n'.join(f'{i}|កែលម្អ {i}' for i in range(1, 7))
+
+    monkeypatch.setattr(online_providers, 'openai_chat', fake_openai_chat)
+    try:
+        from fastapi.testclient import TestClient
+
+        resp = TestClient(main.app).post(
+            '/api/process/translate',
+            json={'project_id': project_id, 'target_language': 'Khmer', 'openai_review': True},
+        )
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()
+    finally:
+        main.projects.pop(project_id, None)
+
+    assert len(review_calls) == 1, '6 lines must be reviewed in 1 batched OpenAI request, not 6'
+    assert [item['translation'] for item in payload['translation']] == [f'កែលម្អ {i}' for i in range(1, 7)]
