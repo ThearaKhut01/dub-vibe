@@ -10,6 +10,7 @@ frontend/*.tsbuildinfo
 
 # --- Rust / Tauri build outputs ---
 src-tauri/target/
+src-tauri/target-release/
 src-tauri/gen/schemas/
 
 # --- Sidecar output (created by scripts/build-backend-sidecar.ps1) ---

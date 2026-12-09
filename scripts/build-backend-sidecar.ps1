@@ -29,7 +29,7 @@ if (-not $ffmpeg -or -not $ffprobe) {
   throw "FFmpeg and FFprobe must be installed and available on PATH (or tools\ffmpeg\bin) to build the desktop app."
 }
 
-$binaryDir = Join-Path $projectRoot "src-tauri\binaries"
+$binaryDir = Join-Path $projectRoot "src-tauri\target\sidecar-dist"
 $workDir = Join-Path $projectRoot "src-tauri\target\pyinstaller"
 New-Item -ItemType Directory -Path $binaryDir -Force | Out-Null
 New-Item -ItemType Directory -Path $workDir -Force | Out-Null

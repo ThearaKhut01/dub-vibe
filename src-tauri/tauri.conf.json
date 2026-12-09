@@ -31,9 +31,9 @@
     "icon": [
       "icons/icon.ico"
     ],
-    "resources": [
-      "binaries/dubvibe-backend-complete"
-    ],
+    "resources": {
+      "target/sidecar-dist/dubvibe-backend-complete/": "binaries/dubvibe-backend-complete/"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser"
