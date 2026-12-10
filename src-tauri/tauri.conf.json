@@ -28,6 +28,11 @@
     "targets": [
       "nsis"
     ],
+    "publisher": "DubVibe Studio",
+    "copyright": "Copyright (c) 2026 DubVibe Studio Contributors",
+    "shortDescription": "Local-first AI video dubbing studio for Windows",
+    "homepage": "https://github.com/ThearaKhut01/dub-vibe",
+    "license": "MIT",
     "icon": [
       "icons/icon.ico"
     ],

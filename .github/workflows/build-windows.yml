@@ -219,14 +219,83 @@ jobs:
           Remove-Item -Recurse -Force $testDir, $logFile -ErrorAction SilentlyContinue
 
       - name: Upload Windows Setup exe artifact
+        id: upload-setup
         uses: actions/upload-artifact@v4
         with:
           name: DubVibe-Studio-Windows-x64-Setup
           path: dist-installer/DubVibe Studio_0.1.0_x64-setup.exe
           retention-days: 14
 
-      - name: Attach Setup exe to GitHub Release (on v* tag push)
+      - name: Check SignPath Foundation configuration
+        id: check-signpath
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_ID: ${{ secrets.SIGNPATH_ORG_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: |
+          if ($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORG_ID -and $env:SIGNPATH_PROJECT_SLUG -and $env:SIGNPATH_SIGNING_POLICY_SLUG) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=true"
+            Write-Output "SignPath Foundation secrets detected — will submit installer for Authenticode signing."
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=false"
+            Write-Output "SignPath secrets not configured yet — skipping Authenticode signing (unsigned build)."
+          }
+
+      - name: Sign Windows Setup exe with SignPath Foundation
+        if: steps.check-signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-installer-signed
+
+      - name: Verify Authenticode signature and promote signed Setup exe
+        if: steps.check-signpath.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "dist-installer-signed" -Recurse -Filter "*.exe" | Select-Object -First 1
+          if (-not $signed) { throw "Signed .exe not found in dist-installer-signed" }
+          $sig = Get-AuthenticodeSignature -FilePath $signed.FullName
+          Write-Output "Signer: $($sig.SignerCertificate.Subject) | Status: $($sig.Status)"
+          if ($sig.Status -ne "Valid") {
+            throw "Authenticode signature is not Valid: $($sig.Status) ($($sig.StatusMessage))"
+          }
+          Copy-Item -Path $signed.FullName -Destination "dist-installer\DubVibe Studio_0.1.0_x64-setup.exe" -Force
+
+      - name: Upload signed Windows Setup exe artifact
+        if: steps.check-signpath.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DubVibe-Studio-Windows-x64-Setup-Signed
+          path: dist-installer/DubVibe Studio_0.1.0_x64-setup.exe
+          retention-days: 30
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $setup = Join-Path $PWD "dist-installer\DubVibe Studio_0.1.0_x64-setup.exe"
+          $hash = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  DubVibe Studio_0.1.0_x64-setup.exe"
+          Set-Content -Path (Join-Path $PWD "dist-installer\SHA256SUMS.txt") -Value $line -Encoding ASCII
+          Write-Output $line
+
+      - name: Upload SHA-256 checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DubVibe-Studio-SHA256SUMS
+          path: dist-installer/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Attach Setup exe and SHA-256 checksums to GitHub Release (on v* tag push)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist-installer/DubVibe Studio_0.1.0_x64-setup.exe
+          files: |
+            dist-installer/DubVibe Studio_0.1.0_x64-setup.exe
+            dist-installer/SHA256SUMS.txt

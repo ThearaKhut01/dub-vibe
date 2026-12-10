@@ -230,3 +230,16 @@ verification is never disabled. Fix it by one of:
 ## Important note
 
 DubVibe is designed as an extensible foundation for a professional desktop editor. The core architecture, UI shell, backend orchestration, and provider abstractions are in place; natural next steps include speaker diarization with per-actor voices, audio source separation for full movie-mode dubbing, and lip-sync alignment.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Build system:** Official Windows installers are built exclusively from this public GitHub repository on GitHub-hosted runners via [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml).
+- **Committers & reviewers:** Repository maintainers (`ThearaKhut01`).
+- **Approvers:** Repository owners (`ThearaKhut01`).
+- **Privacy:** This program does not transfer any user information to other networked systems unless specifically requested by the user (such as optional online translation, TTS, or AI model downloads).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
