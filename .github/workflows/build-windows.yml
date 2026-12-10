@@ -162,6 +162,77 @@ jobs:
           .\node_modules\.bin\tauri.cmd build --no-bundle
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Check SignPath Foundation configuration
+        id: check-signpath
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_ID: ${{ secrets.SIGNPATH_ORG_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: |
+          if ($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORG_ID -and $env:SIGNPATH_PROJECT_SLUG -and $env:SIGNPATH_SIGNING_POLICY_SLUG) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=true"
+            Write-Output "SignPath Foundation secrets detected — will sign app binaries and Setup exe."
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=false"
+            Write-Output "SignPath secrets not configured yet — skipping Authenticode signing (unsigned build)."
+          }
+
+      - name: Stage app and sidecar executables for SignPath signing
+        if: steps.check-signpath.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $stageDir = Join-Path $PWD "sign-stage-app"
+          Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          Copy-Item -Path "src-tauri\target-release\release\dub-vibe.exe" -Destination (Join-Path $stageDir "dub-vibe.exe") -Force
+          Copy-Item -Path "src-tauri\target\sidecar-dist\dubvibe-backend-complete\dubvibe-backend-complete.exe" -Destination (Join-Path $stageDir "dubvibe-backend-complete.exe") -Force
+
+      - name: Upload unsigned app binaries artifact for SignPath
+        id: upload-unsigned-app
+        if: steps.check-signpath.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DubVibe-Studio-App-Binaries-Unsigned
+          path: sign-stage-app/
+          retention-days: 1
+
+      - name: Sign dub-vibe.exe and dubvibe-backend-complete.exe with SignPath Foundation
+        if: steps.check-signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ secrets.SIGNPATH_APP_ARTIFACT_CONFIG_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned-app.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: sign-output-app
+
+      - name: Verify and promote signed app and sidecar executables
+        if: steps.check-signpath.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $PWD "sign-output-app"
+          Get-ChildItem -Path $outDir -Filter "*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
+            Expand-Archive -Path $_.FullName -DestinationPath (Join-Path $outDir "unpacked") -Force
+          }
+          $signedApp = Get-ChildItem -Path $outDir -Recurse -Filter "dub-vibe.exe" | Select-Object -First 1
+          $signedSidecar = Get-ChildItem -Path $outDir -Recurse -Filter "dubvibe-backend-complete.exe" | Select-Object -First 1
+          if (-not $signedApp) { throw "Signed dub-vibe.exe not found in $outDir" }
+          if (-not $signedSidecar) { throw "Signed dubvibe-backend-complete.exe not found in $outDir" }
+          foreach ($bin in @($signedApp, $signedSidecar)) {
+            $sig = Get-AuthenticodeSignature -FilePath $bin.FullName
+            Write-Output "$($bin.Name) | Signer: $($sig.SignerCertificate.Subject) | Status: $($sig.Status)"
+            if ($sig.Status -ne "Valid") {
+              throw "Authenticode signature for $($bin.Name) is not Valid: $($sig.Status) ($($sig.StatusMessage))"
+            }
+          }
+          Copy-Item -Path $signedApp.FullName -Destination "src-tauri\target-release\release\dub-vibe.exe" -Force
+          Copy-Item -Path $signedSidecar.FullName -Destination "src-tauri\target\sidecar-dist\dubvibe-backend-complete\dubvibe-backend-complete.exe" -Force
+
       - name: Build Windows Setup exe with Inno Setup
         shell: pwsh
         run: |
@@ -181,6 +252,8 @@ jobs:
 
       - name: Verify Setup exe via silent install
         shell: pwsh
+        env:
+          SIGNPATH_ENABLED: ${{ steps.check-signpath.outputs.enabled }}
         run: |
           $setup = Join-Path $PWD "dist-installer\DubVibe Studio_0.1.0_x64-setup.exe"
           if (-not (Test-Path $setup)) { throw "Setup exe not found: $setup" }
@@ -193,9 +266,18 @@ jobs:
             if (Test-Path $logFile) { Get-Content $logFile -Tail 40 }
             throw "Silent install failed with exit code $($p.ExitCode)"
           }
-          if (-not (Test-Path (Join-Path $testDir "dub-vibe.exe"))) { throw "dub-vibe.exe missing after install" }
-          if (-not (Test-Path (Join-Path $testDir "binaries\dubvibe-backend-complete\dubvibe-backend-complete.exe"))) {
-            throw "dubvibe-backend-complete.exe missing after install"
+          $instApp = Join-Path $testDir "dub-vibe.exe"
+          $instSidecar = Join-Path $testDir "binaries\dubvibe-backend-complete\dubvibe-backend-complete.exe"
+          if (-not (Test-Path $instApp)) { throw "dub-vibe.exe missing after install" }
+          if (-not (Test-Path $instSidecar)) { throw "dubvibe-backend-complete.exe missing after install" }
+          if ($env:SIGNPATH_ENABLED -eq "true") {
+            foreach ($bin in @($instApp, $instSidecar)) {
+              $sig = Get-AuthenticodeSignature -FilePath $bin
+              if ($sig.Status -ne "Valid") {
+                throw "Installed binary signature is not Valid for $bin`: $($sig.Status)"
+              }
+            }
+            Write-Output "INSTALLED_BINARIES_SIGNATURES_VERIFIED_OK"
           }
           $instFfmpeg = Join-Path $testDir "binaries\dubvibe-backend-complete\_internal\ffmpeg.exe"
           $instFfprobe = Join-Path $testDir "binaries\dubvibe-backend-complete\_internal\ffprobe.exe"
@@ -226,23 +308,6 @@ jobs:
           path: dist-installer/DubVibe Studio_0.1.0_x64-setup.exe
           retention-days: 14
 
-      - name: Check SignPath Foundation configuration
-        id: check-signpath
-        shell: pwsh
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORG_ID: ${{ secrets.SIGNPATH_ORG_ID }}
-          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
-          SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
-        run: |
-          if ($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORG_ID -and $env:SIGNPATH_PROJECT_SLUG -and $env:SIGNPATH_SIGNING_POLICY_SLUG) {
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=true"
-            Write-Output "SignPath Foundation secrets detected — will submit installer for Authenticode signing."
-          } else {
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=false"
-            Write-Output "SignPath secrets not configured yet — skipping Authenticode signing (unsigned build)."
-          }
-
       - name: Sign Windows Setup exe with SignPath Foundation
         if: steps.check-signpath.outputs.enabled == 'true'
         uses: signpath/github-action-submit-signing-request@v3
@@ -251,6 +316,7 @@ jobs:
           organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
           project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ secrets.SIGNPATH_SETUP_ARTIFACT_CONFIG_SLUG }}
           github-artifact-id: ${{ steps.upload-setup.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: dist-installer-signed
@@ -259,10 +325,14 @@ jobs:
         if: steps.check-signpath.outputs.enabled == 'true'
         shell: pwsh
         run: |
-          $signed = Get-ChildItem -Path "dist-installer-signed" -Recurse -Filter "*.exe" | Select-Object -First 1
-          if (-not $signed) { throw "Signed .exe not found in dist-installer-signed" }
+          $outDir = Join-Path $PWD "dist-installer-signed"
+          Get-ChildItem -Path $outDir -Filter "*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
+            Expand-Archive -Path $_.FullName -DestinationPath (Join-Path $outDir "unpacked") -Force
+          }
+          $signed = Get-ChildItem -Path $outDir -Recurse -Filter "*.exe" | Select-Object -First 1
+          if (-not $signed) { throw "Signed .exe not found in $outDir" }
           $sig = Get-AuthenticodeSignature -FilePath $signed.FullName
-          Write-Output "Signer: $($sig.SignerCertificate.Subject) | Status: $($sig.Status)"
+          Write-Output "Setup | Signer: $($sig.SignerCertificate.Subject) | Status: $($sig.Status)"
           if ($sig.Status -ne "Valid") {
             throw "Authenticode signature is not Valid: $($sig.Status) ($($sig.StatusMessage))"
           }
