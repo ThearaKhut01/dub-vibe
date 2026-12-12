@@ -10,11 +10,15 @@ if ((Test-Path $localEsbuild) -and (-not $env:ESBUILD_BINARY_PATH)) {
 }
 
 $tauriCmd = Join-Path $projectRoot "node_modules\.bin\tauri.cmd"
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 if (Test-Path $tauriCmd) {
-  & $tauriCmd build @args
+  & $tauriCmd build --bundles nsis @args
 } else {
-  npx.cmd tauri build @args
+  npx.cmd tauri build --bundles nsis @args
 }
-if ($LASTEXITCODE -ne 0) {
-  exit $LASTEXITCODE
+$tauriExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($tauriExit -ne 0) {
+  exit $tauriExit
 }

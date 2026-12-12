@@ -87,8 +87,6 @@ jobs:
       - name: Build CPU-only Python release venv
         shell: pwsh
         run: |
-          # Remove any stale skeleton restored by rust-cache under src-tauri\target.
-          Remove-Item -Recurse -Force (Join-Path $PWD "src-tauri\target\venv-release") -ErrorAction SilentlyContinue
           $venvDir = Join-Path $env:RUNNER_TEMP "dubvibe-venv-release"
           Remove-Item -Recurse -Force $venvDir -ErrorAction SilentlyContinue
           python -m venv --clear $venvDir
@@ -96,20 +94,31 @@ jobs:
           $vpy = Join-Path $venvDir "Scripts\python.exe"
           & $vpy -m pip install --upgrade pip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $vpy -m pip install -r backend/requirements.txt pyinstaller
+          # Install CPU-only PyTorch directly so we stay well below 32-bit NSIS limits
+          # and avoid downloading ~3.8 GB of CUDA wheels in CI.
+          & $vpy -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cpuReq = Join-Path $venvDir "requirements-cpu.txt"
+          Get-Content backend/requirements.txt | Where-Object {
+            $_ -notmatch 'download\.pytorch\.org/whl/cu' -and
+            $_ -notmatch '^\s*torch==' -and
+            $_ -notmatch '^\s*nvidia-cublas-cu12' -and
+            $_ -notmatch '^\s*nvidia-cudnn-cu12'
+          } | Set-Content -Path $cpuReq -Encoding UTF8
+          & $vpy -m pip install -r $cpuReq pyinstaller
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $vpy -m pip install -r backend/requirements-resemblyzer.txt --no-deps
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $vpy -m pip install --no-deps voxcpm==2.0.3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $vpy -m pip install -r backend/requirements-voxcpm.txt --no-deps
+          $voxReq = Join-Path $venvDir "requirements-voxcpm-cpu.txt"
+          Get-Content backend/requirements-voxcpm.txt | Where-Object {
+            $_ -notmatch '^\s*torchaudio=='
+          } | Set-Content -Path $voxReq -Encoding UTF8
+          & $vpy -m pip install -r $voxReq --no-deps
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Swap to CPU-only torch/torchaudio and drop CUDA wheels so the installer
-          # stays compact and runs on any Windows PC (CPU or NVIDIA GPU).
-          & $vpy -m pip uninstall -y torch torchaudio nvidia-cublas-cu12 nvidia-cudnn-cu12 typing
-          & $vpy -m pip install --no-deps torch torchaudio --index-url https://download.pytorch.org/whl/cpu
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $vpy -c "import torch, torchaudio, keyring, fastapi; print('CPU_VENV_OK', torch.__version__, torchaudio.__version__)"
+          & $vpy -m pip uninstall -y typing 2>$null | Out-Null
+          & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter; assert '+cu' not in torch.__version__; print('CPU_VENV_OK', torch.__version__, torchaudio.__version__)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_VENV_PYTHON=$vpy"
 
@@ -156,8 +165,6 @@ jobs:
 
       - name: Build frontend and Tauri release exe
         shell: pwsh
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}\src-tauri\target-release
         run: |
           .\node_modules\.bin\tauri.cmd build --no-bundle
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -173,7 +180,7 @@ jobs:
         run: |
           if ($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORG_ID -and $env:SIGNPATH_PROJECT_SLUG -and $env:SIGNPATH_SIGNING_POLICY_SLUG) {
             Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=true"
-            Write-Output "SignPath Foundation secrets detected — will sign app binaries and Setup exe."
+            Write-Output "SignPath Foundation secrets detected — will sign app binaries and NSIS Setup exe."
           } else {
             Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=false"
             Write-Output "SignPath secrets not configured yet — skipping Authenticode signing (unsigned build)."
@@ -186,7 +193,7 @@ jobs:
           $stageDir = Join-Path $PWD "sign-stage-app"
           Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-          Copy-Item -Path "src-tauri\target-release\release\dub-vibe.exe" -Destination (Join-Path $stageDir "dub-vibe.exe") -Force
+          Copy-Item -Path "src-tauri\target\release\dub-vibe.exe" -Destination (Join-Path $stageDir "dub-vibe.exe") -Force
           Copy-Item -Path "src-tauri\target\sidecar-dist\dubvibe-backend-complete\dubvibe-backend-complete.exe" -Destination (Join-Path $stageDir "dubvibe-backend-complete.exe") -Force
 
       - name: Upload unsigned app binaries artifact for SignPath
@@ -230,75 +237,21 @@ jobs:
               throw "Authenticode signature for $($bin.Name) is not Valid: $($sig.Status) ($($sig.StatusMessage))"
             }
           }
-          Copy-Item -Path $signedApp.FullName -Destination "src-tauri\target-release\release\dub-vibe.exe" -Force
+          Copy-Item -Path $signedApp.FullName -Destination "src-tauri\target\release\dub-vibe.exe" -Force
           Copy-Item -Path $signedSidecar.FullName -Destination "src-tauri\target\sidecar-dist\dubvibe-backend-complete\dubvibe-backend-complete.exe" -Force
 
-      - name: Build Windows Setup exe with Inno Setup
+      - name: Bundle Windows Setup exe with Tauri NSIS
         shell: pwsh
         run: |
-          $iscc = @(
-            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) {
-            choco install innosetup --no-progress -y
-            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          }
-          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found" }
-          Write-Output "Using ISCC: $iscc"
-          & $iscc scripts\installer.iss
+          .\node_modules\.bin\tauri.cmd bundle --bundles nsis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Verify Setup exe via silent install
-        shell: pwsh
-        env:
-          SIGNPATH_ENABLED: ${{ steps.check-signpath.outputs.enabled }}
-        run: |
-          $setup = Join-Path $PWD "dist-installer\DubVibe Studio_0.1.0_x64-setup.exe"
-          if (-not (Test-Path $setup)) { throw "Setup exe not found: $setup" }
-          Write-Output ("Setup size: " + [math]::Round((Get-Item $setup).Length / 1MB, 2) + " MB")
-          $testDir = Join-Path $env:TEMP "dubvibe-ci-verify"
-          $logFile = Join-Path $env:TEMP "dubvibe-ci-verify.log"
-          Remove-Item -Recurse -Force $testDir, $logFile -ErrorAction SilentlyContinue
-          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$testDir`"", "/LOG=`"$logFile`"" -Wait -PassThru
-          if ($p.ExitCode -ne 0) {
-            if (Test-Path $logFile) { Get-Content $logFile -Tail 40 }
-            throw "Silent install failed with exit code $($p.ExitCode)"
-          }
-          $instApp = Join-Path $testDir "dub-vibe.exe"
-          $instSidecar = Join-Path $testDir "binaries\dubvibe-backend-complete\dubvibe-backend-complete.exe"
-          if (-not (Test-Path $instApp)) { throw "dub-vibe.exe missing after install" }
-          if (-not (Test-Path $instSidecar)) { throw "dubvibe-backend-complete.exe missing after install" }
-          if ($env:SIGNPATH_ENABLED -eq "true") {
-            foreach ($bin in @($instApp, $instSidecar)) {
-              $sig = Get-AuthenticodeSignature -FilePath $bin
-              if ($sig.Status -ne "Valid") {
-                throw "Installed binary signature is not Valid for $bin`: $($sig.Status)"
-              }
-            }
-            Write-Output "INSTALLED_BINARIES_SIGNATURES_VERIFIED_OK"
-          }
-          $instFfmpeg = Join-Path $testDir "binaries\dubvibe-backend-complete\_internal\ffmpeg.exe"
-          $instFfprobe = Join-Path $testDir "binaries\dubvibe-backend-complete\_internal\ffprobe.exe"
-          foreach ($tool in @($instFfmpeg, $instFfprobe)) {
-            if (-not (Test-Path $tool)) { throw "Bundled tool missing after install: $tool" }
-            if ((Get-Item $tool).Length -le 5MB) {
-              throw "Bundled tool looks like a shim ($(Get-Item $tool | Select-Object -ExpandProperty Length) bytes): $tool"
-            }
-          }
-          # Generate and probe a real 1-second MP4 using ONLY the installed tools (no PATH dependency).
-          $sampleMp4 = Join-Path $env:TEMP "dubvibe-ci-probe-test.mp4"
-          Remove-Item -Force $sampleMp4 -ErrorAction SilentlyContinue
-          & $instFfmpeg -y -f lavfi -i color=c=black:s=160x90:d=1 -f lavfi -i anullsrc=r=44100:cl=stereo -t 1 -c:v libx264 -c:a aac $sampleMp4
-          if ($LASTEXITCODE -ne 0) { throw "Installed ffmpeg.exe failed to create test MP4 (exit $LASTEXITCODE)" }
-          $probeJson = & $instFfprobe -v error -show_entries format=duration:stream=width,height -of json $sampleMp4
-          if ($LASTEXITCODE -ne 0 -or -not ($probeJson -match '"width":\s*160')) {
-            throw "Installed ffprobe.exe failed to probe test MP4 (exit $LASTEXITCODE): $probeJson"
-          }
-          Remove-Item -Force $sampleMp4 -ErrorAction SilentlyContinue
-          Write-Output "SILENT_INSTALL_AND_FFMPEG_VERIFIED_OK"
-          Remove-Item -Recurse -Force $testDir, $logFile -ErrorAction SilentlyContinue
+          $nsisExe = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*-setup.exe" |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $nsisExe) { throw "NSIS Setup exe not found under src-tauri\target\release\bundle\nsis" }
+          New-Item -ItemType Directory -Path "dist-installer" -Force | Out-Null
+          Copy-Item -Path $nsisExe.FullName -Destination "dist-installer\DubVibe Studio_0.1.0_x64-setup.exe" -Force
+          Write-Output ("Built NSIS Setup exe: " + [math]::Round((Get-Item "dist-installer\DubVibe Studio_0.1.0_x64-setup.exe").Length / 1MB, 2) + " MB")
 
       - name: Upload Windows Setup exe artifact
         id: upload-setup
@@ -337,6 +290,55 @@ jobs:
             throw "Authenticode signature is not Valid: $($sig.Status) ($($sig.StatusMessage))"
           }
           Copy-Item -Path $signed.FullName -Destination "dist-installer\DubVibe Studio_0.1.0_x64-setup.exe" -Force
+
+      - name: Verify final NSIS Setup exe via silent install
+        shell: pwsh
+        env:
+          SIGNPATH_ENABLED: ${{ steps.check-signpath.outputs.enabled }}
+        run: |
+          $setup = Join-Path $PWD "dist-installer\DubVibe Studio_0.1.0_x64-setup.exe"
+          if (-not (Test-Path $setup)) { throw "Setup exe not found: $setup" }
+          Write-Output ("Final Setup size: " + [math]::Round((Get-Item $setup).Length / 1MB, 2) + " MB")
+          $testDir = Join-Path $env:TEMP "dubvibe-ci-verify"
+          Remove-Item -Recurse -Force $testDir -ErrorAction SilentlyContinue
+          # NSIS /D=<dir> must be the last argument and unquoted.
+          $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$testDir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            throw "NSIS silent install failed with exit code $($p.ExitCode)"
+          }
+          $instApp = Join-Path $testDir "dub-vibe.exe"
+          $instSidecar = Join-Path $testDir "binaries\dubvibe-backend-complete\dubvibe-backend-complete.exe"
+          if (-not (Test-Path $instApp)) { throw "dub-vibe.exe missing after install" }
+          if (-not (Test-Path $instSidecar)) { throw "dubvibe-backend-complete.exe missing after install" }
+          if ($env:SIGNPATH_ENABLED -eq "true") {
+            foreach ($bin in @($instApp, $instSidecar)) {
+              $sig = Get-AuthenticodeSignature -FilePath $bin
+              if ($sig.Status -ne "Valid") {
+                throw "Installed binary signature is not Valid for $bin`: $($sig.Status)"
+              }
+            }
+            Write-Output "INSTALLED_BINARIES_SIGNATURES_VERIFIED_OK"
+          }
+          $instFfmpeg = Join-Path $testDir "binaries\dubvibe-backend-complete\_internal\ffmpeg.exe"
+          $instFfprobe = Join-Path $testDir "binaries\dubvibe-backend-complete\_internal\ffprobe.exe"
+          foreach ($tool in @($instFfmpeg, $instFfprobe)) {
+            if (-not (Test-Path $tool)) { throw "Bundled tool missing after install: $tool" }
+            if ((Get-Item $tool).Length -le 5MB) {
+              throw "Bundled tool looks like a shim ($(Get-Item $tool | Select-Object -ExpandProperty Length) bytes): $tool"
+            }
+          }
+          # Generate and probe a real 1-second MP4 using ONLY the installed tools (no PATH dependency).
+          $sampleMp4 = Join-Path $env:TEMP "dubvibe-ci-probe-test.mp4"
+          Remove-Item -Force $sampleMp4 -ErrorAction SilentlyContinue
+          & $instFfmpeg -y -f lavfi -i color=c=black:s=160x90:d=1 -f lavfi -i anullsrc=r=44100:cl=stereo -t 1 -c:v libx264 -c:a aac $sampleMp4
+          if ($LASTEXITCODE -ne 0) { throw "Installed ffmpeg.exe failed to create test MP4 (exit $LASTEXITCODE)" }
+          $probeJson = & $instFfprobe -v error -show_entries format=duration:stream=width,height -of json $sampleMp4
+          if ($LASTEXITCODE -ne 0 -or -not ($probeJson -match '"width":\s*160')) {
+            throw "Installed ffprobe.exe failed to probe test MP4 (exit $LASTEXITCODE): $probeJson"
+          }
+          Remove-Item -Force $sampleMp4 -ErrorAction SilentlyContinue
+          Write-Output "SILENT_NSIS_INSTALL_AND_FFMPEG_VERIFIED_OK"
+          Remove-Item -Recurse -Force $testDir -ErrorAction SilentlyContinue
 
       - name: Upload signed Windows Setup exe artifact
         if: steps.check-signpath.outputs.enabled == 'true'
