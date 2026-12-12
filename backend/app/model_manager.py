@@ -24,7 +24,7 @@ import sys
 import threading
 from pathlib import Path
 
-from . import cuda_pack
+from . import cuda_pack, hf_progress
 from .providers import get_app_root, get_storage_dir, models_root
 
 # Faster-Whisper catalog: model id -> display name, HuggingFace repo, approx
@@ -129,6 +129,60 @@ def _dir_size_mb(path: Path) -> float:
         except OSError:
             continue
     return total / (1024 * 1024)
+
+
+def _partial_state(directory: Path, installed: bool, total_mb: float, job: dict | None) -> tuple[int, float, str | None]:
+    """Return (progress, downloaded_mb, formatted_error) including partial files saved on disk."""
+    if installed:
+        return (job.get('progress', 0) if job else 0, round(job.get('downloaded', 0), 1) if job else 0.0, None)
+    disk_mb = round(_dir_size_mb(directory), 1) if directory.is_dir() else 0.0
+    job_mb = round(float(job.get('downloaded', 0) or 0), 1) if job else 0.0
+    best_mb = max(job_mb, disk_mb if disk_mb >= 0.5 else 0.0)
+    downloaded_mb = round(min(float(total_mb), best_mb), 1) if total_mb > 0 else round(best_mb, 1)
+    if job and job.get('status') == 'validating':
+        progress = 100
+    else:
+        job_pct = int(job.get('progress', 0) or 0) if job else 0
+        disk_pct = int(downloaded_mb * 100 / total_mb) if (downloaded_mb >= 1.0 and total_mb > 0) else 0
+        progress = max(0, min(99, max(job_pct, disk_pct)))
+    raw_err = job.get('error') if job else None
+    error = (
+        hf_progress.format_download_error(raw_err, downloaded_mb=downloaded_mb, total_mb=total_mb)
+        if raw_err else None
+    )
+    return progress, downloaded_mb, error
+
+
+def _init_resumable_job(directory: Path, total_mb: float) -> dict:
+    """Check remaining disk space needed and seed initial progress from partial files on disk."""
+    already_mb = min(float(total_mb), round(_dir_size_mb(directory), 1)) if directory.is_dir() else 0.0
+    remaining_mb = max(0.0, float(total_mb) - already_mb)
+    free_bytes = shutil.disk_usage(models_root()).free
+    needed = remaining_mb * 1024 * 1024 * 1.25
+    if free_bytes < needed:
+        if needed >= 1024 * 1024 * 512:
+            raise ValueError(
+                f'Not enough disk space: {needed / 2**30:.1f} GB needed, '
+                f'{free_bytes / 2**30:.1f} GB free on {models_root()}'
+            )
+        raise ValueError(
+            f'Not enough disk space: {needed / 2**20:.0f} MB needed, '
+            f'{free_bytes / 2**30:.1f} GB free on {models_root()}'
+        )
+    pct = min(99, int(already_mb * 100 / total_mb)) if (already_mb >= 1.0 and total_mb > 0) else 0
+    return {'status': 'downloading', 'progress': pct, 'downloaded': already_mb, 'error': None}
+
+
+def _fail_job(job: dict, directory: Path, total_mb: float, error: BaseException) -> None:
+    disk_mb = round(_dir_size_mb(directory), 1) if directory.is_dir() else 0.0
+    downloaded_mb = min(float(total_mb), max(float(job.get('downloaded', 0) or 0), disk_mb))
+    pct = min(99, int(downloaded_mb * 100 / total_mb)) if (downloaded_mb >= 1.0 and total_mb > 0) else 0
+    job.update(
+        status='error',
+        progress=max(int(job.get('progress', 0) or 0), pct),
+        downloaded=downloaded_mb,
+        error=hf_progress.format_download_error(error, downloaded_mb=downloaded_mb, total_mb=total_mb),
+    )
 
 
 def _model_bin_candidates(model_id: str) -> list[Path]:
@@ -288,6 +342,9 @@ def qwen_status() -> dict:
     else:
         status = 'not_installed'
     size_mb = round(qwen_local.qwen_model_file().stat().st_size / (1024 * 1024), 1) if installed else None
+    progress, downloaded_mb, err_msg = _partial_state(
+        qwen_local.qwen_model_dir(), installed, qwen_local.QWEN_SIZE_MB, job,
+    )
     try:
         from . import llama_backend
 
@@ -302,12 +359,12 @@ def qwen_status() -> dict:
         'loaded': False,
         'selected': False,
         'status': status,
-        'progress': job.get('progress', 0) if job else 0,
-        'downloaded_mb': round(job.get('downloaded', 0), 1) if job else 0,
+        'progress': progress,
+        'downloaded_mb': downloaded_mb,
         'total_mb': qwen_local.QWEN_SIZE_MB,
         'size_mb': size_mb,
         'path': str(qwen_local.qwen_model_file()) if installed else None,
-        'error': job.get('error') if job else None,
+        'error': err_msg,
         'backend': runtime.get('backend'),
         'backend_label': runtime.get('label'),
         'backend_reason': runtime.get('reason'),
@@ -319,20 +376,14 @@ def qwen_status() -> dict:
 def start_download_qwen() -> dict:
     from . import qwen_local
 
+    qwen_dir = qwen_local.qwen_model_dir()
     with _STATE_LOCK:
         job = _DOWNLOADS.get('qwen3-4b')
         if job and job.get('status') == 'downloading':
             return job
         if qwen_installed():
             return {'status': 'installed', 'progress': 100}
-        free_bytes = shutil.disk_usage(models_root()).free
-        needed = qwen_local.QWEN_SIZE_MB * 1024 * 1024 * 1.25
-        if free_bytes < needed:
-            raise ValueError(
-                f'Not enough disk space: {needed / 2**30:.1f} GB needed, '
-                f'{free_bytes / 2**30:.1f} GB free on {models_root()}'
-            )
-        job = {'status': 'downloading', 'progress': 0, 'downloaded': 0.0, 'error': None}
+        job = _init_resumable_job(qwen_dir, qwen_local.QWEN_SIZE_MB)
         _DOWNLOADS['qwen3-4b'] = job
 
     def worker() -> None:
@@ -343,7 +394,7 @@ def start_download_qwen() -> dict:
             qwen_local.download_with_progress(job_progress)
             job.update(status='installed', progress=100)
         except Exception as error:  # noqa: BLE001
-            job.update(status='error', error=str(error))
+            _fail_job(job, qwen_dir, qwen_local.QWEN_SIZE_MB, error)
 
     threading.Thread(target=worker, name='download-qwen3-4b', daemon=True).start()
     return job
@@ -363,6 +414,7 @@ def delete_qwen() -> None:
         if job and job.get('status') == 'downloading':
             raise ValueError('Cannot delete a model while it is downloading.')
         qwen_local.unload()
+        _DOWNLOADS.pop('qwen3-4b', None)
     shutil.rmtree(qwen_local.qwen_model_dir(), ignore_errors=True)
 
 
@@ -390,6 +442,7 @@ def gender_status() -> dict:
         status = 'not_installed'
     weights = gender_classifier.weights_path()
     size_mb = round(weights.stat().st_size / (1024 * 1024), 1) if installed else None
+    progress, downloaded_mb, err_msg = _partial_state(weights.parent, installed, 60, job)
     return {
         'id': GENDER_JOB_ID,
         'name': 'Voice Gender Classifier (speaker detection)',
@@ -398,32 +451,26 @@ def gender_status() -> dict:
         'loaded': False,
         'selected': False,
         'status': status,
-        'progress': job.get('progress', 0) if job else 0,
-        'downloaded_mb': round(job.get('downloaded', 0), 1) if job else 0,
+        'progress': progress,
+        'downloaded_mb': downloaded_mb,
         'total_mb': 60,
         'size_mb': size_mb,
         'path': str(weights) if installed else None,
-        'error': job.get('error') if job else None,
+        'error': err_msg,
     }
 
 
 def start_download_gender() -> dict:
     from . import gender_classifier
 
+    gender_dir = gender_classifier.weights_path().parent
     with _STATE_LOCK:
         job = _DOWNLOADS.get(GENDER_JOB_ID)
         if job and job.get('status') == 'downloading':
             return job
         if gender_classifier.is_downloaded():
             return {'status': 'installed', 'progress': 100}
-        free_bytes = shutil.disk_usage(models_root()).free
-        needed = 60 * 1024 * 1024 * 1.25
-        if free_bytes < needed:
-            raise ValueError(
-                f'Not enough disk space: {needed / 2**30:.1f} GB needed, '
-                f'{free_bytes / 2**30:.1f} GB free on {models_root()}'
-            )
-        job = {'status': 'downloading', 'progress': 0, 'downloaded': 0.0, 'error': None}
+        job = _init_resumable_job(gender_dir, 60)
         _DOWNLOADS[GENDER_JOB_ID] = job
 
     def worker() -> None:
@@ -431,12 +478,18 @@ def start_download_gender() -> dict:
             def job_progress(percent: int) -> None:
                 job.update(progress=percent, downloaded=60.0 * percent / 100)
 
-            # _get_model cache is reset on delete below; an older cached model
-            # inside this process stays valid for an identical revision.
-            gender_classifier.ensure_downloaded(job_progress)
+            hf_progress.download_file(
+                gender_classifier.REPO_ID,
+                gender_classifier._MODEL_FILE,
+                local_dir=str(gender_dir),
+                revision=gender_classifier._REVISION,
+                progress_cb=job_progress,
+            )
+            if not gender_classifier.is_downloaded():
+                raise RuntimeError('Voice Gender Classifier weights were not saved.')
             job.update(status='installed', progress=100)
         except Exception as error:  # noqa: BLE001
-            job.update(status='error', error=str(error))
+            _fail_job(job, gender_dir, 60, error)
 
     threading.Thread(target=worker, name='download-ecapa-gender', daemon=True).start()
     return job
@@ -449,6 +502,7 @@ def delete_gender() -> None:
         job = _DOWNLOADS.get(GENDER_JOB_ID)
         if job and job.get('status') == 'downloading':
             raise ValueError('Cannot delete a model while it is downloading.')
+        _DOWNLOADS.pop(GENDER_JOB_ID, None)
     shutil.rmtree(gender_classifier.weights_path().parent, ignore_errors=True)
 
 
@@ -475,8 +529,10 @@ def voxcpm_status() -> dict:
         status = 'installed'
     else:
         status = 'not_installed'
-    size_mb = round(_dir_size_mb(voxcpm_local.model_dir()), 1) if installed else None
+    vox_dir = voxcpm_local.model_dir()
+    size_mb = round(_dir_size_mb(vox_dir), 1) if installed else None
     _, verify_reason = voxcpm_local.verify_files()
+    progress, downloaded_mb, err_msg = _partial_state(vox_dir, installed, voxcpm_local.SIZE_MB, job)
     return {
         'id': voxcpm_local.ENGINE_ID,
         'name': voxcpm_local.NAME,
@@ -486,32 +542,26 @@ def voxcpm_status() -> dict:
         'loaded': voxcpm_local.loaded(),
         'selected': False,
         'status': status,
-        'progress': job.get('progress', 0) if job else 0,
-        'downloaded_mb': round(job.get('downloaded', 0), 1) if job else 0,
+        'progress': progress,
+        'downloaded_mb': downloaded_mb,
         'total_mb': voxcpm_local.SIZE_MB,
         'size_mb': size_mb,
-        'path': str(voxcpm_local.model_dir()) if installed else None,
-        'error': job.get('error') if job else None,
+        'path': str(vox_dir) if installed else None,
+        'error': err_msg,
     }
 
 
 def start_download_voxcpm() -> dict:
     from . import voxcpm_local
 
+    vox_dir = voxcpm_local.model_dir()
     with _STATE_LOCK:
         job = _DOWNLOADS.get(VOXCPM_JOB_ID)
         if job and job.get('status') == 'downloading':
             return job
         if voxcpm_local.is_installed():
             return {'status': 'installed', 'progress': 100}
-        free_bytes = shutil.disk_usage(models_root()).free
-        needed = voxcpm_local.SIZE_MB * 1024 * 1024 * 1.25
-        if free_bytes < needed:
-            raise ValueError(
-                f'Not enough disk space: {needed / 2**30:.1f} GB needed, '
-                f'{free_bytes / 2**30:.1f} GB free on {models_root()}'
-            )
-        job = {'status': 'downloading', 'progress': 0, 'downloaded': 0.0, 'error': None}
+        job = _init_resumable_job(vox_dir, voxcpm_local.SIZE_MB)
         _DOWNLOADS[VOXCPM_JOB_ID] = job
 
     def worker() -> None:
@@ -522,7 +572,7 @@ def start_download_voxcpm() -> dict:
             voxcpm_local.download(job_progress)
             job.update(status='installed', progress=100)
         except Exception as error:  # noqa: BLE001
-            job.update(status='error', error=str(error))
+            _fail_job(job, vox_dir, voxcpm_local.SIZE_MB, error)
 
     threading.Thread(target=worker, name='download-voxcpm2', daemon=True).start()
     return job
@@ -561,7 +611,9 @@ def nllb_status() -> dict:
         status = 'installed'
     else:
         status = 'not_installed'
-    size_mb = round(_dir_size_mb(nllb_local.nllb_model_dir()), 1) if installed else None
+    nllb_dir = nllb_local.nllb_model_dir()
+    size_mb = round(_dir_size_mb(nllb_dir), 1) if installed else None
+    progress, downloaded_mb, err_msg = _partial_state(nllb_dir, installed, nllb_local.NLLB_SIZE_MB, job)
     return {
         'id': nllb_local.NLLB_MODEL_ID,
         'name': 'NLLB-200 600M (offline translation, non-commercial)',
@@ -570,32 +622,26 @@ def nllb_status() -> dict:
         'loaded': nllb_local._MODEL is not None,
         'selected': False,
         'status': status,
-        'progress': job.get('progress', 0) if job else 0,
-        'downloaded_mb': round(job.get('downloaded', 0), 1) if job else 0,
+        'progress': progress,
+        'downloaded_mb': downloaded_mb,
         'total_mb': nllb_local.NLLB_SIZE_MB,
         'size_mb': size_mb,
-        'path': str(nllb_local.nllb_model_dir()) if installed else None,
-        'error': job.get('error') if job else None,
+        'path': str(nllb_dir) if installed else None,
+        'error': err_msg,
     }
 
 
 def start_download_nllb() -> dict:
     from . import nllb_local
 
+    nllb_dir = nllb_local.nllb_model_dir()
     with _STATE_LOCK:
         job = _DOWNLOADS.get(NLLB_JOB_ID)
         if job and job.get('status') == 'downloading':
             return job
         if nllb_local.is_installed():
             return {'status': 'installed', 'progress': 100}
-        free_bytes = shutil.disk_usage(models_root()).free
-        needed = nllb_local.NLLB_SIZE_MB * 1024 * 1024 * 1.25
-        if free_bytes < needed:
-            raise ValueError(
-                f'Not enough disk space: {needed / 2**30:.1f} GB needed, '
-                f'{free_bytes / 2**30:.1f} GB free on {models_root()}'
-            )
-        job = {'status': 'downloading', 'progress': 0, 'downloaded': 0.0, 'error': None}
+        job = _init_resumable_job(nllb_dir, nllb_local.NLLB_SIZE_MB)
         _DOWNLOADS[NLLB_JOB_ID] = job
 
     def worker() -> None:
@@ -606,7 +652,7 @@ def start_download_nllb() -> dict:
             nllb_local.download(job_progress)
             job.update(status='installed', progress=100)
         except Exception as error:  # noqa: BLE001
-            job.update(status='error', error=str(error))
+            _fail_job(job, nllb_dir, nllb_local.NLLB_SIZE_MB, error)
 
     threading.Thread(target=worker, name='download-nllb-200', daemon=True).start()
     return job
@@ -641,6 +687,8 @@ def demucs_status() -> dict:
         status = 'installed'
     else:
         status = 'not_installed'
+    demucs_dir = demucs_local.demucs_dir()
+    progress, downloaded_mb, err_msg = _partial_state(demucs_dir, installed, demucs_local.DEMUCS_SIZE_MB, job)
     return {
         'id': 'demucs-htdemucs-6s',
         'name': 'Demucs 6-stem (audio separation)',
@@ -649,32 +697,26 @@ def demucs_status() -> dict:
         'loaded': False,
         'selected': False,
         'status': status,
-        'progress': job.get('progress', 0) if job else 0,
-        'downloaded_mb': round(job.get('downloaded', 0), 1) if job else 0,
+        'progress': progress,
+        'downloaded_mb': downloaded_mb,
         'total_mb': demucs_local.DEMUCS_SIZE_MB,
         'size_mb': demucs_local.installed_size_mb(),
-        'path': str(demucs_local.demucs_dir()) if installed else None,
-        'error': job.get('error') if job else None,
+        'path': str(demucs_dir) if installed else None,
+        'error': err_msg,
     }
 
 
 def start_download_demucs() -> dict:
     from . import demucs_local
 
+    demucs_dir = demucs_local.demucs_dir()
     with _STATE_LOCK:
         job = _DOWNLOADS.get('demucs-htdemucs-6s')
         if job and job.get('status') == 'downloading':
             return job
         if demucs_local.is_installed():
             return {'status': 'installed', 'progress': 100}
-        free_bytes = shutil.disk_usage(models_root()).free
-        needed = demucs_local.DEMUCS_SIZE_MB * 1024 * 1024 * 1.25
-        if free_bytes < needed:
-            raise ValueError(
-                f'Not enough disk space: {needed / 2**20:.0f} MB needed, '
-                f'{free_bytes / 2**30:.1f} GB free on {models_root()}'
-            )
-        job = {'status': 'downloading', 'progress': 0, 'downloaded': 0.0, 'error': None}
+        job = _init_resumable_job(demucs_dir, demucs_local.DEMUCS_SIZE_MB)
         _DOWNLOADS['demucs-htdemucs-6s'] = job
 
     def worker() -> None:
@@ -685,7 +727,7 @@ def start_download_demucs() -> dict:
             demucs_local.download_with_progress(job_progress)
             job.update(status='installed', progress=100)
         except Exception as error:  # noqa: BLE001
-            job.update(status='error', error=str(error))
+            _fail_job(job, demucs_dir, demucs_local.DEMUCS_SIZE_MB, error)
 
     threading.Thread(target=worker, name='download-demucs', daemon=True).start()
     return job
@@ -704,6 +746,7 @@ def delete_demucs() -> None:
         job = _DOWNLOADS.get('demucs-htdemucs-6s')
         if job and job.get('status') == 'downloading':
             raise ValueError('Cannot delete a model while it is downloading.')
+        _DOWNLOADS.pop('demucs-htdemucs-6s', None)
     shutil.rmtree(demucs_local.demucs_dir(), ignore_errors=True)
     # Also remove a copy installed by an older version into the Hub cache.
     shutil.rmtree(demucs_local.hf_cache_dir() / f'models--{demucs_local.DEMUCS_REPO_ID.replace("/", "--")}',
@@ -730,6 +773,8 @@ def whisper_models_status() -> list[dict]:
                 status = 'installed'
             else:
                 status = 'not_installed'
+            w_dir = whisper_model_dir(model_id)
+            progress, downloaded_mb, err_msg = _partial_state(w_dir, installed, meta['size_mb'], job)
             models.append({
                 'id': model_id,
                 'name': meta['name'],
@@ -738,12 +783,12 @@ def whisper_models_status() -> list[dict]:
                 'loaded': loaded,
                 'selected': selected == model_id,
                 'status': status,
-                'progress': job.get('progress', 0) if job else 0,
-                'downloaded_mb': round(job.get('downloaded', 0), 1) if job else 0,
+                'progress': progress,
+                'downloaded_mb': downloaded_mb,
                 'total_mb': meta['size_mb'],
-                'size_mb': round(_dir_size_mb(whisper_model_dir(model_id)), 1) if installed else None,
+                'size_mb': round(_dir_size_mb(w_dir), 1) if installed else None,
                 'path': model_path(model_id) if installed else None,
-                'error': job.get('error') if job else None,
+                'error': err_msg,
             })
         return models
 
@@ -813,33 +858,28 @@ def _validate_model(model_id: str) -> None:
 def start_download(model_id: str) -> dict:
     if model_id not in WHISPER_CATALOG:
         raise ValueError(f'Unknown model: {model_id}')
+    w_dir = whisper_model_dir(model_id)
+    total_mb = WHISPER_CATALOG[model_id]['size_mb']
     with _STATE_LOCK:
         job = _DOWNLOADS.get(model_id)
         if job and job.get('status') in ('downloading', 'validating'):
             return job  # already running: never download twice
         if is_installed(model_id):
             return {'status': 'installed', 'progress': 100}
-        free_bytes = shutil.disk_usage(models_root()).free
-        needed = WHISPER_CATALOG[model_id]['size_mb'] * 1024 * 1024 * 1.25
-        if free_bytes < needed:
-            raise ValueError(
-                f'Not enough disk space: {needed / 2**30:.1f} GB needed, '
-                f'{free_bytes / 2**30:.1f} GB free on {models_root()}'
-            )
-        job = {'status': 'downloading', 'progress': 0, 'downloaded': 0.0, 'error': None}
+        job = _init_resumable_job(w_dir, total_mb)
         _DOWNLOADS[model_id] = job
 
     def worker() -> None:
         try:
             def job_progress(percent: int) -> None:
-                job.update(progress=percent, downloaded=WHISPER_CATALOG[model_id]['size_mb'] * percent / 100)
+                job.update(progress=percent, downloaded=total_mb * percent / 100)
 
             _download_sync(model_id, job_progress)
             job.update(status='validating', progress=100)
             _validate_model(model_id)
             job.update(status='installed', progress=100)
         except Exception as error:  # noqa: BLE001 - surfaced to the UI
-            job.update(status='error', error=str(error))
+            _fail_job(job, w_dir, total_mb, error)
 
     threading.Thread(target=worker, name=f'download-{model_id}', daemon=True).start()
     return job
@@ -862,6 +902,7 @@ def delete_model(model_id: str) -> None:
             raise ValueError('Cannot delete a model while it is downloading.')
         if _LOADED and _LOADED.get('id') == model_id:
             _unload_locked()
+        _DOWNLOADS.pop(model_id, None)
         shutil.rmtree(whisper_model_dir(model_id), ignore_errors=True)
 
 

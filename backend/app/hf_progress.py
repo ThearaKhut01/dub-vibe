@@ -26,6 +26,61 @@ _CHUNK_BYTES = 64 * 1024
 _CONNECT_TIMEOUT = 15
 _READ_TIMEOUT = 90
 
+_NETWORK_ERROR_MARKERS = (
+    'incompleteread',
+    'connection broken',
+    'connection aborted',
+    'connection reset',
+    'connectionerror',
+    'chunkedencodingerror',
+    'read timed out',
+    'readtimeout',
+    'connecttimeout',
+    'timed out',
+    'max retries exceeded',
+    'nameresolutionerror',
+    'failed to resolve',
+    'getaddrinfo failed',
+    'temporary failure in name resolution',
+    'network is unreachable',
+    'no internet',
+    'remotedisconnected',
+    'ssleoferror',
+    'eof occurred in violation of protocol',
+    'urlopen error',
+    'incomplete download',
+    'localentrynotfounderror',
+    'offlinemodeisenabled',
+)
+
+
+def is_network_error(error: BaseException | str) -> bool:
+    """True when `error` looks like an interrupted or offline network transfer."""
+    text = f'{type(error).__name__}: {error}'.lower() if isinstance(error, BaseException) else str(error).lower()
+    return any(marker in text for marker in _NETWORK_ERROR_MARKERS)
+
+
+def format_download_error(
+    error: BaseException | str,
+    *,
+    downloaded_mb: float = 0.0,
+    total_mb: float = 0.0,
+) -> str:
+    """Convert raw urllib3/requests/Hub exceptions into clear user-facing guidance."""
+    raw = str(error).strip()
+    if is_network_error(error):
+        if downloaded_mb >= 1.0 and total_mb > 0:
+            clamped_mb = min(float(total_mb), float(downloaded_mb))
+            pct = max(1, min(99, int(round(clamped_mb * 100.0 / float(total_mb)))))
+            return (
+                f'Internet connection lost at {clamped_mb:,.0f} MB of ~{float(total_mb):,.0f} MB ({pct}%). '
+                'Downloaded files are saved — reconnect and click Resume to continue.'
+            )
+        return 'Internet connection unavailable. Check your connection and click Retry.'
+    if not raw:
+        return 'Download failed unexpectedly. Click Retry to try again.'
+    return raw
+
 
 def _supports_parameter(function: Callable[..., Any], parameter: str) -> bool:
     """True when `function` accepts `parameter` (version check, never assumes)."""

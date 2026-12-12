@@ -83,24 +83,40 @@ def download(progress_cb=None) -> None:
     """Blocking download of the VoxCPM2 snapshot into the shared model store.
 
     progress_cb receives a 0-100 percent estimated from bytes on disk, because
-    snapshot_download does not expose byte-level progress.
+    snapshot_download does not expose byte-level progress. Automatically retries
+    brief network drops and resumes from HuggingFace's `.incomplete` files.
     """
+    import time
     from huggingface_hub import snapshot_download
+    from . import hf_progress
 
     target = model_dir()
     done = threading.Event()
     expected = SIZE_MB * 1024 * 1024
 
+    def report_disk_progress() -> None:
+        written = sum(f.stat().st_size for f in target.rglob('*') if f.is_file())
+        if progress_cb and written > 0:
+            progress_cb(min(99, int(written * 100 / expected)))
+
     def watch() -> None:
         while not done.wait(1.0):
-            written = sum(f.stat().st_size for f in target.rglob('*') if f.is_file())
-            if progress_cb:
-                progress_cb(min(99, int(written * 100 / expected)))
+            report_disk_progress()
 
+    report_disk_progress()
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
+    retry_delays = (2.0, 4.0)
     try:
-        snapshot_download(repo_id=REPO, local_dir=str(target), allow_patterns=_MODEL_FILES)
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                snapshot_download(repo_id=REPO, local_dir=str(target), allow_patterns=_MODEL_FILES)
+                break
+            except Exception as error:
+                if attempt < len(retry_delays) and hf_progress.is_network_error(error):
+                    time.sleep(retry_delays[attempt])
+                    continue
+                raise
     finally:
         done.set()
         watcher.join(timeout=2)
@@ -111,6 +127,7 @@ def download(progress_cb=None) -> None:
 # Rough peak-memory need to load and run VoxCPM2 on CPU: ~4.4 GB weights plus the
 # 360 MB audio VAE plus activations. Checked against available RAM before a load.
 LOAD_RAM_GB = 7.0
+MIN_CUDA_VRAM_GB = 6.0
 
 
 def hardware_report() -> dict:
@@ -121,18 +138,21 @@ def hardware_report() -> dict:
     device = resolve_device()
     gpu = None
     vram_gb = None
+    note = None
     try:
         import torch
 
-        if device == 'cuda':
+        if torch.cuda.is_available():
             gpu = torch.cuda.get_device_name(0)
             vram_gb = round(torch.cuda.get_device_properties(0).total_memory / 2**30, 1)
     except Exception:  # noqa: BLE001
         pass
     if device == 'cuda' and vram_gb is not None:
-        fits = vram_gb >= 6.0
-        reason = None if fits else f'Only {vram_gb} GB VRAM; VoxCPM2 needs about 6 GB.'
+        fits = vram_gb >= MIN_CUDA_VRAM_GB
+        reason = None if fits else f'Only {vram_gb} GB VRAM; VoxCPM2 needs about {MIN_CUDA_VRAM_GB:.0f} GB.'
     else:
+        if vram_gb is not None and vram_gb < MIN_CUDA_VRAM_GB:
+            note = f'GPU has {vram_gb} GB VRAM (VoxCPM2 needs ~{MIN_CUDA_VRAM_GB:.0f} GB); running on CPU instead.'
         fits = available_gb <= 0 or available_gb >= LOAD_RAM_GB
         reason = None if fits else (
             f'Only {available_gb} GB RAM free; VoxCPM2 needs about {LOAD_RAM_GB:.0f} GB. '
@@ -146,20 +166,25 @@ def hardware_report() -> dict:
         'ram_available_gb': available_gb,
         'fits': fits,
         'reason': reason,
+        'note': note,
         'loaded': ENGINE_ID in _LOADED,
     }
 
 
 def resolve_device() -> str:
-    """'cuda' only when torch itself can use CUDA; otherwise 'cpu'.
+    """'cuda' when torch can use CUDA with >= 6 GB VRAM; otherwise 'cpu'.
 
     The GPU Acceleration Pack ships cuBLAS/cuDNN for ctranslate2, not torch
-    kernels, so torch.cuda is the only signal that matters for this engine.
+    kernels, so torch.cuda is the signal that matters here. On 4 GB GPUs where
+    VoxCPM2 cannot fit in VRAM, falling back to CPU lets it still run in RAM.
     """
     try:
         import torch
 
-        return 'cuda' if torch.cuda.is_available() else 'cpu'
+        if not torch.cuda.is_available():
+            return 'cpu'
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+        return 'cuda' if vram_gb >= MIN_CUDA_VRAM_GB else 'cpu'
     except Exception:  # noqa: BLE001 - torch missing or broken: CPU path
         return 'cpu'
 

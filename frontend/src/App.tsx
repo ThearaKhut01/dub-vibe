@@ -4266,15 +4266,17 @@ function App() {
                           <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${model.status === 'loaded' ? 'bg-emerald-500/20 text-emerald-200'
                               : model.status === 'installed' ? 'bg-sky-500/20 text-sky-200'
                                 : model.status === 'downloading' || model.status === 'validating' ? 'bg-amber-500/20 text-amber-200'
-                                  : model.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                                    : 'bg-slate-700/60 text-slate-300'
+                                  : !model.installed && model.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                    : model.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                      : 'bg-slate-700/60 text-slate-300'
                             }`}>
-                            {model.status === 'not_installed' ? 'Not installed'
-                              : model.status === 'downloading' ? `Downloading ${clampProgress(model.progress)}%`
-                                : model.status === 'validating' ? 'Validating…'
-                                  : model.status === 'installed' ? '✓ Installed'
-                                    : model.status === 'loaded' ? '✓ Loaded'
-                                      : 'Error'}
+                            {model.status === 'downloading' ? `Downloading ${clampProgress(model.progress)}%`
+                              : model.status === 'validating' ? 'Validating…'
+                                : model.status === 'installed' ? '✓ Installed'
+                                  : model.status === 'loaded' ? '✓ Loaded'
+                                    : !model.installed && model.downloaded_mb >= 1 ? `Paused · ${clampProgress(model.progress)}%`
+                                      : model.status === 'not_installed' ? 'Not installed'
+                                        : 'Error'}
                           </span>
                         </div>
                         <p className="mt-1 break-all text-xs leading-relaxed text-slate-500">
@@ -4288,7 +4290,7 @@ function App() {
                             disabled={modelBusy !== null}
                             className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
                           >
-                            {model.status === 'error' ? 'Retry' : 'Download'}
+                            {model.downloaded_mb >= 1 ? 'Resume' : model.status === 'error' ? 'Retry' : 'Download'}
                           </button>
                         )}
                         {model.status === 'installed' && (
@@ -4309,7 +4311,7 @@ function App() {
                             Unload
                           </button>
                         )}
-                        {(model.status === 'installed' || model.status === 'error' || model.status === 'not_installed') && model.path && (
+                        {(model.status === 'installed' || model.status === 'error' || model.status === 'not_installed') && (model.path || model.downloaded_mb >= 1) && (
                           <button
                             onClick={() => void runModelAction(`del-${model.id}`, () => deleteModel(model.id))}
                             disabled={modelBusy !== null}
@@ -4320,13 +4322,13 @@ function App() {
                         )}
                       </div>
                     </div>
-                    {model.status === 'downloading' && (
+                    {(model.status === 'downloading' || (!model.installed && model.downloaded_mb >= 1)) && (
                       <div className="mt-3">
                         <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                          <div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500 transition-all" style={{ width: `${clampProgress(model.progress)}%` }} />
+                          <div className={`h-full rounded-full transition-all ${model.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(model.progress)}%` }} />
                         </div>
                         <p className="mt-1 text-[10px] text-slate-500">
-                          {model.downloaded_mb.toFixed(0)} MB / ~{Math.round(model.total_mb)} MB
+                          {model.downloaded_mb.toFixed(0)} MB / ~{Math.round(model.total_mb)} MB{model.status !== 'downloading' ? ' saved — ready to resume' : ''}
                         </p>
                       </div>
                     )}
@@ -4416,13 +4418,15 @@ function App() {
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                         <p className="text-sm font-medium text-slate-200">{qwenModel.name}</p>
                         <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${qwenModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : qwenModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                              : qwenModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                : 'bg-slate-700/60 text-slate-300'
+                            : !qwenModel.installed && qwenModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                              : qwenModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                : qwenModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                  : 'bg-slate-700/60 text-slate-300'
                           }`}>
                           {qwenModel.status === 'downloading' ? `Downloading ${clampProgress(qwenModel.progress)}%`
-                            : qwenModel.status === 'error' ? 'Error'
-                              : qwenModel.installed ? '✓ Installed' : 'Not installed'}
+                            : qwenModel.installed ? '✓ Installed'
+                              : qwenModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(qwenModel.progress)}%`
+                                : qwenModel.status === 'error' ? 'Error' : 'Not installed'}
                         </span>
                       </div>
                       <p className="mt-1 text-xs leading-relaxed text-slate-500">
@@ -4445,10 +4449,10 @@ function App() {
                           disabled={modelBusy !== null}
                           className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
                         >
-                          {qwenModel.status === 'error' ? 'Retry' : 'Download'}
+                          {qwenModel.downloaded_mb >= 1 ? 'Resume' : qwenModel.status === 'error' ? 'Retry' : 'Download'}
                         </button>
                       )}
-                      {qwenModel.installed && qwenModel.status !== 'downloading' && (
+                      {(qwenModel.installed || qwenModel.downloaded_mb >= 1) && qwenModel.status !== 'downloading' && (
                         <button
                           onClick={() => void runModelAction('del-qwen', deleteQwen)}
                           disabled={modelBusy !== null}
@@ -4459,12 +4463,12 @@ function App() {
                       )}
                     </div>
                   </div>
-                  {qwenModel.status === 'downloading' && (
+                  {(qwenModel.status === 'downloading' || (!qwenModel.installed && qwenModel.downloaded_mb >= 1)) && (
                     <div className="mt-3">
                       <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500 transition-all" style={{ width: `${clampProgress(qwenModel.progress)}%` }} />
+                        <div className={`h-full rounded-full transition-all ${qwenModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(qwenModel.progress)}%` }} />
                       </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{qwenModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(qwenModel.total_mb)} MB</p>
+                      <p className="mt-1 text-[10px] text-slate-500">{qwenModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(qwenModel.total_mb)} MB{qwenModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
                     </div>
                   )}
                   {qwenModel.status === 'error' && qwenModel.error && (
@@ -4480,13 +4484,15 @@ function App() {
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                         <p className="text-sm font-medium text-slate-200">{nllbModel.name}</p>
                         <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${nllbModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : nllbModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                              : nllbModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                : 'bg-slate-700/60 text-slate-300'
+                            : !nllbModel.installed && nllbModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                              : nllbModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                : nllbModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                  : 'bg-slate-700/60 text-slate-300'
                           }`}>
                           {nllbModel.status === 'downloading' ? `Downloading ${clampProgress(nllbModel.progress)}%`
-                            : nllbModel.status === 'error' ? 'Error'
-                              : nllbModel.installed ? '✓ Installed' : 'Not installed'}
+                            : nllbModel.installed ? '✓ Installed'
+                              : nllbModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(nllbModel.progress)}%`
+                                : nllbModel.status === 'error' ? 'Error' : 'Not installed'}
                         </span>
                       </div>
                       <p className="mt-1 text-xs leading-relaxed text-slate-500">
@@ -4496,7 +4502,16 @@ function App() {
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
-                      {nllbModel.status === 'not_installed' && !nllbConfirm && (
+                      {(nllbModel.status === 'error' || (nllbModel.status === 'not_installed' && nllbModel.downloaded_mb >= 1)) && (
+                        <button
+                          onClick={() => { setNllbConfirm(false); void runModelAction('dl-nllb', downloadNllb); }}
+                          disabled={modelBusy !== null}
+                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                        >
+                          {nllbModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
+                        </button>
+                      )}
+                      {nllbModel.status === 'not_installed' && nllbModel.downloaded_mb < 1 && !nllbConfirm && (
                         <button
                           onClick={() => setNllbConfirm(true)}
                           disabled={modelBusy !== null}
@@ -4505,7 +4520,7 @@ function App() {
                           Download
                         </button>
                       )}
-                      {nllbModel.status === 'not_installed' && nllbConfirm && (
+                      {nllbModel.status === 'not_installed' && nllbModel.downloaded_mb < 1 && nllbConfirm && (
                         <>
                           <button
                             onClick={() => { setNllbConfirm(false); void runModelAction('dl-nllb', downloadNllb); }}
@@ -4522,7 +4537,7 @@ function App() {
                           </button>
                         </>
                       )}
-                      {nllbModel.installed && nllbModel.status !== 'downloading' && (
+                      {(nllbModel.installed || nllbModel.downloaded_mb >= 1) && nllbModel.status !== 'downloading' && (
                         <button
                           onClick={() => void runModelAction('del-nllb', deleteNllb)}
                           disabled={modelBusy !== null}
@@ -4533,12 +4548,12 @@ function App() {
                       )}
                     </div>
                   </div>
-                  {nllbModel.status === 'downloading' && (
+                  {(nllbModel.status === 'downloading' || (!nllbModel.installed && nllbModel.downloaded_mb >= 1)) && (
                     <div className="mt-3">
                       <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500 transition-all" style={{ width: `${clampProgress(nllbModel.progress)}%` }} />
+                        <div className={`h-full rounded-full transition-all ${nllbModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(nllbModel.progress)}%` }} />
                       </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{nllbModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(nllbModel.total_mb)} MB</p>
+                      <p className="mt-1 text-[10px] text-slate-500">{nllbModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(nllbModel.total_mb)} MB{nllbModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
                     </div>
                   )}
                   {nllbModel.status === 'error' && nllbModel.error && (
@@ -4553,13 +4568,15 @@ function App() {
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                         <p className="text-sm font-medium text-slate-200">{genderModel.name}</p>
                         <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${genderModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : genderModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                              : genderModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                : 'bg-slate-700/60 text-slate-300'
+                            : !genderModel.installed && genderModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                              : genderModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                : genderModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                  : 'bg-slate-700/60 text-slate-300'
                           }`}>
                           {genderModel.status === 'downloading' ? `Downloading ${clampProgress(genderModel.progress)}%`
-                            : genderModel.status === 'error' ? 'Error'
-                              : genderModel.installed ? '✓ Installed' : 'Not installed'}
+                            : genderModel.installed ? '✓ Installed'
+                              : genderModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(genderModel.progress)}%`
+                                : genderModel.status === 'error' ? 'Error' : 'Not installed'}
                         </span>
                       </div>
                       <p className="mt-1 text-xs leading-relaxed text-slate-500">
@@ -4569,7 +4586,16 @@ function App() {
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
-                      {genderModel.status === 'not_installed' && !genderConfirm && (
+                      {(genderModel.status === 'error' || (genderModel.status === 'not_installed' && genderModel.downloaded_mb >= 1)) && (
+                        <button
+                          onClick={() => { setGenderConfirm(false); void runModelAction('dl-gender', downloadGender); }}
+                          disabled={modelBusy !== null}
+                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                        >
+                          {genderModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
+                        </button>
+                      )}
+                      {genderModel.status === 'not_installed' && genderModel.downloaded_mb < 1 && !genderConfirm && (
                         <button
                           onClick={() => setGenderConfirm(true)}
                           disabled={modelBusy !== null}
@@ -4578,7 +4604,7 @@ function App() {
                           Download
                         </button>
                       )}
-                      {genderModel.status === 'not_installed' && genderConfirm && (
+                      {genderModel.status === 'not_installed' && genderModel.downloaded_mb < 1 && genderConfirm && (
                         <>
                           <button
                             onClick={() => { setGenderConfirm(false); void runModelAction('dl-gender', downloadGender); }}
@@ -4595,7 +4621,7 @@ function App() {
                           </button>
                         </>
                       )}
-                      {genderModel.installed && genderModel.status !== 'downloading' && (
+                      {(genderModel.installed || genderModel.downloaded_mb >= 1) && genderModel.status !== 'downloading' && (
                         <button
                           onClick={() => void runModelAction('del-gender', deleteGender)}
                           disabled={modelBusy !== null}
@@ -4606,12 +4632,12 @@ function App() {
                       )}
                     </div>
                   </div>
-                  {genderModel.status === 'downloading' && (
+                  {(genderModel.status === 'downloading' || (!genderModel.installed && genderModel.downloaded_mb >= 1)) && (
                     <div className="mt-3">
                       <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500 transition-all" style={{ width: `${clampProgress(genderModel.progress)}%` }} />
+                        <div className={`h-full rounded-full transition-all ${genderModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(genderModel.progress)}%` }} />
                       </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{genderModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(genderModel.total_mb)} MB</p>
+                      <p className="mt-1 text-[10px] text-slate-500">{genderModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(genderModel.total_mb)} MB{genderModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
                     </div>
                   )}
                   {genderModel.status === 'error' && genderModel.error && (
@@ -4626,13 +4652,15 @@ function App() {
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                         <p className="text-sm font-medium text-slate-200">{demucsModel.name}</p>
                         <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${demucsModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : demucsModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                              : demucsModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                : 'bg-slate-700/60 text-slate-300'
+                            : !demucsModel.installed && demucsModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                              : demucsModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                : demucsModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                  : 'bg-slate-700/60 text-slate-300'
                           }`}>
                           {demucsModel.status === 'downloading' ? `Downloading ${clampProgress(demucsModel.progress)}%`
-                            : demucsModel.status === 'error' ? 'Error'
-                              : demucsModel.installed ? '✓ Installed' : 'Not installed'}
+                            : demucsModel.installed ? '✓ Installed'
+                              : demucsModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(demucsModel.progress)}%`
+                                : demucsModel.status === 'error' ? 'Error' : 'Not installed'}
                         </span>
                       </div>
                       <p className="mt-1 text-xs leading-relaxed text-slate-500">
@@ -4648,10 +4676,10 @@ function App() {
                           disabled={modelBusy !== null}
                           className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
                         >
-                          {demucsModel.status === 'error' ? 'Retry' : 'Download'}
+                          {demucsModel.downloaded_mb >= 1 ? 'Resume' : demucsModel.status === 'error' ? 'Retry' : 'Download'}
                         </button>
                       )}
-                      {demucsModel.installed && demucsModel.status !== 'downloading' && (
+                      {(demucsModel.installed || demucsModel.downloaded_mb >= 1) && demucsModel.status !== 'downloading' && (
                         <button
                           onClick={() => void runModelAction('del-demucs', deleteDemucs)}
                           disabled={modelBusy !== null}
@@ -4662,12 +4690,12 @@ function App() {
                       )}
                     </div>
                   </div>
-                  {demucsModel.status === 'downloading' && (
+                  {(demucsModel.status === 'downloading' || (!demucsModel.installed && demucsModel.downloaded_mb >= 1)) && (
                     <div className="mt-3">
                       <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500 transition-all" style={{ width: `${clampProgress(demucsModel.progress)}%` }} />
+                        <div className={`h-full rounded-full transition-all ${demucsModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(demucsModel.progress)}%` }} />
                       </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{demucsModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(demucsModel.total_mb)} MB</p>
+                      <p className="mt-1 text-[10px] text-slate-500">{demucsModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(demucsModel.total_mb)} MB{demucsModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
                     </div>
                   )}
                   {demucsModel.status === 'error' && demucsModel.error && (
@@ -4683,13 +4711,15 @@ function App() {
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                         <p className="text-sm font-medium text-slate-200">{voxcpmModel.name}</p>
                         <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${voxcpmModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : voxcpmModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                              : voxcpmModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                : 'bg-slate-700/60 text-slate-300'
+                            : !voxcpmModel.installed && voxcpmModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                              : voxcpmModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                : voxcpmModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                  : 'bg-slate-700/60 text-slate-300'
                           }`}>
                           {voxcpmModel.status === 'downloading' ? `Downloading ${clampProgress(voxcpmModel.progress)}%`
-                            : voxcpmModel.status === 'error' ? 'Error'
-                              : voxcpmModel.installed ? '✓ Installed' : 'Not installed'}
+                            : voxcpmModel.installed ? '✓ Installed'
+                              : voxcpmModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(voxcpmModel.progress)}%`
+                                : voxcpmModel.status === 'error' ? 'Error' : 'Not installed'}
                         </span>
                       </div>
                       <p className="mt-1 text-xs leading-relaxed text-slate-500">
@@ -4699,7 +4729,16 @@ function App() {
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
-                      {voxcpmModel.status === 'not_installed' && !voxcpmConfirm && (
+                      {(voxcpmModel.status === 'error' || (voxcpmModel.status === 'not_installed' && voxcpmModel.downloaded_mb >= 1)) && (
+                        <button
+                          onClick={() => { setVoxcpmConfirm(false); void runModelAction('dl-voxcpm2', () => downloadVoxcpm()); }}
+                          disabled={modelBusy !== null}
+                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                        >
+                          {voxcpmModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
+                        </button>
+                      )}
+                      {voxcpmModel.status === 'not_installed' && voxcpmModel.downloaded_mb < 1 && !voxcpmConfirm && (
                         <button
                           onClick={() => setVoxcpmConfirm(true)}
                           disabled={modelBusy !== null}
@@ -4708,7 +4747,7 @@ function App() {
                           Download
                         </button>
                       )}
-                      {voxcpmModel.status === 'not_installed' && voxcpmConfirm && (
+                      {voxcpmModel.status === 'not_installed' && voxcpmModel.downloaded_mb < 1 && voxcpmConfirm && (
                         <>
                           <button
                             onClick={() => { setVoxcpmConfirm(false); void runModelAction('dl-voxcpm2', () => downloadVoxcpm()); }}
@@ -4725,7 +4764,7 @@ function App() {
                           </button>
                         </>
                       )}
-                      {voxcpmModel.installed && voxcpmModel.status !== 'downloading' && (
+                      {(voxcpmModel.installed || voxcpmModel.downloaded_mb >= 1) && voxcpmModel.status !== 'downloading' && (
                         <button
                           onClick={() => void runModelAction('del-voxcpm2', () => deleteVoxcpm())}
                           disabled={modelBusy !== null}
@@ -4736,12 +4775,12 @@ function App() {
                       )}
                     </div>
                   </div>
-                  {voxcpmModel.status === 'downloading' && (
+                  {(voxcpmModel.status === 'downloading' || (!voxcpmModel.installed && voxcpmModel.downloaded_mb >= 1)) && (
                     <div className="mt-3">
                       <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500 transition-all" style={{ width: `${clampProgress(voxcpmModel.progress)}%` }} />
+                        <div className={`h-full rounded-full transition-all ${voxcpmModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(voxcpmModel.progress)}%` }} />
                       </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{voxcpmModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(voxcpmModel.total_mb)} MB</p>
+                      <p className="mt-1 text-[10px] text-slate-500">{voxcpmModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(voxcpmModel.total_mb)} MB{voxcpmModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
                     </div>
                   )}
                   {voxcpmModel.status === 'error' && voxcpmModel.error && (

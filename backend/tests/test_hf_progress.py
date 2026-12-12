@@ -292,3 +292,32 @@ def test_progress_survives_a_failing_callback():
 
     progress = hf_progress._Progress(boom)
     progress.bytes(10, 100)  # must not raise
+
+
+def test_incomplete_read_network_drop_formats_clean_resumable_message():
+    raw_err = RuntimeError(
+        "('Connection broken: IncompleteRead(2240411007 bytes read, 2339669585 more expected)', "
+        "IncompleteRead(2240411007 bytes read, 2339669585 more expected))"
+    )
+    assert hf_progress.is_network_error(raw_err)
+    msg = hf_progress.format_download_error(raw_err, downloaded_mb=2489.6, total_mb=4730)
+    assert 'IncompleteRead' not in msg
+    assert '2,490 MB' in msg
+    assert '4,730 MB' in msg
+    assert 'Resume' in msg
+
+
+def test_partial_voxcpm_files_on_disk_are_reported_after_restart(monkeypatch, tmp_path):
+    from backend.app import model_manager, voxcpm_local
+
+    monkeypatch.setenv('DUBVIBE_MODELS_DIR', str(tmp_path))
+    cache_dl = voxcpm_local.model_dir() / '.cache' / 'huggingface' / 'download'
+    cache_dl.mkdir(parents=True)
+    # Simulate 100 MB of incomplete weights saved before internet dropped
+    (cache_dl / 'weights.incomplete').write_bytes(b'\0' * (100 * 1024 * 1024))
+    model_manager._DOWNLOADS.pop(model_manager.VOXCPM_JOB_ID, None)
+
+    snap = model_manager.voxcpm_status()
+    assert snap['installed'] is False
+    assert snap['downloaded_mb'] >= 99.9
+    assert snap['progress'] >= 2

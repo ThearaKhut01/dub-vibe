@@ -65,25 +65,40 @@ def download(progress_cb=None) -> None:
     """Blocking download of the NLLB model into the shared model store.
 
     progress_cb receives a 0-100 percent estimated from the bytes on disk, since
-    snapshot_download does not expose byte progress.
+    snapshot_download does not expose byte progress. Retries brief network drops.
     """
     import threading as _threading
+    import time
     from huggingface_hub import snapshot_download
+    from . import hf_progress
 
     target = nllb_model_dir()
     done = _threading.Event()
+    expected = NLLB_SIZE_MB * 1024 * 1024
+
+    def report_disk_progress() -> None:
+        written = sum(f.stat().st_size for f in target.rglob('*') if f.is_file())
+        if progress_cb and written > 0:
+            progress_cb(min(99, int(written * 100 / expected)))
 
     def watch() -> None:
-        expected = NLLB_SIZE_MB * 1024 * 1024
         while not done.wait(1.0):
-            written = sum(f.stat().st_size for f in target.rglob('*') if f.is_file())
-            if progress_cb:
-                progress_cb(min(99, int(written * 100 / expected)))
+            report_disk_progress()
 
+    report_disk_progress()
     watcher = _threading.Thread(target=watch, daemon=True)
     watcher.start()
+    retry_delays = (2.0, 4.0)
     try:
-        snapshot_download(repo_id=NLLB_REPO, local_dir=str(target), allow_patterns=_MODEL_FILES)
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                snapshot_download(repo_id=NLLB_REPO, local_dir=str(target), allow_patterns=_MODEL_FILES)
+                break
+            except Exception as error:
+                if attempt < len(retry_delays) and hf_progress.is_network_error(error):
+                    time.sleep(retry_delays[attempt])
+                    continue
+                raise
     finally:
         done.set()
         watcher.join(timeout=2)

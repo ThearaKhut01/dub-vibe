@@ -301,7 +301,14 @@ def start_download() -> dict:
                 downloaded_mb=float(job['total_mb']),
             )
         except Exception as error:  # noqa: BLE001
-            job.update(status='error', error=str(error))
+            from . import hf_progress
+
+            err_text = hf_progress.format_download_error(
+                error,
+                downloaded_mb=float(job.get('downloaded_mb', 0) or 0),
+                total_mb=float(job.get('total_mb', 0) or 0),
+            )
+            job.update(status='error', error=err_text)
 
     threading.Thread(target=worker, name='download-cuda-pack', daemon=True).start()
     return job
