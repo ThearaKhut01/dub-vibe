@@ -2993,8 +2993,13 @@ async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
         # Run Demucs in-process: this works identically in development and in
         # the packaged desktop app (a frozen exe cannot run "python -m demucs").
         from demucs.separate import main as demucs_main
+        import torch
 
         device, _ = model_manager.resolve_device_compute()
+        # Demucs runs on PyTorch (not ctranslate2). Packaged builds ship CPU-only
+        # PyTorch, so only pass 'cuda' when torch itself has CUDA compiled & available.
+        if device == 'cuda' and not torch.cuda.is_available():
+            device = 'cpu'
         tap = _ProgressTap(sys.stderr)
         old_stderr = sys.stderr
         sys.stderr = tap  # type: ignore[assignment]

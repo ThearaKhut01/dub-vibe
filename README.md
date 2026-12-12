@@ -62,6 +62,8 @@ If the app was already running when FFmpeg was installed and an export failed wi
 The path examples elsewhere in this README use `C:\dub-vibe`; substitute `D:\dub-vibe` on this machine.
 
 ## Building the Windows app
+cd D:\dub-vibe
+npm.cmd run build:installer
 
 ```bat
 cd C:\dub-vibe
