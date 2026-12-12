@@ -144,9 +144,14 @@ export type MultiVideoStatus =
 
 export interface MultiVideoItem {
   id: string;
-  file: File;
+  name: string;
+  size: number;
+  file?: File;
+  localPath?: string;
   relativePath: string;
   status: MultiVideoStatus;
+  progress?: number;
+  progressDetail?: string;
   projectId?: string;
   error?: string;
   exportedFiles?: string[];
@@ -162,6 +167,9 @@ interface MultiVideoModalProps {
   batchRunning: boolean;
   stopRequested: boolean;
   mergeBusy: boolean;
+  pickerBusy?: boolean;
+  activeStepProgress?: number;
+  activeStepDetail?: string;
   autoExport: boolean;
   onAutoExportChange: (value: boolean) => void;
   autoSeparate: boolean;
@@ -177,6 +185,8 @@ interface MultiVideoModalProps {
   autoDubAfterMerge: boolean;
   onAutoDubAfterMergeChange: (value: boolean) => void;
   onAddFiles: (files: File[], folderLabel?: string | null) => void;
+  onNativeAddFiles?: () => void;
+  onNativeSelectFolder?: () => void;
   onRemoveItem: (id: string) => void;
   onMoveItem: (id: string, direction: -1 | 1) => void;
   onClearFinished: () => void;
@@ -216,6 +226,9 @@ export function MultiVideoModal({
   batchRunning,
   stopRequested,
   mergeBusy,
+  pickerBusy = false,
+  activeStepProgress = 0,
+  activeStepDetail = '',
   autoExport,
   onAutoExportChange,
   autoSeparate,
@@ -231,6 +244,8 @@ export function MultiVideoModal({
   autoDubAfterMerge,
   onAutoDubAfterMergeChange,
   onAddFiles,
+  onNativeAddFiles,
+  onNativeSelectFolder,
   onRemoveItem,
   onMoveItem,
   onClearFinished,
@@ -250,13 +265,14 @@ export function MultiVideoModal({
     const done = items.filter((item) => item.status === 'done').length;
     const failed = items.filter((item) => item.status === 'failed').length;
     const pending = items.filter((item) => item.status === 'queued').length;
-    const totalBytes = items.reduce((sum, item) => sum + item.file.size, 0);
+    const totalBytes = items.reduce((sum, item) => sum + item.size, 0);
     return { done, failed, pending, totalBytes };
   }, [items]);
 
   if (!open) return null;
 
-  const busy = batchRunning || mergeBusy;
+  const busy = batchRunning || mergeBusy || pickerBusy;
+  const clampedStepPct = Math.max(0, Math.min(100, Math.round(activeStepProgress || 0)));
   const completedRatio = items.length ? Math.round(((stats.done + stats.failed) / items.length) * 100) : 0;
 
   return (
@@ -346,19 +362,25 @@ export function MultiVideoModal({
             <button
               type="button"
               disabled={busy}
-              onClick={() => addFilesInputRef.current?.click()}
+              onClick={() => {
+                if (onNativeAddFiles) onNativeAddFiles();
+                else addFilesInputRef.current?.click();
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-40"
             >
-              <Plus size={13} />
+              {pickerBusy ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
               Add Videos
             </button>
             <button
               type="button"
               disabled={busy}
-              onClick={() => addFolderInputRef.current?.click()}
+              onClick={() => {
+                if (onNativeSelectFolder) onNativeSelectFolder();
+                else addFolderInputRef.current?.click();
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
             >
-              <FolderOpen size={13} />
+              {pickerBusy ? <Loader2 size={13} className="animate-spin" /> : <FolderOpen size={13} />}
               Select Folder
             </button>
             <input
@@ -489,6 +511,25 @@ export function MultiVideoModal({
           )}
         </div>
 
+        {/* Live merge progress */}
+        {mode === 'merge' && mergeBusy && (
+          <div className="border-b border-violet-500/25 bg-violet-500/10 px-5 py-3">
+            <div className="mb-1.5 flex items-center justify-between text-xs">
+              <span className="inline-flex items-center gap-2 font-medium text-violet-100">
+                <Loader2 size={13} className="animate-spin text-violet-300" />
+                {activeStepDetail || `Merging ${items.length} videos into 1 timeline…`}
+              </span>
+              <span className="font-mono text-violet-200">{Math.max(5, clampedStepPct)}%</span>
+            </div>
+            <div className="h-2 overflow-hidden rounded-full bg-slate-900">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-violet-500 to-sky-400 transition-all duration-300"
+                style={{ width: `${Math.max(5, clampedStepPct)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Overall batch progress */}
         {mode === 'batch' && (batchRunning || stats.done > 0 || stats.failed > 0) && items.length > 0 && (
           <div className="border-b border-white/10 bg-slate-900/60 px-5 py-2.5">
@@ -547,11 +588,11 @@ export function MultiVideoModal({
                         <span className="w-6 shrink-0 font-mono text-[11px] text-slate-500">#{idx + 1}</span>
                         <div className="min-w-0">
                           <p className="truncate text-xs font-medium text-slate-100" title={item.relativePath}>
-                            {item.file.name}
+                            {item.name}
                           </p>
                           <p className="truncate text-[10px] text-slate-500">
-                            {formatSize(item.file.size)}
-                            {item.relativePath !== item.file.name ? ` · ${item.relativePath}` : ''}
+                            {formatSize(item.size)}
+                            {item.relativePath !== item.name ? ` · ${item.relativePath}` : ''}
                             {item.exportedFiles?.length ? ` · saved ${item.exportedFiles.join(', ')}` : ''}
                           </p>
                         </div>
@@ -603,6 +644,20 @@ export function MultiVideoModal({
                         </button>
                       </div>
                     </div>
+                    {isActive && (
+                      <div className="mt-2">
+                        <div className="h-1.5 overflow-hidden rounded-full bg-slate-900">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-sky-500 to-emerald-400 transition-all duration-300"
+                            style={{ width: `${Math.max(6, item.progress ?? clampedStepPct)}%` }}
+                          />
+                        </div>
+                        <div className="mt-1 flex items-center justify-between text-[10px] text-sky-200/80">
+                          <span className="truncate pr-2">{item.progressDetail || activeStepDetail || badge.label}</span>
+                          <span className="shrink-0 font-mono">{Math.max(0, Math.min(100, Math.round(item.progress ?? clampedStepPct)))}%</span>
+                        </div>
+                      </div>
+                    )}
                     {item.error && (
                       <p className="mt-1.5 rounded bg-rose-950/60 px-2 py-1 text-[11px] text-rose-200">
                         {item.error}

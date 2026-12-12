@@ -2255,30 +2255,13 @@ async def create_project(payload: ProjectRequest) -> ProjectSummary:
     return project
 
 
-@app.post('/api/projects/{project_id}/media')
-async def upload_project_media(project_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
-    project = projects.get(project_id)
-    if project is None:
-        raise HTTPException(status_code=404, detail='Project not found')
-
-    original_name = Path(file.filename or 'video').name
-    extension = Path(original_name).suffix.lower()
-    if extension not in {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}:
-        raise HTTPException(status_code=415, detail='Choose an MP4, MOV, MKV, WebM, AVI, or M4V video')
-
-    media_dir = DATA_ROOT / project_id
-    media_dir.mkdir(parents=True, exist_ok=True)
-    destination = media_dir / f'original{extension}'
-    try:
-        with destination.open('wb') as output:
-            while chunk := await file.read(1024 * 1024):
-                output.write(chunk)
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
-    finally:
-        await file.close()
-
+async def _finalize_single_imported_media(
+    project_id: str,
+    project: dict[str, Any],
+    destination: Path,
+    original_name: str,
+) -> dict[str, Any]:
+    await emit_progress(project_id, 'Importing video', 90, f'Analyzing {original_name}...')
     project['media_path'] = str(destination)
     project['media_name'] = original_name
     project['has_media'] = True
@@ -2295,13 +2278,16 @@ async def upload_project_media(project_id: str, file: UploadFile = File(...)) ->
     ffprobe = find_media_tool('ffprobe')
     if ffprobe:
         try:
-            probe = subprocess.run(
-                [ffprobe, '-v', 'error', '-show_entries', 'format=duration:stream=width,height', '-of', 'json', str(destination)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            probe_data = json.loads(probe.stdout)
+            def _probe() -> dict[str, Any]:
+                probe = subprocess.run(
+                    [ffprobe, '-v', 'error', '-show_entries', 'format=duration:stream=width,height', '-of', 'json', str(destination)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return json.loads(probe.stdout)
+
+            probe_data = await run_in_threadpool(_probe)
             exact_duration = float(probe_data.get('format', {}).get('duration', 0))
             duration = int(exact_duration)
             metadata['duration'] = f'{duration // 3600:02}:{duration // 60 % 60:02}:{duration % 60:02}'
@@ -2321,12 +2307,55 @@ async def upload_project_media(project_id: str, file: UploadFile = File(...)) ->
             persist_project(project_id)
             raise HTTPException(status_code=415, detail=f'Could not read the uploaded video: {error}') from error
     persist_project(project_id)
+    await emit_progress(project_id, 'Importing video', 100, f'{original_name} imported ({metadata["duration"]} · {metadata["resolution"]})')
     return {
         'project_id': project_id,
         'filename': original_name,
         'size': destination.stat().st_size,
         **metadata,
     }
+
+
+@app.post('/api/projects/{project_id}/media')
+async def upload_project_media(project_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+
+    original_name = Path(file.filename or 'video').name
+    extension = Path(original_name).suffix.lower()
+    if extension not in {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}:
+        raise HTTPException(status_code=415, detail='Choose an MP4, MOV, MKV, WebM, AVI, or M4V video')
+
+    media_dir = DATA_ROOT / project_id
+    media_dir.mkdir(parents=True, exist_ok=True)
+    destination = media_dir / f'original{extension}'
+    await emit_progress(project_id, 'Importing video', 10, f'Saving {original_name}...')
+    try:
+        written = 0
+        last_pct = 10
+        expected_size = int(getattr(file, 'size', 0) or 0)
+        with destination.open('wb') as output:
+            while chunk := await file.read(1024 * 1024):
+                output.write(chunk)
+                written += len(chunk)
+                if expected_size > 0:
+                    pct = min(85, 10 + int(written * 75 / expected_size))
+                    if pct >= last_pct + 8:
+                        last_pct = pct
+                        await emit_progress(
+                            project_id,
+                            'Importing video',
+                            pct,
+                            f'Saving {original_name} ({written / 2**20:.0f} / {expected_size / 2**20:.0f} MB)...',
+                        )
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
+
+    return await _finalize_single_imported_media(project_id, project, destination, original_name)
 
 
 def _probe_media_stream_info(ffprobe: str, media_path: Path) -> dict[str, Any]:
@@ -2505,10 +2534,32 @@ async def merge_project_media(project_id: str, files: list[UploadFile] = File(..
                 pass
         raise
 
+    return await _finalize_merged_media(
+        project_id, project, part_paths, part_names, media_dir, chunks_dir, ffmpeg, ffprobe,
+    )
+
+
+async def _finalize_merged_media(
+    project_id: str,
+    project: dict[str, Any],
+    part_paths: list[Path],
+    part_names: list[str],
+    media_dir: Path,
+    chunks_dir: Path,
+    ffmpeg: str,
+    ffprobe: str,
+) -> dict[str, Any]:
+    total_parts = len(part_paths)
     try:
-        probes = [await run_in_threadpool(_probe_media_stream_info, ffprobe, p) for p in part_paths]
+        probes: list[dict[str, Any]] = []
+        for idx, p in enumerate(part_paths, start=1):
+            pct = 60 + int((idx - 1) * 18 / max(1, total_parts))
+            await emit_progress(project_id, 'Importing video', pct, f'Analyzing video {idx} of {total_parts}: {part_names[idx - 1]}...')
+            probes.append(await run_in_threadpool(_probe_media_stream_info, ffprobe, p))
         destination = media_dir / 'original.mp4'
+        await emit_progress(project_id, 'Importing video', 82, f'Merging {total_parts} videos into timeline...')
         method = await run_in_threadpool(_concat_videos_ffmpeg, ffmpeg, part_paths, probes, destination, media_dir)
+        await emit_progress(project_id, 'Importing video', 95, 'Verifying combined video...')
         final_info = await run_in_threadpool(_probe_media_stream_info, ffprobe, destination)
     except (OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
         shutil.rmtree(chunks_dir, ignore_errors=True)
@@ -2555,6 +2606,7 @@ async def merge_project_media(project_id: str, files: list[UploadFile] = File(..
     project['media_resolution'] = resolution_str
     project['media_size'] = destination.stat().st_size
     persist_project(project_id)
+    await emit_progress(project_id, 'Importing video', 100, f'Merged {total_parts} videos ({duration_str} · {resolution_str})')
 
     return {
         'project_id': project_id,
@@ -2566,6 +2618,151 @@ async def merge_project_media(project_id: str, files: list[UploadFile] = File(..
         'chunks': built_chunks,
         'method': method,
     }
+
+
+@app.post('/api/local-media/pick-files')
+async def pick_local_video_files(multiple: bool = True) -> dict[str, Any]:
+    """Open the native OS video picker so Chromium never prompts an untrusted upload dialog."""
+    from . import local_picker
+
+    return await run_in_threadpool(local_picker.pick_video_files, multiple)
+
+
+@app.post('/api/local-media/pick-folder')
+async def pick_local_video_folder() -> dict[str, Any]:
+    """Open the native OS folder picker and list all videos inside in natural part order."""
+    from . import local_picker
+
+    return await run_in_threadpool(local_picker.pick_video_folder)
+
+
+@app.post('/api/projects/{project_id}/media/from-local')
+async def import_project_media_from_local(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Import a local video file directly from disk with live progress (no browser upload)."""
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+
+    raw_path = str(payload.get('path') or '').strip()
+    if not raw_path:
+        raise HTTPException(status_code=400, detail='A local video path is required')
+    source = Path(raw_path).expanduser()
+    extension = source.suffix.lower()
+    if extension not in {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}:
+        raise HTTPException(status_code=415, detail='Choose an MP4, MOV, MKV, WebM, AVI, or M4V video')
+    if not source.is_file():
+        raise HTTPException(status_code=404, detail=f'Video file not found: {source.name}')
+
+    original_name = source.name
+    media_dir = DATA_ROOT / project_id
+    media_dir.mkdir(parents=True, exist_ok=True)
+    destination = media_dir / f'original{extension}'
+    total_bytes = max(1, source.stat().st_size)
+    await emit_progress(project_id, 'Importing video', 8, f'Importing {original_name}...')
+
+    try:
+        copied = 0
+        last_pct = 8
+        with source.open('rb') as src_fh, destination.open('wb') as dst_fh:
+            while True:
+                buf = await run_in_threadpool(src_fh.read, 4 * 1024 * 1024)
+                if not buf:
+                    break
+                await run_in_threadpool(dst_fh.write, buf)
+                copied += len(buf)
+                pct = min(86, 8 + int(copied * 78 / total_bytes))
+                if pct >= last_pct + 6:
+                    last_pct = pct
+                    await emit_progress(
+                        project_id,
+                        'Importing video',
+                        pct,
+                        f'Importing {original_name} ({copied / 2**20:.0f} / {total_bytes / 2**20:.0f} MB)...',
+                    )
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+
+    return await _finalize_single_imported_media(project_id, project, destination, original_name)
+
+
+@app.post('/api/projects/{project_id}/media/merge-local')
+async def merge_project_media_from_local(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Merge multiple local part videos directly on disk with live progress."""
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+
+    raw_paths = payload.get('paths')
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise HTTPException(status_code=400, detail='Select at least one video file to merge')
+    if len(raw_paths) == 1:
+        res = await import_project_media_from_local(project_id, {'path': raw_paths[0]})
+        return {**res, 'merged_count': 1, 'chunks': [], 'method': 'single'}
+
+    allowed_exts = {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}
+    sources: list[Path] = []
+    for raw in raw_paths:
+        src = Path(str(raw or '').strip()).expanduser()
+        if src.suffix.lower() not in allowed_exts:
+            raise HTTPException(
+                status_code=415,
+                detail=f'Unsupported video file "{src.name}". Use MP4, MOV, MKV, WebM, AVI, or M4V.',
+            )
+        if not src.is_file():
+            raise HTTPException(status_code=404, detail=f'Video file not found: {src.name}')
+        sources.append(src)
+
+    ffmpeg = find_media_tool('ffmpeg')
+    ffprobe = find_media_tool('ffprobe')
+    if not ffmpeg or not ffprobe:
+        raise HTTPException(status_code=503, detail='FFmpeg and ffprobe must be installed to merge videos')
+
+    media_dir = DATA_ROOT / project_id
+    media_dir.mkdir(parents=True, exist_ok=True)
+    chunks_dir = media_dir / 'chunks'
+    shutil.rmtree(chunks_dir, ignore_errors=True)
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+
+    total_bytes = max(1, sum(s.stat().st_size for s in sources))
+    copied_total = 0
+    last_pct = 5
+    part_paths: list[Path] = []
+    part_names: list[str] = []
+    try:
+        for idx, src in enumerate(sources, start=1):
+            part_dest = chunks_dir / f'part_{idx:03d}{src.suffix.lower()}'
+            await emit_progress(
+                project_id,
+                'Importing video',
+                max(5, last_pct),
+                f'Importing part {idx} of {len(sources)}: {src.name}...',
+            )
+            with src.open('rb') as src_fh, part_dest.open('wb') as dst_fh:
+                while True:
+                    buf = await run_in_threadpool(src_fh.read, 4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    await run_in_threadpool(dst_fh.write, buf)
+                    copied_total += len(buf)
+                    pct = min(58, 5 + int(copied_total * 53 / total_bytes))
+                    if pct >= last_pct + 5:
+                        last_pct = pct
+                        await emit_progress(
+                            project_id,
+                            'Importing video',
+                            pct,
+                            f'Importing part {idx}/{len(sources)}: {src.name} ({copied_total / 2**20:.0f} / {total_bytes / 2**20:.0f} MB)...',
+                        )
+            part_paths.append(part_dest)
+            part_names.append(src.name)
+    except Exception:
+        shutil.rmtree(chunks_dir, ignore_errors=True)
+        raise
+
+    return await _finalize_merged_media(
+        project_id, project, part_paths, part_names, media_dir, chunks_dir, ffmpeg, ffprobe,
+    )
 
 
 def _duck_ratio(level: float) -> float:

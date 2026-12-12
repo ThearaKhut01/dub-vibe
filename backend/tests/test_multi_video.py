@@ -188,3 +188,50 @@ def test_named_batch_export_writes_distinct_files_into_shared_folder(monkeypatch
     finally:
         for pid in created_ids:
             main.projects.pop(pid, None)
+
+
+def test_local_picker_folder_scan_handles_unicode_and_natural_part_order(tmp_path):
+    from backend.app import local_picker
+
+    folder = tmp_path / '极品皇太子第2季-0451a07cea0d'
+    folder.mkdir()
+    for name in ('ep10.mp4', 'ep2.mp4', 'ep1.mp4', 'readme.txt'):
+        (folder / name).write_bytes(b'data')
+
+    found = local_picker.scan_video_folder(folder)
+    assert [entry['name'] for entry in found] == ['ep1.mp4', 'ep2.mp4', 'ep10.mp4']
+    assert all(entry['relative_path'].startswith('极品皇太子第2季-0451a07cea0d/') for entry in found)
+
+
+def test_import_and_merge_from_local_paths_without_browser_upload(monkeypatch, tmp_path):
+    ffmpeg = main.find_media_tool('ffmpeg')
+    ffprobe = main.find_media_tool('ffprobe')
+    if not ffmpeg or not ffprobe:
+        pytest.skip('ffmpeg/ffprobe unavailable')
+
+    _setup_temp_db(monkeypatch, tmp_path)
+    p1 = tmp_path / '极品_part1.mp4'
+    p2 = tmp_path / '极品_part2.mp4'
+    _make_sample_mp4(ffmpeg, p1, width=320, height=180, duration=0.5, with_audio=True)
+    _make_sample_mp4(ffmpeg, p2, width=320, height=180, duration=0.5, with_audio=True)
+
+    client = TestClient(main.app)
+    single_proj = client.post('/api/projects', json={'name': 'local-single', 'mode': 'DUB'}).json()
+    merge_proj = client.post('/api/projects', json={'name': 'local-merge', 'mode': 'DUB'}).json()
+    try:
+        r_single = client.post(f"/api/projects/{single_proj['id']}/media/from-local", json={'path': str(p1)})
+        assert r_single.status_code == 200, r_single.text
+        assert r_single.json()['resolution'] == '320x180'
+
+        r_merge = client.post(
+            f"/api/projects/{merge_proj['id']}/media/merge-local",
+            json={'paths': [str(p1), str(p2)]},
+        )
+        assert r_merge.status_code == 200, r_merge.text
+        body = r_merge.json()
+        assert body['merged_count'] == 2
+        assert body['method'] == 'copy'
+        assert len(body['chunks']) == 2
+    finally:
+        main.projects.pop(single_proj['id'], None)
+        main.projects.pop(merge_proj['id'], None)

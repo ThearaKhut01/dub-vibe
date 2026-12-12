@@ -33,8 +33,9 @@ import {
   ShieldCheck,
   Layers,
   ChevronDown,
+  Loader2,
 } from 'lucide-react';
-import { fetchWithTimeout, useStudioStore } from './store/useStudioStore';
+import { fetchWithTimeout, useStudioStore, type LocalPickedVideo } from './store/useStudioStore';
 import type { QualityReport } from './types';
 import { usePreviewLayout } from './store/usePreviewLayout';
 import { useDesignStore } from './store/useDesignStore';
@@ -165,7 +166,11 @@ function App() {
     clearAllProjects,
     createProject,
     uploadMedia,
+    importLocalMedia,
     mergeMedia,
+    mergeLocalMedia,
+    pickLocalVideos,
+    pickLocalFolder,
     runChunk,
     runSeparate,
     runWorkflowStep,
@@ -280,6 +285,8 @@ function App() {
   const [batchStopRequested, setBatchStopRequested] = useState(false);
   const batchStopRef = useRef(false);
   const [mergeBusy, setMergeBusy] = useState(false);
+  const [pickerBusy, setPickerBusy] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
   const [batchAutoExport, setBatchAutoExport] = useState(() => localStorage.getItem('dubvibe-batch-auto-export') !== 'false');
   const [batchOutputFolder, setBatchOutputFolder] = useState(() => localStorage.getItem('dubvibe-batch-export-folder') ?? '');
   const [batchPickedFolder, setBatchPickedFolder] = useState<FileSystemDirectoryHandle | null>(null);
@@ -1038,7 +1045,7 @@ function App() {
   };
 
   const handleImport = async (file?: File) => {
-    if (!file) return;
+    if (!file || importBusy) return;
     if (videoUrl && videoUrl.startsWith('blob:')) {
       URL.revokeObjectURL(videoUrl);
     }
@@ -1053,17 +1060,46 @@ function App() {
     stopPreviewAudio();
     setImportedFile(file);
     setProjectName(file.name.replace(/\.[^.]+$/, ''));
-    setNotice(`Uploading ${file.name} to the local processing service...`);
+    setImportBusy(true);
+    setBusy(true);
+    setNotice(`Importing ${file.name}…`);
     try {
       // One studio now: the legacy mode field is kept as 'DUB' for the project
       // record; nothing in the app branches on it any more.
       const projectMode = 'DUB';
       const created = await createProject(file.name.replace(/\.[^.]+$/, ''), projectMode, targetLanguage);
-      await uploadMedia(created.id, file);
+      await uploadMedia(created.id, file, (_pct, detail) => {
+        setNotice(detail);
+      });
+      await refreshProjects();
       setNotice(`${file.name} imported. Ready to transcribe.`);
     } catch (error) {
       console.warn('Project API unavailable', error);
       setNotice(error instanceof Error ? error.message : 'Could not import the video into the local project.');
+    } finally {
+      setImportBusy(false);
+      setBusy(false);
+    }
+  };
+
+  const handleImportLocal = async (entry: LocalPickedVideo) => {
+    if (!entry?.path || importBusy) return;
+    resetWorkspaceUi();
+    const stem = videoStem(entry.name);
+    setProjectName(stem);
+    setImportBusy(true);
+    setBusy(true);
+    setNotice(`Importing ${entry.name}…`);
+    try {
+      const created = await createProject(stem, 'DUB', targetLanguage);
+      await importLocalMedia(created.id, entry.path, entry.name);
+      await refreshProjects();
+      setNotice(`${entry.name} imported. Ready to transcribe.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not import the selected local video.');
+    } finally {
+      setImportBusy(false);
+      setBusy(false);
     }
   };
 
@@ -1074,15 +1110,17 @@ function App() {
       return;
     }
     setMultiVideoItems((prev) => {
-      const seen = new Set(prev.map((item) => `${item.relativePath}|${item.file.size}|${item.file.lastModified}`));
+      const seen = new Set(prev.map((item) => `${item.relativePath}|${item.size}`));
       const appended: MultiVideoItem[] = [];
       for (const file of sorted) {
         const rel = fileRelativePath(file);
-        const sig = `${rel}|${file.size}|${file.lastModified}`;
+        const sig = `${rel}|${file.size}`;
         if (seen.has(sig)) continue;
         seen.add(sig);
         appended.push({
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: file.name,
+          size: file.size,
           file,
           relativePath: rel,
           status: 'queued',
@@ -1097,6 +1135,80 @@ function App() {
     });
     setShowMultiVideo(true);
     setNotice(`Added ${sorted.length} video${sorted.length === 1 ? '' : 's'} to Multi-Video Dub.`);
+  };
+
+  const enqueueLocalMultiVideos = (entries: LocalPickedVideo[], folderLabel?: string | null) => {
+    if (!entries.length) {
+      setNotice('No supported video files (.mp4, .mov, .mkv, .webm, .avi, .m4v) were found in that folder.');
+      return;
+    }
+    setMultiVideoItems((prev) => {
+      const seen = new Set(prev.map((item) => item.localPath || `${item.relativePath}|${item.size}`));
+      const appended: MultiVideoItem[] = [];
+      for (const entry of entries) {
+        const sig = entry.path || `${entry.relative_path}|${entry.size}`;
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        appended.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: entry.name,
+          size: entry.size,
+          localPath: entry.path,
+          relativePath: entry.relative_path || entry.name,
+          status: 'queued',
+        });
+      }
+      return [...prev, ...appended];
+    });
+    setMergeProjectName((prev) => {
+      if (prev.trim()) return prev;
+      if (folderLabel && folderLabel.trim()) return folderLabel.trim();
+      return `${videoStem(entries[0].name)} (${entries.length} parts)`;
+    });
+    setShowMultiVideo(true);
+    setNotice(`Added ${entries.length} video${entries.length === 1 ? '' : 's'} to Multi-Video Dub.`);
+  };
+
+  const openVideoPicker = async (options?: { singleOnly?: boolean; forceQueue?: boolean }) => {
+    const singleOnly = Boolean(options?.singleOnly);
+    const forceQueue = Boolean(options?.forceQueue);
+    if (pickerBusy) return;
+    if (apiAvailable !== true) {
+      fileInputRef.current?.click();
+      return;
+    }
+    setPickerBusy(true);
+    try {
+      const picked = await pickLocalVideos(!singleOnly);
+      if (picked.cancelled || !picked.files.length) return;
+      if (!forceQueue && (singleOnly || (picked.files.length === 1 && !showMultiVideo))) {
+        await handleImportLocal(picked.files[0]);
+        return;
+      }
+      enqueueLocalMultiVideos(picked.files, null);
+    } catch {
+      fileInputRef.current?.click();
+    } finally {
+      setPickerBusy(false);
+    }
+  };
+
+  const openFolderPicker = async () => {
+    if (pickerBusy) return;
+    if (apiAvailable !== true) {
+      folderInputRef.current?.click();
+      return;
+    }
+    setPickerBusy(true);
+    try {
+      const picked = await pickLocalFolder();
+      if (picked.cancelled) return;
+      enqueueLocalMultiVideos(picked.files, picked.folder_name);
+    } catch {
+      folderInputRef.current?.click();
+    } finally {
+      setPickerBusy(false);
+    }
   };
 
   const handleFileSelection = (fileList: FileList | null) => {
@@ -1174,12 +1286,21 @@ function App() {
     try {
       for (const item of snapshot) {
         if (batchStopRef.current) break;
-        const stem = videoStem(item.file.name);
+        const stem = videoStem(item.name);
         try {
-          updateMultiItem(item.id, { status: 'uploading', error: undefined });
+          updateMultiItem(item.id, { status: 'uploading', progress: 5, progressDetail: `Importing ${item.name}…`, error: undefined });
           const created = await createProject(stem, 'DUB', targetLanguage);
           updateMultiItem(item.id, { projectId: created.id });
-          await uploadMedia(created.id, item.file);
+          if (item.localPath) {
+            await importLocalMedia(created.id, item.localPath, item.name);
+          } else if (item.file) {
+            await uploadMedia(created.id, item.file, (pct, detail) => {
+              updateMultiItem(item.id, { progress: pct, progressDetail: detail });
+            });
+          } else {
+            throw new Error('Video source missing from queue item.');
+          }
+          updateMultiItem(item.id, { progress: undefined, progressDetail: undefined });
 
           if (autoSeparate && demucsModel?.installed) {
             updateMultiItem(item.id, { status: 'separating' });
@@ -1276,14 +1397,29 @@ function App() {
   const handleMergeMultiVideos = async () => {
     if (multiVideoItems.length < 2 || mergeBusy || batchRunning) return;
     setMergeBusy(true);
+    setImportBusy(true);
     setBusy(true);
-    const orderedFiles = multiVideoItems.map((item) => item.file);
-    const combinedName = mergeProjectName.trim() || `${videoStem(orderedFiles[0].name)} (${orderedFiles.length} parts)`;
-    setNotice(`Merging ${orderedFiles.length} videos into "${combinedName}"...`);
+    const combinedName = mergeProjectName.trim() || `${videoStem(multiVideoItems[0].name)} (${multiVideoItems.length} parts)`;
+    setNotice(`Merging ${multiVideoItems.length} videos into "${combinedName}"…`);
     try {
       resetWorkspaceUi();
       const created = await createProject(combinedName, 'DUB', targetLanguage);
-      const merged = await mergeMedia(created.id, orderedFiles);
+      const allLocal = multiVideoItems.every((item) => Boolean(item.localPath));
+      let merged: { mergedCount: number; method: string; duration: string; resolution: string };
+      if (allLocal) {
+        merged = await mergeLocalMedia(
+          created.id,
+          multiVideoItems.map((item) => item.localPath!),
+        );
+      } else {
+        const orderedFiles = multiVideoItems.map((item) => item.file).filter((f): f is File => Boolean(f));
+        if (orderedFiles.length !== multiVideoItems.length) {
+          throw new Error('Cannot mix drag-and-dropped browser files with native local paths in one merge; select all videos from Folder / Add Videos.');
+        }
+        merged = await mergeMedia(created.id, orderedFiles, (_pct, detail) => {
+          setNotice(detail);
+        });
+      }
       await refreshProjects();
       setShowMultiVideo(false);
       setMultiVideoItems([]);
@@ -1293,6 +1429,7 @@ function App() {
       );
       if (autoDubAfterMerge) {
         setMergeBusy(false);
+        setImportBusy(false);
         setBusy(false);
         await handleStartDub();
         return;
@@ -1301,6 +1438,7 @@ function App() {
       setNotice(error instanceof Error ? error.message : 'Could not merge the selected videos.');
     } finally {
       setMergeBusy(false);
+      setImportBusy(false);
       setBusy(false);
     }
   };
@@ -1365,7 +1503,7 @@ function App() {
   const handleExport = async () => {
     if (!hasMedia) {
       setNotice('Import a video before exporting.');
-      fileInputRef.current?.click();
+      void openVideoPicker();
       return;
     }
     setBusy(true);
@@ -1862,7 +2000,7 @@ function App() {
   const handleStartDub = async () => {
     if (!hasMedia) {
       setNotice('Import a video before starting the dubbing workflow.');
-      fileInputRef.current?.click();
+      void openVideoPicker();
       return;
     }
     setBusy(true);
@@ -1977,7 +2115,7 @@ function App() {
 
   const handleTopAction = (label: string) => {
     if (label === 'New Project' || label === 'Clear') handleClearProject();
-    if (label === 'Import' || label === 'Import Video') fileInputRef.current?.click();
+    if (label === 'Import' || label === 'Import Video') void openVideoPicker();
     if (label === 'Refresh') void handleRefresh();
     if (label === 'Save') handleSave();
     if (label === 'Preview') togglePlay();
@@ -2137,13 +2275,17 @@ function App() {
                 <button
                   type="button"
                   onClick={() => setShowImportMenu((open) => !open)}
-                  disabled={busy && !batchRunning}
+                  disabled={(busy && !batchRunning) || pickerBusy}
                   title="Import single video, multiple videos, or a folder"
                   aria-expanded={showImportMenu}
                   className="flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-slate-900/80 px-3 py-2 text-sm text-slate-200 transition hover:border-sky-500/60 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <Icon size={15} />
-                  Import
+                  {importBusy || pickerBusy ? <Loader2 size={15} className="animate-spin text-sky-400" /> : <Icon size={15} />}
+                  {pickerBusy
+                    ? 'Choosing…'
+                    : importBusy
+                      ? `Importing ${activeStep?.id === 'import' ? `${clampProgress(activeStep.progress)}%` : '…'}`
+                      : 'Import'}
                   {multiVideoItems.length > 0 && (
                     <span className="rounded-full bg-emerald-500/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
                       {multiVideoItems.length}
@@ -2155,10 +2297,10 @@ function App() {
                   <div className="absolute right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-xl border border-white/15 bg-slate-950 p-1 shadow-2xl">
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || pickerBusy}
                       onClick={() => {
                         setShowImportMenu(false);
-                        fileInputRef.current?.click();
+                        void openVideoPicker();
                       }}
                       className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
                     >
@@ -2170,10 +2312,10 @@ function App() {
                     </button>
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || pickerBusy}
                       onClick={() => {
                         setShowImportMenu(false);
-                        folderInputRef.current?.click();
+                        void openFolderPicker();
                       }}
                       className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
                     >
@@ -2453,8 +2595,8 @@ function App() {
                 {hasMedia && (
                   <>
                     <button
-                      onClick={() => fileInputRef.current?.click()}
-                      disabled={busy}
+                      onClick={() => void openVideoPicker({ singleOnly: true })}
+                      disabled={busy || pickerBusy}
                       title="Replace current video"
                       className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-800/80 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition disabled:opacity-40"
                     >
@@ -2492,7 +2634,27 @@ function App() {
               </div>
             </div>
 
-            {notice && <div role="status" className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-sm text-sky-100">{notice}</div>}
+            {notice && (
+              <div role="status" className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-sm text-sky-100">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="inline-flex items-center gap-2">
+                    {(importBusy || pickerBusy) && <Loader2 size={15} className="shrink-0 animate-spin text-sky-300" />}
+                    <span>{activeStep?.id === 'import' && importBusy ? activeStep.detail : notice}</span>
+                  </span>
+                  {importBusy && activeStep?.id === 'import' && (
+                    <span className="shrink-0 font-mono text-xs text-sky-200">{clampProgress(activeStep.progress)}%</span>
+                  )}
+                </div>
+                {importBusy && (
+                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-900/80">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-sky-400 to-violet-400 transition-all duration-300"
+                      style={{ width: `${Math.max(8, activeStep?.id === 'import' ? clampProgress(activeStep.progress) : 15)}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
             {(exportFiles || exportedParts.length > 0 || exportFolder) && <div className="flex flex-wrap items-center gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-3">
               <span className="mr-auto text-sm text-emerald-100">Export files</span>
               {exportFiles?.subtitlesUrl && <a href={exportFiles.subtitlesUrl} download={`${project.name || 'dubvibe'}-subtitles.vtt`} className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-slate-950/70 px-3 py-2 text-sm text-white hover:border-emerald-400/60">
@@ -2612,9 +2774,10 @@ function App() {
                       {hasMedia && (
                         <div className="flex items-center gap-1.5">
                           <button
-                            onClick={() => fileInputRef.current?.click()}
+                            onClick={() => void openVideoPicker({ singleOnly: true })}
+                            disabled={busy || pickerBusy}
                             title="Import a different video"
-                            className="flex items-center gap-1 rounded border border-white/10 bg-slate-900/90 px-2 py-1 text-[11px] text-slate-300 hover:text-white hover:border-sky-500/40 transition"
+                            className="flex items-center gap-1 rounded border border-white/10 bg-slate-900/90 px-2 py-1 text-[11px] text-slate-300 hover:text-white hover:border-sky-500/40 transition disabled:opacity-40"
                           >
                             <FolderOpen size={12} />
                             <span>Replace</span>
@@ -2676,14 +2839,40 @@ function App() {
                       onPlay={handleSourcePlay}
                       onPause={handleSourcePause}
                       subtitleText={activeTranslation}
-                      empty={(
-                        <button onClick={() => fileInputRef.current?.click()} className="group flex h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-black p-2 text-sm text-slate-400 transition hover:text-white">
+                      empty={importBusy ? (
+                        <div className="flex h-full w-full flex-col items-center justify-center gap-3 overflow-hidden rounded-xl border border-sky-500/30 bg-slate-950/95 p-4 text-center">
+                          <Loader2 size={26} className="animate-spin text-sky-400" />
+                          <div className="w-full max-w-xs space-y-1.5">
+                            <p className="truncate text-xs font-medium text-slate-100">
+                              {activeStep?.id === 'import' ? activeStep.detail : 'Importing video…'}
+                            </p>
+                            <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
+                              <div
+                                className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500 transition-all duration-300"
+                                style={{ width: `${Math.max(8, activeStep?.id === 'import' ? clampProgress(activeStep.progress) : 15)}%` }}
+                              />
+                            </div>
+                            <p className="font-mono text-[10px] text-sky-300">
+                              {activeStep?.id === 'import' ? `${clampProgress(activeStep.progress)}%` : 'Preparing…'}
+                            </p>
+                          </div>
+                        </div>
+                      ) : (
+                        <button
+                          onClick={() => void openVideoPicker()}
+                          disabled={pickerBusy}
+                          className="group flex h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-black p-2 text-sm text-slate-400 transition hover:text-white disabled:opacity-60"
+                        >
                           <div className="rounded-full border border-dashed border-white/20 p-2.5 transition group-hover:border-sky-500/50 group-hover:bg-sky-500/10">
-                            <FileVideo size={22} className="text-slate-400 transition group-hover:text-sky-400" />
+                            {pickerBusy
+                              ? <Loader2 size={22} className="animate-spin text-sky-400" />
+                              : <FileVideo size={22} className="text-slate-400 transition group-hover:text-sky-400" />}
                           </div>
                           <div className="text-center">
-                            <p className="text-xs font-medium text-slate-200 group-hover:text-sky-300">Click to import video</p>
-                            <p className="mt-0.5 text-[10px] text-slate-500">MP4, MOV, MKV, WebM supported</p>
+                            <p className="text-xs font-medium text-slate-200 group-hover:text-sky-300">
+                              {pickerBusy ? 'Waiting for file selection…' : 'Click to import video'}
+                            </p>
+                            <p className="mt-0.5 text-[10px] text-slate-500">MP4, MOV, MKV, WebM, AVI, M4V — or drop files / a folder</p>
                           </div>
                         </button>
                       )}
@@ -4969,6 +5158,9 @@ function App() {
         batchRunning={batchRunning}
         stopRequested={batchStopRequested}
         mergeBusy={mergeBusy}
+        pickerBusy={pickerBusy}
+        activeStepProgress={activeStep?.progress ?? project.progress}
+        activeStepDetail={activeStep?.detail ?? ''}
         autoExport={batchAutoExport}
         onAutoExportChange={(value) => {
           setBatchAutoExport(value);
@@ -4993,6 +5185,8 @@ function App() {
         autoDubAfterMerge={autoDubAfterMerge}
         onAutoDubAfterMergeChange={setAutoDubAfterMerge}
         onAddFiles={(files, folderLabel) => enqueueMultiVideos(files, folderLabel)}
+        onNativeAddFiles={apiAvailable === true ? () => void openVideoPicker({ forceQueue: true }) : undefined}
+        onNativeSelectFolder={apiAvailable === true ? () => void openFolderPicker() : undefined}
         onRemoveItem={(id) => setMultiVideoItems((prev) => prev.filter((item) => item.id !== id))}
         onMoveItem={moveMultiItem}
         onClearFinished={() => setMultiVideoItems((prev) => prev.filter((item) => item.status !== 'done'))}

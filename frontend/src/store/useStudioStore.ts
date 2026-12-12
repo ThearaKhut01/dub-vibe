@@ -18,6 +18,13 @@ import type {
   WorkflowStep,
 } from '../types';
 
+export interface LocalPickedVideo {
+  path: string;
+  name: string;
+  relative_path: string;
+  size: number;
+}
+
 interface LogEntry {
   id: number;
   time: string;
@@ -134,8 +141,12 @@ interface StudioState {
   deleteProject: (projectId: string) => Promise<void>;
   clearAllProjects: () => Promise<void>;
   createProject: (name: string, mode: 'EDIT' | 'DUB', targetLanguage?: string) => Promise<ProjectSummary>;
-  uploadMedia: (projectId: string, file: File) => Promise<void>;
-  mergeMedia: (projectId: string, files: File[]) => Promise<{ mergedCount: number; method: string; duration: string; resolution: string }>;
+  uploadMedia: (projectId: string, file: File, onProgress?: (percent: number, detail: string) => void) => Promise<void>;
+  importLocalMedia: (projectId: string, localPath: string, fileName?: string) => Promise<void>;
+  mergeMedia: (projectId: string, files: File[], onProgress?: (percent: number, detail: string) => void) => Promise<{ mergedCount: number; method: string; duration: string; resolution: string }>;
+  mergeLocalMedia: (projectId: string, localPaths: string[]) => Promise<{ mergedCount: number; method: string; duration: string; resolution: string }>;
+  pickLocalVideos: (multiple?: boolean) => Promise<{ cancelled: boolean; files: LocalPickedVideo[] }>;
+  pickLocalFolder: () => Promise<{ cancelled: boolean; folder_name: string | null; folder_path: string | null; files: LocalPickedVideo[] }>;
   runChunk: (chunkSeconds: number | null) => Promise<{ message?: string } | undefined>;
   runWorkflowStep: (workflow: 'transcribe' | 'translate' | 'tts', projectId?: string, options?: { targetLanguage?: string; voice?: string; transcribeLanguage?: string; beamSize?: number; ttsProvider?: string; ttsModel?: string; emotion?: string; intensity?: number; speed?: number; acting?: boolean; openaiActing?: boolean; openaiReview?: boolean; translationProvider?: string; retranslate?: boolean }) => Promise<{ cancelled: boolean; kept: number }>;
   runExport: (options: {
@@ -337,6 +348,7 @@ const workspaceToPatch = (workspace: WorkspacePayload, state: StudioState) => ({
 let logSeq = 0;
 
 const STAGE_TO_STEP: Record<string, string> = {
+  'Importing video': 'import',
   'Chunking video': 'chunk',
   Transcribing: 'transcribe',
   Translating: 'translate',
@@ -1262,16 +1274,89 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     return project;
   },
-  uploadMedia: async (projectId, file) => {
+  uploadMedia: async (projectId, file, onProgress) => {
     const form = new FormData();
     form.append('file', file);
-    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/media`, {
+    const totalMb = Math.max(0.1, file.size / (1024 * 1024));
+    const reportImport = (pct: number, detail: string) => {
+      onProgress?.(pct, detail);
+      set((state) => (state.project.id === projectId ? {
+        workflowSteps: state.workflowSteps.map((step) => step.id === 'import'
+          ? { ...step, status: 'Active' as const, detail, progress: pct }
+          : step),
+      } : state));
+    };
+    reportImport(5, `Importing ${file.name} (${totalMb.toFixed(1)} MB)…`);
+
+    const metadata = await new Promise<Record<string, any>>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${apiBase}/api/projects/${projectId}/media`);
+      xhr.upload.onprogress = (ev) => {
+        if (!ev.lengthComputable || ev.total <= 0) return;
+        const pct = Math.max(5, Math.min(88, Math.round((ev.loaded / ev.total) * 88)));
+        const loadedMb = (ev.loaded / (1024 * 1024)).toFixed(1);
+        reportImport(pct, `Importing ${file.name} · ${loadedMb} / ${totalMb.toFixed(1)} MB (${pct}%)`);
+      };
+      xhr.onload = () => {
+        let payload: Record<string, any> = {};
+        try {
+          payload = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          payload = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(payload);
+        } else {
+          reject(new Error(payload.detail ?? `Unable to import video (HTTP ${xhr.status})`));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Connection to the local processing service failed during video import.'));
+      xhr.send(form);
+    });
+
+    get().appendLog(`${metadata.filename} imported · ${metadata.duration} · ${metadata.resolution}`, 'success');
+    const media: MediaAsset = {
+      id: projectId,
+      name: metadata.filename,
+      type: 'Video',
+      duration: metadata.duration,
+      size: `${(metadata.size / (1024 * 1024)).toFixed(1)} MB`,
+      resolution: metadata.resolution,
+      badge: metadata.resolution === 'Unknown' ? 'Video' : metadata.resolution,
+    };
+    set((state) => ({
+      project: {
+        ...state.project,
+        duration: metadata.duration,
+        hasMedia: true,
+        mediaName: metadata.filename,
+        mediaResolution: metadata.resolution,
+        mediaSize: metadata.size,
+      },
+      mediaLibrary: [media, ...state.mediaLibrary.filter((item) => item.type !== 'Video')],
+      videoChunks: [],
+      chunkSeconds: null,
+      mediaVersion: state.mediaVersion + 1,
+      workflowSteps: state.workflowSteps.map((step) => step.id === 'import'
+        ? { ...step, status: 'Completed', detail: `${metadata.filename} imported`, progress: 100 }
+        : step),
+    }));
+  },
+  importLocalMedia: async (projectId, localPath, fileName) => {
+    const label = fileName || localPath.split(/[\\/]/).pop() || 'video';
+    set((state) => (state.project.id === projectId ? {
+      workflowSteps: state.workflowSteps.map((step) => step.id === 'import'
+        ? { ...step, status: 'Active' as const, detail: `Importing ${label}…`, progress: 10 }
+        : step),
+    } : state));
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/media/from-local`, {
       method: 'POST',
-      body: form,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: localPath }),
     }, 0);
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      throw new Error(payload.detail ?? `Unable to import video (HTTP ${response.status})`);
+      throw new Error(payload.detail ?? `Unable to import local video (HTTP ${response.status})`);
     }
     const metadata = await response.json();
     get().appendLog(`${metadata.filename} imported · ${metadata.duration} · ${metadata.resolution}`, 'success');
@@ -1296,25 +1381,56 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       mediaLibrary: [media, ...state.mediaLibrary.filter((item) => item.type !== 'Video')],
       videoChunks: [],
       chunkSeconds: null,
+      mediaVersion: state.mediaVersion + 1,
       workflowSteps: state.workflowSteps.map((step) => step.id === 'import'
         ? { ...step, status: 'Completed', detail: `${metadata.filename} imported`, progress: 100 }
         : step),
     }));
   },
-  mergeMedia: async (projectId, files) => {
+  mergeMedia: async (projectId, files, onProgress) => {
     const form = new FormData();
+    let totalBytes = 0;
     for (const file of files) {
       form.append('files', file, file.name);
+      totalBytes += file.size;
     }
-    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/media/merge`, {
-      method: 'POST',
-      body: form,
-    }, 0);
-    if (!response.ok) {
-      const payload = await response.json().catch(() => ({}));
-      throw new Error(payload.detail ?? `Unable to merge videos (HTTP ${response.status})`);
-    }
-    const metadata = await response.json();
+    const totalMb = Math.max(0.1, totalBytes / (1024 * 1024));
+    const reportMerge = (pct: number, detail: string) => {
+      onProgress?.(pct, detail);
+      set((state) => (state.project.id === projectId ? {
+        workflowSteps: state.workflowSteps.map((step) => step.id === 'import'
+          ? { ...step, status: 'Active' as const, detail, progress: pct }
+          : step),
+      } : state));
+    };
+    reportMerge(5, `Uploading ${files.length} videos (${totalMb.toFixed(0)} MB)…`);
+
+    const metadata = await new Promise<Record<string, any>>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${apiBase}/api/projects/${projectId}/media/merge`);
+      xhr.upload.onprogress = (ev) => {
+        if (!ev.lengthComputable || ev.total <= 0) return;
+        const pct = Math.max(5, Math.min(58, Math.round((ev.loaded / ev.total) * 58)));
+        const loadedMb = (ev.loaded / (1024 * 1024)).toFixed(0);
+        reportMerge(pct, `Uploading ${files.length} videos · ${loadedMb} / ${totalMb.toFixed(0)} MB (${pct}%)`);
+      };
+      xhr.onload = () => {
+        let payload: Record<string, any> = {};
+        try {
+          payload = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          payload = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(payload);
+        } else {
+          reject(new Error(payload.detail ?? `Unable to merge videos (HTTP ${xhr.status})`));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Connection to the local processing service failed while merging videos.'));
+      xhr.send(form);
+    });
+
     const chunks: Array<Record<string, any>> = Array.isArray(metadata.chunks) ? metadata.chunks : [];
     const mergedCount = Number(metadata.merged_count ?? files.length);
     const method = String(metadata.method ?? 'copy');
@@ -1347,6 +1463,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         duration: Number(chunk.duration ?? 0),
       })),
       chunkSeconds: null,
+      mediaVersion: state.mediaVersion + 1,
       workflowSteps: state.workflowSteps.map((step) => {
         if (step.id === 'import') {
           return { ...step, status: 'Completed' as const, detail: `${mergedCount} videos merged`, progress: 100 };
@@ -1363,6 +1480,90 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       duration: String(metadata.duration ?? '00:00:00'),
       resolution: String(metadata.resolution ?? 'Unknown'),
     };
+  },
+  mergeLocalMedia: async (projectId, localPaths) => {
+    set((state) => (state.project.id === projectId ? {
+      workflowSteps: state.workflowSteps.map((step) => step.id === 'import'
+        ? { ...step, status: 'Active' as const, detail: `Merging ${localPaths.length} local videos…`, progress: 8 }
+        : step),
+    } : state));
+    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/media/merge-local`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: localPaths }),
+    }, 0);
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.detail ?? `Unable to merge local videos (HTTP ${response.status})`);
+    }
+    const metadata = await response.json();
+    const chunks: Array<Record<string, any>> = Array.isArray(metadata.chunks) ? metadata.chunks : [];
+    const mergedCount = Number(metadata.merged_count ?? localPaths.length);
+    const method = String(metadata.method ?? 'copy');
+    get().appendLog(
+      `Merged ${mergedCount} videos (${method}) · ${metadata.duration} · ${metadata.resolution}`,
+      'success',
+    );
+    const media: MediaAsset = {
+      id: projectId,
+      name: metadata.filename,
+      type: 'Video',
+      duration: metadata.duration,
+      size: `${(metadata.size / (1024 * 1024)).toFixed(1)} MB`,
+      resolution: metadata.resolution,
+      badge: `${mergedCount} parts`,
+    };
+    set((state) => ({
+      project: {
+        ...state.project,
+        duration: metadata.duration,
+        hasMedia: true,
+        mediaName: metadata.filename,
+        mediaResolution: metadata.resolution,
+        mediaSize: metadata.size,
+      },
+      mediaLibrary: [media, ...state.mediaLibrary.filter((item) => item.type !== 'Video')],
+      videoChunks: chunks.map((chunk, index) => ({
+        index: Number(chunk.index ?? index + 1),
+        start: Number(chunk.start ?? 0),
+        duration: Number(chunk.duration ?? 0),
+      })),
+      chunkSeconds: null,
+      mediaVersion: state.mediaVersion + 1,
+      workflowSteps: state.workflowSteps.map((step) => {
+        if (step.id === 'import') {
+          return { ...step, status: 'Completed' as const, detail: `${mergedCount} videos merged`, progress: 100 };
+        }
+        if (step.id === 'chunk' && chunks.length > 0) {
+          return { ...step, status: 'Completed' as const, detail: `${chunks.length} merged parts`, progress: 100 };
+        }
+        return step;
+      }),
+    }));
+    return {
+      mergedCount,
+      method,
+      duration: String(metadata.duration ?? '00:00:00'),
+      resolution: String(metadata.resolution ?? 'Unknown'),
+    };
+  },
+  pickLocalVideos: async (multiple = true) => {
+    const response = await fetchWithTimeout(`${apiBase}/api/local-media/pick-files?multiple=${multiple ? 'true' : 'false'}`, {
+      method: 'POST',
+    }, 0);
+    if (!response.ok) {
+      throw new Error(`Unable to open file picker (HTTP ${response.status})`);
+    }
+    return response.json();
+  },
+  pickLocalFolder: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/local-media/pick-folder`, {
+      method: 'POST',
+    }, 0);
+    if (!response.ok) {
+      throw new Error(`Unable to open folder picker (HTTP ${response.status})`);
+    }
+    return response.json();
   },
   runChunk: async (chunkSeconds) => {
     const projectId = get().project.id;
