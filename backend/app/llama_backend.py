@@ -248,7 +248,21 @@ def status() -> dict:
     }
 
 
-def download_cuda_backend(progress_cb=None) -> Path:
+def cuda_wheel_size_bytes(version: str | None = None) -> int:
+    """Return Content-Length of the matching CUDA wheel via HEAD, or a 500 MiB fallback."""
+    fallback = 500 * 1024 * 1024
+    try:
+        url = cuda_wheel_url(version)
+        context = ssl.create_default_context()
+        req = urllib.request.Request(url, method='HEAD')
+        with urllib.request.urlopen(req, timeout=15, context=context) as response:
+            length = int(response.headers.get('Content-Length') or 0)
+            return length if length > 0 else fallback
+    except Exception:
+        return fallback
+
+
+def download_cuda_backend(progress_cb=None, bytes_cb=None) -> Path:
     """Download the official CUDA llama.cpp DLLs for the installed version.
 
     Only the ``llama_cpp/lib`` DLLs are kept (~950 MB of the wheel is the CUDA
@@ -274,6 +288,8 @@ def download_cuda_backend(progress_cb=None) -> Path:
                         break
                     out.write(chunk)
                     done += len(chunk)
+                    if bytes_cb:
+                        bytes_cb(done, total)
                     if progress_cb and total:
                         progress_cb(min(99.0, 100.0 * done / total))
         _extract_lib_dlls(wheel, target)

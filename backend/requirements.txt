@@ -38,5 +38,7 @@ nvidia-cudnn-cu12
 # Prebuilt llama.cpp CPU wheel for Qwen3 local translation. The previous pin was a
 # cp310-only CUDA wheel that cannot install on Python 3.12; PyPI has no Windows wheel.
 # The project's CPU wheel index serves a py3-none-win_amd64 build (no NVIDIA driver needed).
+# Keep on a release that also publishes a matching v<ver>-cu124 Windows wheel on GitHub
+# (0.3.38 shipped CPU/Vulkan/HIP only, without a cu124 build).
 --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
-llama-cpp-python==0.3.38
+llama-cpp-python==0.3.36
