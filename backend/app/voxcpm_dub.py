@@ -225,10 +225,16 @@ def list_references(ffmpeg: str | None, project: dict[str, Any], project_id: str
     """Return every speaker's reference status (building missing auto clips when media is ready)."""
     work = dub_dir(project_id)
     speakers: list[str] = []
+    line_counts: dict[str, int] = {}
+    speaker_genders: dict[str, str | None] = {}
     for segment in project.get('segments') or []:
         key = _speaker_key(segment)
         if key not in speakers:
             speakers.append(key)
+        line_counts[key] = line_counts.get(key, 0) + 1
+        seg_gender = segment.get('gender')
+        if seg_gender in ('Male', 'Female') and key not in speaker_genders:
+            speaker_genders[key] = str(seg_gender)
     if not speakers:
         speakers = ['Speaker 1']
 
@@ -249,6 +255,8 @@ def list_references(ffmpeg: str | None, project: dict[str, Any], project_id: str
             'has_reference': True,
             'is_custom': True,
             'duration_s': dur,
+            'line_count': sum(line_counts.values()),
+            'gender': None,
         })
 
     for speaker in speakers:
@@ -262,8 +270,46 @@ def list_references(ffmpeg: str | None, project: dict[str, Any], project_id: str
             'has_reference': active is not None,
             'is_custom': custom.is_file(),
             'duration_s': dur,
+            'line_count': line_counts.get(speaker, 0),
+            'gender': speaker_genders.get(speaker),
         })
     return items
+
+
+def auto_detect_characters(ffmpeg: str, project: dict[str, Any], project_id: str) -> dict[str, Any]:
+    """Cluster transcript segments into distinct characters (Speaker 1..N) and cut per-character references."""
+    from . import speaker_diarization
+
+    segments = project.get('segments') or []
+    if not segments:
+        raise ValueError('Transcribe the video first before detecting characters.')
+    vocals = project.get('vocals_path')
+    source = str(vocals) if vocals and Path(str(vocals)).is_file() else str(project.get('media_path') or '')
+    if not source or not Path(source).is_file():
+        raise ValueError('Import a video into the project first.')
+    if not speaker_diarization.is_available():
+        raise ValueError('Speaker diarization (resemblyzer) is not installed.')
+
+    labels, genders = speaker_diarization.assign_speakers(source, segments, ffmpeg)
+    for segment, label in zip(segments, labels):
+        segment['speaker'] = label
+        info = genders.get(label) or {}
+        if info.get('gender') in ('Male', 'Female'):
+            segment['gender'] = info['gender']
+
+    work = dub_dir(project_id)
+    # Remove stale auto-cut clips so new character clusters get fresh references.
+    for old in work.glob('ref-*.wav'):
+        old.unlink(missing_ok=True)
+    build_references(ffmpeg, {**project, 'id': project_id}, work)
+    refs = list_references(ffmpeg, project, project_id)
+    unique_speakers = sorted({label for label in labels})
+    return {
+        'speaker_count': len(unique_speakers),
+        'speakers': unique_speakers,
+        'genders': genders,
+        'references': refs,
+    }
 
 
 CLONE_ENGINE = 'voxcpm_clone'

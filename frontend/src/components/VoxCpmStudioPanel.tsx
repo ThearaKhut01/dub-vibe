@@ -10,6 +10,7 @@ import {
   Square,
   Trash2,
   Upload,
+  Users,
   Volume2,
   X,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ interface VoxCpmSettings {
   cfg_value: number | null;
   voice_prompt: string;
   voice_lock: boolean;
+  auto_diarize: boolean;
   auto_unload: boolean;
 }
 
@@ -41,6 +43,8 @@ interface ReferenceItem {
   has_reference: boolean;
   is_custom: boolean;
   duration_s: number;
+  line_count?: number;
+  gender?: 'Male' | 'Female' | null;
 }
 
 interface BuiltinVoiceItem {
@@ -97,6 +101,7 @@ export function VoxCpmStudioModal({
     cfg_value: null,
     voice_prompt: '',
     voice_lock: true,
+    auto_diarize: true,
     auto_unload: false,
   });
   const [promptDraft, setPromptDraft] = useState('');
@@ -316,6 +321,27 @@ export function VoxCpmStudioModal({
       onNotice?.(`Could not play built-in voice "${voiceId}".`);
     };
     void audio.play().catch(() => setPlayingBuiltin(null));
+  };
+
+  const handleDetectCharacters = async () => {
+    if (!projectId) return;
+    setBusyAction('detect-characters');
+    try {
+      const res = await fetch(`${apiBase}/api/projects/${projectId}/voxcpm/detect-characters`, {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        onNotice?.(err.detail || 'Character voice detection failed.');
+        return;
+      }
+      const data = await res.json();
+      setReferences(Array.isArray(data.references) ? data.references : []);
+      setRefVersion((v) => v + 1);
+      onNotice?.(`Detected ${data.speaker_count ?? 1} character voice(s) and extracted their reference clips.`);
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleAssignBuiltin = async (speaker: string, voiceId: string) => {
@@ -684,15 +710,35 @@ export function VoxCpmStudioModal({
                     Preview auto-extracted speaker clips (from clean vocals), assign a built-in Khmer voice, or upload your own 4–12s clip.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={!projectId || busyAction === 'upload:__all__'}
-                  onClick={() => triggerUpload('__all__')}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-100 transition hover:bg-sky-500/25 disabled:opacity-40"
-                >
-                  <Upload size={13} />
-                  Upload Global Voice
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={settings.auto_diarize}
+                      onChange={(e) => void saveSettings({ auto_diarize: e.target.checked })}
+                      className="h-3.5 w-3.5 rounded border-white/20 bg-slate-900 accent-emerald-400"
+                    />
+                    Auto-detect on Dub
+                  </label>
+                  <button
+                    type="button"
+                    disabled={!projectId || !hasSegments || busyAction === 'detect-characters'}
+                    onClick={() => void handleDetectCharacters()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-100 transition hover:bg-emerald-500/25 disabled:opacity-40"
+                  >
+                    <Users size={13} />
+                    {busyAction === 'detect-characters' ? 'Detecting...' : 'Auto-Detect Characters'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!projectId || busyAction === 'upload:__all__'}
+                    onClick={() => triggerUpload('__all__')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-100 transition hover:bg-sky-500/25 disabled:opacity-40"
+                  >
+                    <Upload size={13} />
+                    Upload Global Voice
+                  </button>
+                </div>
               </div>
 
               {!projectId ? (
@@ -711,8 +757,18 @@ export function VoxCpmStudioModal({
                       className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/80 px-3.5 py-2.5"
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="truncate text-xs font-semibold text-slate-100">{item.label}</span>
+                          {item.gender && (
+                            <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200">
+                              {item.gender}
+                            </span>
+                          )}
+                          {typeof item.line_count === 'number' && item.line_count > 0 && (
+                            <span className="text-[10px] text-slate-400">
+                              {item.line_count} {item.line_count === 1 ? 'line' : 'lines'}
+                            </span>
+                          )}
                           <span
                             className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                               item.is_custom

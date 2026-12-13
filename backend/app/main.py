@@ -706,6 +706,7 @@ async def update_voxcpm_settings(payload: dict[str, Any]) -> dict[str, Any]:
         clear_cfg=clear_cfg,
         voice_prompt=payload.get('voice_prompt'),
         voice_lock=payload.get('voice_lock'),
+        auto_diarize=payload.get('auto_diarize'),
         auto_unload=payload.get('auto_unload'),
     )
     return {'status': 'ok', 'model': model_manager.voxcpm_status()}
@@ -796,6 +797,26 @@ async def assign_voxcpm_builtin_reference(project_id: str, speaker: str, payload
     ffmpeg = find_media_tool('ffmpeg')
     items = await run_in_threadpool(voxcpm_dub.list_references, ffmpeg, project, project_id)
     return {'status': 'ok', 'speaker': speaker, 'voice_id': voice_id, 'references': items}
+
+
+@app.post('/api/projects/{project_id}/voxcpm/detect-characters')
+async def detect_voxcpm_characters(project_id: str) -> dict[str, Any]:
+    from . import voxcpm_dub
+
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    ffmpeg = find_media_tool('ffmpeg')
+    if not ffmpeg:
+        raise HTTPException(status_code=409, detail='FFmpeg was not found. Install FFmpeg to detect character voices.')
+    try:
+        result = await run_in_threadpool(voxcpm_dub.auto_detect_characters, ffmpeg, project, project_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=f'Character detection failed: {error}') from error
+    persist_project(project_id)
+    return {'status': 'ok', **result}
 
 
 @app.delete('/api/projects/{project_id}/voxcpm/references/{speaker}')
@@ -4201,6 +4222,24 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         ffmpeg = find_media_tool('ffmpeg')
         if not ffmpeg:
             raise HTTPException(status_code=409, detail='FFmpeg was not found. Install FFmpeg to build voice references.')
+        # Automatically cluster characters into Speaker 1..N when enabled and not yet diarized.
+        unique_speakers = {str(seg.get('speaker') or 'Speaker 1') for seg in segments}
+        if (
+            voxcpm_local.get_settings().get('auto_diarize', True)
+            and len(unique_speakers) <= 1
+            and len(segments) >= 2
+            and speaker_diarization.is_available()
+        ):
+            try:
+                await emit_progress(payload.project_id, 'Generating Voice', 70, 'Detecting character voices for cloning...')
+                detected = await run_in_threadpool(voxcpm_dub.auto_detect_characters, ffmpeg, project, payload.project_id)
+                persist_project(payload.project_id)
+                await emit_progress(
+                    payload.project_id, 'Generating Voice', 71,
+                    f"Detected {detected['speaker_count']} character voice(s) for cloning.",
+                )
+            except Exception as error:
+                logger.warning('Auto character detection skipped: %s', error)
         clone_references = await run_in_threadpool(
             voxcpm_dub.build_references, ffmpeg, {**project, 'id': payload.project_id},
             voxcpm_dub.dub_dir(payload.project_id),

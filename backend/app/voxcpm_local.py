@@ -41,6 +41,7 @@ _SETTINGS: dict[str, object] = {
     'cfg_value': None,          # None = auto (2.5 for Khmer, 2.0 for English)
     'voice_prompt': '',
     'voice_lock': True,
+    'auto_diarize': True,
     'auto_unload': False,
 }
 
@@ -57,6 +58,7 @@ def update_settings(
     clear_cfg: bool = False,
     voice_prompt: str | None = None,
     voice_lock: bool | None = None,
+    auto_diarize: bool | None = None,
     auto_unload: bool | None = None,
 ) -> dict[str, object]:
     with _SETTINGS_LOCK:
@@ -70,6 +72,8 @@ def update_settings(
             _SETTINGS['voice_prompt'] = str(voice_prompt).strip()[:200]
         if voice_lock is not None:
             _SETTINGS['voice_lock'] = bool(voice_lock)
+        if auto_diarize is not None:
+            _SETTINGS['auto_diarize'] = bool(auto_diarize)
         if auto_unload is not None:
             _SETTINGS['auto_unload'] = bool(auto_unload)
         return dict(_SETTINGS)

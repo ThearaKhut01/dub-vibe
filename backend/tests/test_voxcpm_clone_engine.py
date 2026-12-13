@@ -369,3 +369,43 @@ def test_voxcpm_gpu_runtime_status_and_overlay(tmp_path, monkeypatch):
     assert finder.find_spec('fastapi') is None
 
 
+@HTTP_TESTS
+def test_voxcpm_detect_characters_clusters_speakers_and_cuts_references(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend.app import main, speaker_diarization
+
+    media = tmp_path / 'movie.mp4'
+    media.write_bytes(b'm')
+    pid = 'detect-chars'
+    main.projects[pid] = {
+        'id': pid, 'name': 'chars', 'mode': 'DUB', 'media_path': str(media), 'target_language': 'Khmer',
+        'duration': '00:00:15', 'segments': [
+            {'id': 1, 'start': 0.0, 'end': 4.0, 'speaker': 'Speaker 1', 'translation': 'សួស្តី'},
+            {'id': 2, 'start': 5.0, 'end': 9.0, 'speaker': 'Speaker 1', 'translation': 'ត្រឡប់ទៅទីនេះ'},
+        ], 'audio_segments': [],
+    }
+    monkeypatch.setattr(speaker_diarization, 'is_available', lambda: True)
+    monkeypatch.setattr(
+        speaker_diarization, 'assign_speakers',
+        lambda source, segs, ffmpeg: (
+            ['Speaker 1', 'Speaker 2'],
+            {'Speaker 1': {'gender': 'Male', 'median_f0_hz': 125.0}, 'Speaker 2': {'gender': 'Female', 'median_f0_hz': 210.0}},
+        ),
+    )
+    monkeypatch.setattr(voxcpm_dub, 'dub_dir', lambda _pid: tmp_path / 'work')
+    monkeypatch.setattr(voxcpm_dub, '_cut_reference', lambda ff, src, seg, target: (target.write_bytes(b'0' * 100000) or True))
+    monkeypatch.setattr(main, 'find_media_tool', lambda name: 'ffmpeg')
+
+    res = TestClient(main.app).post(f'/api/projects/{pid}/voxcpm/detect-characters')
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body['speaker_count'] == 2
+    assert [r['speaker'] for r in body['references']] == ['Speaker 1', 'Speaker 2']
+    assert [r['gender'] for r in body['references']] == ['Male', 'Female']
+    assert [r['line_count'] for r in body['references']] == [1, 1]
+    assert [s['speaker'] for s in main.projects[pid]['segments']] == ['Speaker 1', 'Speaker 2']
+    main.projects.pop(pid, None)
+
+
+
