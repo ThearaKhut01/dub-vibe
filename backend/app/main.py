@@ -662,6 +662,92 @@ async def delete_voxcpm_model() -> dict[str, str]:
     return {'status': 'ok', 'deleted': 'voxcpm2'}
 
 
+@app.post('/api/models/voxcpm/unload')
+async def unload_voxcpm_model() -> dict[str, Any]:
+    await run_in_threadpool(voxcpm_local.unload)
+    return {'status': 'ok', 'model': model_manager.voxcpm_status()}
+
+
+@app.post('/api/models/voxcpm/settings')
+async def update_voxcpm_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    clear_cfg = 'cfg_value' in payload and payload.get('cfg_value') is None
+    voxcpm_local.update_settings(
+        inference_timesteps=payload.get('inference_timesteps'),
+        cfg_value=None if clear_cfg else payload.get('cfg_value'),
+        clear_cfg=clear_cfg,
+        voice_prompt=payload.get('voice_prompt'),
+        voice_lock=payload.get('voice_lock'),
+        auto_unload=payload.get('auto_unload'),
+    )
+    return {'status': 'ok', 'model': model_manager.voxcpm_status()}
+
+
+@app.get('/api/projects/{project_id}/voxcpm/references')
+async def list_voxcpm_references(project_id: str) -> dict[str, Any]:
+    from . import voxcpm_dub
+
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    ffmpeg = find_media_tool('ffmpeg')
+    items = await run_in_threadpool(voxcpm_dub.list_references, ffmpeg, project, project_id)
+    return {'status': 'ok', 'references': items}
+
+
+@app.get('/api/projects/{project_id}/voxcpm/references/{speaker}/audio')
+async def get_voxcpm_reference_audio(project_id: str, speaker: str, request: Request):
+    from . import voxcpm_dub
+
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    ref_path = voxcpm_dub.resolve_speaker_reference(project_id, speaker)
+    if ref_path is None or not ref_path.is_file():
+        raise HTTPException(status_code=404, detail=f'No reference audio found for {speaker}')
+    return FileResponse(str(ref_path), media_type='audio/wav', filename=ref_path.name)
+
+
+@app.post('/api/projects/{project_id}/voxcpm/references/{speaker}')
+async def upload_voxcpm_reference(project_id: str, speaker: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    from . import voxcpm_dub
+
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    ffmpeg = find_media_tool('ffmpeg')
+    if not ffmpeg:
+        raise HTTPException(status_code=409, detail='FFmpeg was not found. Install FFmpeg to process reference audio.')
+    suffix = Path(file.filename or 'ref.wav').suffix or '.wav'
+    temp_path = voxcpm_dub.custom_ref_dir(project_id) / f'upload_{uuid.uuid4().hex}{suffix}'
+    try:
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail='Uploaded audio file is empty.')
+        temp_path.write_bytes(content)
+        await run_in_threadpool(voxcpm_dub.save_custom_reference, ffmpeg, project_id, speaker, temp_path)
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    finally:
+        temp_path.unlink(missing_ok=True)
+    items = await run_in_threadpool(voxcpm_dub.list_references, ffmpeg, project, project_id)
+    return {'status': 'ok', 'speaker': speaker, 'references': items}
+
+
+@app.delete('/api/projects/{project_id}/voxcpm/references/{speaker}')
+async def delete_voxcpm_reference(project_id: str, speaker: str) -> dict[str, Any]:
+    from . import voxcpm_dub
+
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    voxcpm_dub.delete_custom_reference(project_id, speaker)
+    ffmpeg = find_media_tool('ffmpeg')
+    items = await run_in_threadpool(voxcpm_dub.list_references, ffmpeg, project, project_id)
+    return {'status': 'ok', 'speaker': speaker, 'references': items}
+
+
 # --- Online provider keys (stored in Windows Credential Manager, never sent
 # back to the browser) --------------------------------------------------------
 
@@ -1494,18 +1580,50 @@ async def generate_segment_audio(project_id: str, segment_id: str, payload: dict
     # The user clicked Generate for this line: retry engines that were skipped.
     tts_service.reset_unavailable()
     try:
-        entry = await run_in_threadpool(
-            segment_tts.synthesize_segment,
-            project_id=project_id,
-            data_root=DATA_ROOT,
-            segment=segment,
-            previous=previous,
-            voice=voice,
-            provider=provider,
-            language_name=target_language,
-            lang_code=_resolve_lang_code(target_language),
-            speed=speed,
-        )
+        if provider == 'voxcpm_clone':
+            from . import voxcpm_dub
+
+            char_name = str(segment.get('speaker') or 'Speaker 1')
+            ffmpeg_bin = find_media_tool('ffmpeg')
+            ref = voxcpm_dub.resolve_speaker_reference(project_id, char_name)
+            if ref is None and ffmpeg_bin:
+                refs = await run_in_threadpool(
+                    voxcpm_dub.build_references, ffmpeg_bin, {**project, 'id': project_id}, voxcpm_dub.dub_dir(project_id),
+                )
+                ref = refs.get(char_name) or (next(iter(refs.values())) if refs else None)
+            if ref is None:
+                raise ValueError(f'No voice reference available for {char_name}. Upload a reference clip or import video first.')
+            audio_dir = DATA_ROOT / project_id / 'dub'
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            out_wav = audio_dir / f'{segment_id}_{uuid.uuid4().hex[:6]}.wav'
+            await run_in_threadpool(
+                voxcpm_dub.synthesize_clone_line, str(segment.get('translation') or ''), ref, out_wav,
+            )
+            entry = {
+                'id': segment['id'],
+                'start': segment['start'],
+                'end': segment['end'],
+                'source_start': float(segment['start']),
+                'text': segment['translation'],
+                'character': char_name,
+                'voice': f'{voxcpm_dub.CLONE_ENGINE}:{char_name}',
+                'gender': gender,
+                'path': str(out_wav),
+                'previous_path': previous.get('path') if previous else None,
+            }
+        else:
+            entry = await run_in_threadpool(
+                segment_tts.synthesize_segment,
+                project_id=project_id,
+                data_root=DATA_ROOT,
+                segment=segment,
+                previous=previous,
+                voice=voice,
+                provider=provider,
+                language_name=target_language,
+                lang_code=_resolve_lang_code(target_language),
+                speed=speed,
+            )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except RuntimeError as error:
@@ -3942,7 +4060,6 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail='Translate the transcript before generating voice')
     # An explicit VoxCPM engine must not silently fall back to Edge for a language it can't speak.
     if payload.tts_provider == 'voxcpm2':
-        from . import voxcpm_local
         if not voxcpm_local.supports_language(_resolve_lang_code(payload.target_language)):
             supported = ', '.join(sorted(voxcpm_local.VERIFIED_LANGUAGE_CODES))
             raise HTTPException(
@@ -4153,13 +4270,46 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         project['audio_segments'] = collect()
         await run_in_threadpool(persist_project, payload.project_id)
 
+    is_voxcpm_run = payload.tts_provider in ('voxcpm2', 'voxcpm_clone')
+    voxcpm_settings = voxcpm_local.get_settings() if is_voxcpm_run else {}
+    voxcpm_steps = payload.voxcpm_steps if payload.voxcpm_steps is not None else voxcpm_settings.get('inference_timesteps')
+    voxcpm_cfg = payload.voxcpm_cfg if payload.voxcpm_cfg is not None else voxcpm_settings.get('cfg_value')
+    voxcpm_voice_prompt = (
+        payload.voxcpm_voice_prompt if payload.voxcpm_voice_prompt is not None
+        else str(voxcpm_settings.get('voice_prompt') or '')
+    )
+    voxcpm_voice_lock = (
+        payload.voxcpm_voice_lock if payload.voxcpm_voice_lock is not None
+        else bool(voxcpm_settings.get('voice_lock', True))
+    )
+    voxcpm_auto_unload = (
+        payload.voxcpm_auto_unload if payload.voxcpm_auto_unload is not None
+        else bool(voxcpm_settings.get('auto_unload', False))
+    )
+    voxcpm_device_badge = ''
+    if is_voxcpm_run:
+        hw = voxcpm_local.hardware_report()
+        if hw.get('device') == 'cuda':
+            voxcpm_device_badge = ' · GPU 4-bit' if hw.get('quantized_4bit') else ' · GPU'
+        else:
+            voxcpm_device_badge = ' · CPU'
+    voxcpm_normal_anchors: dict[str, str] = {}
+    tts_started_at = time.monotonic()
+
     async def announce(message: str | None = None, progress: int | None = None) -> None:
         nonlocal emitted_at, emitted_lines
         emitted_at = time.monotonic()
         emitted_lines = completed_lines()
         if message is None:
+            eta_suffix = ''
+            remaining = max(0, total_segments - completed_lines())
+            if is_voxcpm_run and spoken > 0 and remaining > 0:
+                avg_sec = (time.monotonic() - tts_started_at) / spoken
+                eta_sec = int(round(avg_sec * remaining))
+                eta_str = f'{eta_sec // 60}m {eta_sec % 60:02d}s' if eta_sec >= 60 else f'{eta_sec}s'
+                eta_suffix = f' · ~{eta_str} left'
             message = (f'Synthesizing segment {completed_lines()} of {total_segments}'
-                       f'{part_label_for(last_start)}...')
+                       f'{part_label_for(last_start)}{voxcpm_device_badge}{eta_suffix}...')
         await emit_progress(
             payload.project_id, 'Generating Voice',
             progress if progress is not None else 70 + int(24 * completed_lines() / total_segments),
@@ -4278,8 +4428,13 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                 index = indexes[0]
                 reference = clone_references.get(char_name) or next(iter(clone_references.values()))
                 clone_out = audio_dir / f'{index + 1:04d}.wav'
+                clone_kwargs: dict[str, Any] = {}
+                if voxcpm_cfg is not None:
+                    clone_kwargs['cfg_value'] = voxcpm_cfg
+                if voxcpm_steps is not None:
+                    clone_kwargs['inference_timesteps'] = voxcpm_steps
                 await run_in_threadpool(
-                    voxcpm_dub.synthesize_clone_line, segments[index]['translation'], reference, clone_out,
+                    voxcpm_dub.synthesize_clone_line, segments[index]['translation'], reference, clone_out, **clone_kwargs,
                 )
                 segment = segments[index]
                 entries = [{
@@ -4293,6 +4448,28 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                     'gender': segment.get('gender'),
                     'path': str(clone_out),
                 }]
+            elif payload.tts_provider == 'voxcpm2' and len(indexes) == 1:
+                # Normal VoxCPM2 dub with optional Voice Design prompt and per-speaker Voice Lock.
+                index = indexes[0]
+                vox_out = audio_dir / f'{index + 1:04d}.wav'
+                anchor = voxcpm_normal_anchors.get(char_name) if voxcpm_voice_lock else None
+                provider_inst = voxcpm_local.VoxCPMProvider()
+                result = await run_in_threadpool(
+                    provider_inst.synthesize,
+                    segments[index]['translation'],
+                    voice_of(index),
+                    str(vox_out),
+                    lang_code,
+                    payload.speed,
+                    reference_wav_path=anchor,
+                    cfg_value=voxcpm_cfg,
+                    inference_timesteps=voxcpm_steps,
+                    voice_prompt=voxcpm_voice_prompt,
+                )
+                if voxcpm_voice_lock and char_name not in voxcpm_normal_anchors and vox_out.is_file():
+                    voxcpm_normal_anchors[char_name] = str(vox_out)
+                entries = [fresh_entry(index, result, char_name)]
+                lengths = [None]
             elif len(indexes) == 1:
                 entry, was_cached, length = await speak_line(indexes[0], str(outputs[0]), char_name)
                 entries, from_cache = [entry], int(was_cached)
@@ -4350,8 +4527,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     to_speak = [job for job in jobs if job['reused'] is None]
     if to_speak:
         await announce()
-    if clone_references is not None:
-        # The local clone model speaks one line at a time.
+    if clone_references is not None or payload.tts_provider == 'voxcpm2':
+        # Local VoxCPM2 speaks one line at a time (and locks speaker voice in order).
         async def run_in_order() -> None:
             for job in to_speak:
                 if should_cancel():
@@ -4374,6 +4551,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         _tts_cancelled.discard(payload.project_id)
+        if is_voxcpm_run and voxcpm_auto_unload:
+            await run_in_threadpool(voxcpm_local.unload)
 
     failure: BaseException | None = None
     for task in tasks:

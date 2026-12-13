@@ -26,6 +26,61 @@ _MODEL_FILES = ['*.safetensors', '*.pth', '*.json', '*.py', 'tokenizer*']
 _LOADED: dict[str, object] = {}
 _LOAD_LOCK = threading.Lock()
 _INFERENCE_LOCK = threading.Lock()
+_SETTINGS_LOCK = threading.Lock()
+
+VOICE_PRESETS: dict[str, str] = {
+    'auto': '',
+    'male_narrator': 'calm male narrator, clear studio voice, steady pace',
+    'female_warm': 'warm female narrator, clear studio voice, natural tone',
+    'dramatic': 'deep dramatic storyteller, expressive cinematic voice',
+    'energetic': 'energetic young narrator, bright clear voice',
+}
+
+_SETTINGS: dict[str, object] = {
+    'inference_timesteps': 10,
+    'cfg_value': None,          # None = auto (2.5 for Khmer, 2.0 for English)
+    'voice_prompt': '',
+    'voice_lock': True,
+    'auto_unload': False,
+}
+
+
+def get_settings() -> dict[str, object]:
+    with _SETTINGS_LOCK:
+        return dict(_SETTINGS)
+
+
+def update_settings(
+    *,
+    inference_timesteps: int | None = None,
+    cfg_value: float | None = None,
+    clear_cfg: bool = False,
+    voice_prompt: str | None = None,
+    voice_lock: bool | None = None,
+    auto_unload: bool | None = None,
+) -> dict[str, object]:
+    with _SETTINGS_LOCK:
+        if inference_timesteps is not None:
+            _SETTINGS['inference_timesteps'] = max(3, min(20, int(inference_timesteps)))
+        if clear_cfg:
+            _SETTINGS['cfg_value'] = None
+        elif cfg_value is not None:
+            _SETTINGS['cfg_value'] = round(max(1.0, min(4.0, float(cfg_value))), 2)
+        if voice_prompt is not None:
+            _SETTINGS['voice_prompt'] = str(voice_prompt).strip()[:200]
+        if voice_lock is not None:
+            _SETTINGS['voice_lock'] = bool(voice_lock)
+        if auto_unload is not None:
+            _SETTINGS['auto_unload'] = bool(auto_unload)
+        return dict(_SETTINGS)
+
+
+def apply_voice_prompt(text: str, prompt: str | None) -> str:
+    """Wrap text with VoxCPM2's native (style prompt) prefix when provided."""
+    style = str(prompt or '').strip()
+    if not style or text.startswith('('):
+        return text
+    return f'({style}) {text}'
 
 
 def model_dir() -> Path:
@@ -342,7 +397,19 @@ def _clean_text(text: str) -> str:
 class VoxCPMProvider(TextToSpeechProvider):
     """Offline multilingual TTS. Writes an MP3 or 16-bit WAV file."""
 
-    def synthesize(self, text: str, voice: str, output_path: str, language: str, speed: float = 1.0) -> dict:
+    def synthesize(
+        self,
+        text: str,
+        voice: str,
+        output_path: str,
+        language: str,
+        speed: float = 1.0,
+        *,
+        reference_wav_path: str | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        voice_prompt: str | None = None,
+    ) -> dict:
         import numpy as np
         import soundfile as sf
 
@@ -352,12 +419,24 @@ class VoxCPMProvider(TextToSpeechProvider):
         if not cleaned:
             raise RuntimeError(f'{NAME} needs non-empty text.')
 
+        settings = get_settings()
         model = _load()
         is_khmer = (language or '').lower() == 'km' or _has_khmer(cleaned)
-        cfg = 2.5 if is_khmer else 2.0
-        # VoxCPM2 detects the language from the text itself, so no language tag is sent.
+        cfg = (
+            float(cfg_value) if cfg_value is not None
+            else (float(settings['cfg_value']) if settings['cfg_value'] is not None else (2.5 if is_khmer else 2.0))
+        )
+        steps = int(inference_timesteps if inference_timesteps is not None else settings['inference_timesteps'])
+        prompt = voice_prompt if voice_prompt is not None else str(settings.get('voice_prompt') or '')
+        gen_kwargs: dict[str, object] = {
+            'text': cleaned if reference_wav_path else apply_voice_prompt(cleaned, prompt),
+            'cfg_value': cfg,
+            'inference_timesteps': max(3, min(20, steps)),
+        }
+        if reference_wav_path:
+            gen_kwargs['reference_wav_path'] = str(reference_wav_path)
         with _INFERENCE_LOCK:
-            waveform = model.generate(text=cleaned, cfg_value=cfg, inference_timesteps=10)
+            waveform = model.generate(**gen_kwargs)
         waveform = np.asarray(waveform, dtype=np.float32).squeeze()
         if waveform.size == 0:
             raise RuntimeError(f'{NAME} produced empty audio.')

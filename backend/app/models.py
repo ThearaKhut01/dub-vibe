@@ -104,6 +104,11 @@ class ProcessingRequest(BaseModel):
     # Voice engine + acting (movie dubbing).
     tts_provider: str = 'auto'           # auto | gemini | openai | edge | voxcpm2 | voxcpm_clone
     tts_model: str | None = None         # provider-specific TTS model
+    voxcpm_steps: int | None = Field(default=None, ge=3, le=20)
+    voxcpm_cfg: float | None = Field(default=None, ge=1.0, le=4.0)
+    voxcpm_voice_prompt: str | None = None
+    voxcpm_voice_lock: bool | None = None
+    voxcpm_auto_unload: bool | None = None
     emotion: str = 'Auto'                # Auto = analyzed per line
     intensity: int = Field(default=70, ge=0, le=100)
     acting: bool = True                  # analyze context for acting directions

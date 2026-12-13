@@ -49,6 +49,7 @@ import { DesignBar } from './components/DesignBar';
 import { PreviewCanvas } from './components/PreviewCanvas';
 import { DubbingTrackEditor } from './components/DubbingTrackEditor';
 import { TimelineEditor } from './components/TimelineEditor';
+import { VoxCpmStudioModal } from './components/VoxCpmStudioPanel';
 import {
   MultiVideoModal,
   extractDroppedVideos,
@@ -278,6 +279,7 @@ function App() {
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
   const [showClearAllConfirm, setShowClearAllConfirm] = useState(false);
   const [showApiKeys, setShowApiKeys] = useState(false);
+  const [showVoxCpmStudio, setShowVoxCpmStudio] = useState(false);
   const [showMultiVideo, setShowMultiVideo] = useState(false);
   const [multiVideoMode, setMultiVideoMode] = useState<'batch' | 'merge'>('batch');
   const [multiVideoItems, setMultiVideoItems] = useState<MultiVideoItem[]>([]);
@@ -2271,6 +2273,14 @@ function App() {
           >
             API Keys
           </button>
+          <button
+            onClick={() => setShowVoxCpmStudio(true)}
+            title="VoxCPM2 Studio — GPU 4-bit, Voice Design & Reference Voice Manager"
+            className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm font-medium text-emerald-200 transition hover:border-emerald-500/60 hover:bg-emerald-500/20"
+          >
+            <AudioLines size={15} />
+            VoxCPM Studio
+          </button>
           {topActions.map(({ label, icon: Icon }) => (
             label === 'Import Video' ? (
               <div key={label} ref={importMenuRef} className="relative shrink-0">
@@ -3256,6 +3266,21 @@ function App() {
                       ? `Dubs ${targetLanguage} with ${VOICE_ENGINE_LABELS[ttsProvider] ?? ttsProvider}${ttsModel ? ` · ${ttsModel}` : ''}.`
                       : `${VOICE_ENGINE_LABELS[ttsProvider] ?? ttsProvider} does not list ${targetLanguage}; the dub falls back to another engine.`}
                 </p>
+                {(ttsProvider === 'voxcpm2' || ttsProvider === 'voxcpm_clone') && (
+                  <button
+                    type="button"
+                    onClick={() => setShowVoxCpmStudio(true)}
+                    className="mt-2 flex w-full items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-200 transition hover:border-emerald-400/60 hover:bg-emerald-500/20"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <AudioLines size={13} />
+                      Open VoxCPM Studio
+                    </span>
+                    <span className="text-[10px] text-emerald-300/80">
+                      {ttsProvider === 'voxcpm_clone' ? 'References & GPU' : 'Style & GPU'}
+                    </span>
+                  </button>
+                )}
                 {ttsProvider === 'gemini' && (
                   geminiModels.length ? (
                     <select
@@ -5211,6 +5236,22 @@ function App() {
           void handleSwitchProject(projectId);
         }}
         settingsSummary={`${transcribeLanguage || 'Auto'} → ${targetLanguage} · Translate: ${translationProvider} · Voice: ${ttsProvider} · ${subtitleSync ? (burnSubtitles ? 'Burned subtitles' : 'Soft subtitles') : 'No subtitles'}`}
+      />
+      <VoxCpmStudioModal
+        open={showVoxCpmStudio}
+        onClose={() => setShowVoxCpmStudio(false)}
+        activeMode={ttsProvider === 'voxcpm_clone' ? 'voxcpm_clone' : 'voxcpm2'}
+        onSelectMode={(nextMode) => {
+          if (voiceCapabilities['voxcpm2']?.installed !== false && voxcpmLanguageOk) {
+            setTtsProvider(nextMode);
+            localStorage.setItem('dubvibe-tts-provider', nextMode);
+          }
+        }}
+        projectId={project?.id ?? null}
+        targetLanguage={targetLanguage}
+        hasSegments={transcript.length > 0}
+        installed={voiceCapabilities['voxcpm2']?.installed !== false}
+        onNotice={setNotice}
       />
     </div>
   );

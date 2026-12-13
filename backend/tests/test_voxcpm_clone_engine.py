@@ -247,3 +247,71 @@ def test_clone_rerun_reuses_finished_lines(tmp_path, monkeypatch, fake_model):
     assert len(fake_model.calls) == 2, 'second run re-synthesized finished lines'
     assert len(response.json()['result']['segments']) == 2
     main.projects.pop(pid, None)
+
+
+@HTTP_TESTS
+def test_voxcpm_settings_and_unload_endpoints():
+    from fastapi.testclient import TestClient
+
+    from backend.app import main
+
+    client = TestClient(main.app)
+    res = client.post('/api/models/voxcpm/settings', json={
+        'inference_timesteps': 5,
+        'cfg_value': 2.8,
+        'voice_prompt': 'calm male narrator',
+        'voice_lock': True,
+        'auto_unload': True,
+    })
+    assert res.status_code == 200
+    settings = res.json()['model']['settings']
+    assert settings['inference_timesteps'] == 5
+    assert settings['cfg_value'] == 2.8
+    assert settings['voice_prompt'] == 'calm male narrator'
+    assert settings['auto_unload'] is True
+
+    # Reset back to defaults so other tests are unaffected.
+    res_reset = client.post('/api/models/voxcpm/settings', json={
+        'inference_timesteps': 10,
+        'cfg_value': None,
+        'voice_prompt': '',
+        'voice_lock': True,
+        'auto_unload': False,
+    })
+    assert res_reset.status_code == 200
+    assert res_reset.json()['model']['settings']['cfg_value'] is None
+
+    res_unload = client.post('/api/models/voxcpm/unload')
+    assert res_unload.status_code == 200
+    assert res_unload.json()['model']['loaded'] is False
+
+
+@HTTP_TESTS
+@AUDIO_TESTS
+def test_voxcpm_normal_dub_locks_speaker_voice_anchor(tmp_path, monkeypatch, fake_model):
+    from fastapi.testclient import TestClient
+
+    from backend.app import main
+
+    media = tmp_path / 'v.mp4'
+    media.write_bytes(b'x')
+    pid = 'voxcpm-lock'
+    main.projects[pid] = {
+        'id': pid, 'name': 'lock', 'mode': 'DUB', 'media_path': str(media), 'target_language': 'Khmer',
+        'duration': '00:00:10', 'segments': [
+            {'id': 1, 'start': 0.0, 'end': 2.0, 'speaker': 'Speaker 1', 'translation': 'សួស្តី'},
+            {'id': 2, 'start': 3.0, 'end': 5.0, 'speaker': 'Speaker 1', 'translation': 'ត្រឡប់ទៅទីនេះ'},
+        ], 'audio_segments': [],
+    }
+    monkeypatch.setattr(main, 'DATA_ROOT', tmp_path / 'data')
+    client = TestClient(main.app)
+    response = client.post('/api/process/tts', json={
+        'project_id': pid, 'workflow': 'tts', 'target_language': 'Khmer', 'tts_provider': 'voxcpm2',
+        'voxcpm_steps': 5, 'voxcpm_voice_lock': True,
+    })
+    assert response.status_code == 200, response.text
+    assert len(fake_model.calls) == 2
+    assert 'reference_wav_path' not in fake_model.calls[0]
+    assert fake_model.calls[1].get('reference_wav_path', '').endswith('0001.wav')
+    assert fake_model.calls[0]['inference_timesteps'] == 5
+    main.projects.pop(pid, None)

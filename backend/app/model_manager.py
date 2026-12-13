@@ -548,6 +548,9 @@ def voxcpm_status() -> dict:
         'size_mb': size_mb,
         'path': str(vox_dir) if installed else None,
         'error': err_msg,
+        'hardware': voxcpm_local.hardware_report(),
+        'settings': voxcpm_local.get_settings(),
+        'voice_presets': voxcpm_local.VOICE_PRESETS,
     }
 
 
