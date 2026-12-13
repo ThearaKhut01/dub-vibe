@@ -2965,32 +2965,34 @@ function App() {
                     </div>
                   </div>
                   <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
-                    <PreviewCanvas
-                      key={dubbedPreviewUrl}
-                      src={dubbedPreviewUrl}
-                      sourceRatio={sourceAspect}
-                      videoRef={dubbedVideoRef}
-                      onTimeUpdate={(e) => { setDubbedTime(e.currentTarget.currentTime); alignOtherPlayer('dubbed', e.currentTarget.currentTime); }}
-                      onLoadedMetadata={(e) => setDubbedDuration(e.currentTarget.duration || 0)}
-                      onPlay={handleDubbedPlay}
-                      onPause={handleDubbedPause}
-                      subtitleText={activeTranslation}
-                      subtitleProgress={activeCaptionCue.progress}
-                      subtitleCueKey={activeCaptionCue.cueKey}
-                      empty={(
-                        <div className="flex h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-black p-2 text-center">
-                          <div className="rounded-full border border-dashed border-white/15 p-2.5">
-                            <AudioLines size={22} className="text-slate-600" />
-                          </div>
-                          <div>
-                            <p className="text-xs font-medium text-slate-400">No dubbed video yet</p>
-                            <p className="mt-0.5 max-w-[260px] text-[10px] text-slate-600">
-                              Run Dub, then Export — the dubbed MP4 plays here directly.
-                            </p>
-                          </div>
+                    {dubbedPreviewUrl ? (
+                      <div className="flex h-full w-full items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-black">
+                        <video
+                          key={dubbedPreviewUrl}
+                          ref={dubbedVideoRef}
+                          src={dubbedPreviewUrl}
+                          playsInline
+                          preload="metadata"
+                          onTimeUpdate={(e) => { setDubbedTime(e.currentTarget.currentTime); alignOtherPlayer('dubbed', e.currentTarget.currentTime); }}
+                          onLoadedMetadata={(e) => setDubbedDuration(e.currentTarget.duration || 0)}
+                          onPlay={handleDubbedPlay}
+                          onPause={handleDubbedPause}
+                          className="h-full w-full object-contain"
+                        />
+                      </div>
+                    ) : (
+                      <div className="flex h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-black p-2 text-center">
+                        <div className="rounded-full border border-dashed border-white/15 p-2.5">
+                          <AudioLines size={22} className="text-slate-600" />
                         </div>
-                      )}
-                    />
+                        <div>
+                          <p className="text-xs font-medium text-slate-400">No dubbed video yet</p>
+                          <p className="mt-0.5 max-w-[260px] text-[10px] text-slate-600">
+                            Run Dub, then Export — the dubbed MP4 plays here directly.
+                          </p>
+                        </div>
+                      </div>
+                    )}
                   </div>
                   <div className={`mt-2 flex shrink-0 items-center gap-2 rounded-xl border border-white/10 bg-slate-900/80 px-2 py-1.5 ${dubbedPreviewUrl ? '' : 'opacity-50'}`}>
                     <button onClick={() => skipVideo(dubbedVideoRef, -5)} disabled={!dubbedPreviewUrl} title="Back 5 seconds" className="rounded p-1 text-slate-400 transition hover:text-white disabled:cursor-not-allowed">
