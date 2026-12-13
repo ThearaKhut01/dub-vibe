@@ -1190,7 +1190,7 @@ async def tts_capabilities(model: str | None = None) -> dict[str, Any]:
             'khmer_supported': False,
             'key_configured': True,
             'installed': model_manager.voxcpm_status()['installed'],
-            'label': 'VoxCPM2 Voice Clone (English, own voice)',
+            'label': 'VoxCPM2 Voice Clone (English & Khmer, own voice)',
         },
         'emotions': online_providers.EMOTIONS,
     }
@@ -3944,7 +3944,11 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     if payload.tts_provider == 'voxcpm2':
         from . import voxcpm_local
         if not voxcpm_local.supports_language(_resolve_lang_code(payload.target_language)):
-            raise HTTPException(status_code=409, detail=f'VoxCPM2 only speaks English here, so it cannot dub {payload.target_language}. Choose another voice engine or an English target.')
+            supported = ', '.join(sorted(voxcpm_local.VERIFIED_LANGUAGE_CODES))
+            raise HTTPException(
+                status_code=409,
+                detail=f'VoxCPM2 is enabled for ({supported}) here, so it cannot dub {payload.target_language}. Choose another voice engine or a supported target.',
+            )
 
     # A project transcribed before sentence merging existed (or translated line by
     # line) still holds half-sentences. Rejoin them here, with the same rule the

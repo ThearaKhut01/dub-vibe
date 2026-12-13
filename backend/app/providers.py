@@ -2756,7 +2756,7 @@ def get_provider_status() -> list[dict]:
         },
         {
             'id': 'voxcpm2',
-            'name': 'VoxCPM2 (offline, English, Apache-2.0)',
+            'name': 'VoxCPM2 (offline, English & Khmer, Apache-2.0)',
             'mode': 'LOCAL AI',
             'connected': voxcpm_ok,
             'primary': False,

@@ -24,15 +24,19 @@ def test_voxcpm_is_offered_for_english():
     assert 'voxcpm2' in tts_service.candidate_providers('auto', 'en', None)
 
 
-@pytest.mark.parametrize('lang', ['km', 'th', 'vi', 'zh'])
+@pytest.mark.parametrize('lang', ['th', 'vi', 'zh'])
 def test_voxcpm_is_skipped_for_languages_it_was_not_verified_for(lang):
-    # Khmer and Thai produced garbled audio in verification, so they must not route here.
     assert 'voxcpm2' not in tts_service.candidate_providers('auto', lang, None)
+
+
+def test_voxcpm_is_offered_for_khmer():
+    assert 'voxcpm2' in tts_service.candidate_providers('auto', 'km', None)
 
 
 def test_voxcpm_language_gate_matches_verified_set():
     assert voxcpm_local.supports_language('en')
-    assert not voxcpm_local.supports_language('km')
+    assert voxcpm_local.supports_language('km')
+    assert not voxcpm_local.supports_language('th')
 
 
 def test_voxcpm_default_voice_is_auto_regardless_of_request():

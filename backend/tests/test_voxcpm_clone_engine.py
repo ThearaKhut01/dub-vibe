@@ -84,7 +84,48 @@ def test_clone_engine_is_not_in_fallback_chain():
 
 def test_clone_engine_gated_to_verified_languages():
     assert voxcpm_local.supports_language('en')
-    assert not voxcpm_local.supports_language('km')
+    assert voxcpm_local.supports_language('km')
+    assert not voxcpm_local.supports_language('th')
+
+
+@AUDIO_TESTS
+def test_clone_line_uses_higher_cfg_for_khmer(tmp_path, fake_model):
+    reference = tmp_path / 'ref.wav'
+    reference.write_bytes(b'w')
+    out = voxcpm_dub.synthesize_clone_line('សួស្តី\u200bកម្ពុជា', reference, tmp_path / 'out' / 'km.wav')
+    assert out.is_file() and out.stat().st_size > 0
+    assert fake_model.calls == [{
+        'text': 'សួស្តីកម្ពុជា',
+        'reference_wav_path': str(reference),
+        'cfg_value': 2.5,
+        'inference_timesteps': 10,
+    }]
+
+
+def test_build_references_prefers_separated_vocals(tmp_path, monkeypatch):
+    media = tmp_path / 'raw.mp4'
+    vocals = tmp_path / 'vocals.wav'
+    media.write_bytes(b'm')
+    vocals.write_bytes(b'v')
+    used_sources: list[str] = []
+
+    def fake_cut(ffmpeg, source, segment, target):
+        used_sources.append(source)
+        target.write_bytes(b'w')
+        return True
+
+    monkeypatch.setattr(voxcpm_dub, '_cut_reference', fake_cut)
+    refs = voxcpm_dub.build_references(
+        'ffmpeg',
+        {
+            'media_path': str(media),
+            'vocals_path': str(vocals),
+            'segments': [{'start': 0.0, 'end': 5.0, 'speaker': 'Speaker 1'}],
+        },
+        tmp_path / 'work',
+    )
+    assert 'Speaker 1' in refs
+    assert used_sources == [str(vocals)]
 
 
 @HTTP_TESTS
@@ -97,13 +138,13 @@ def test_process_tts_rejects_clone_for_unverified_language(tmp_path, monkeypatch
     media.write_bytes(b'x')
     pid = 'clone-gate'
     main.projects[pid] = {
-        'id': pid, 'name': 'gate', 'mode': 'DUB', 'media_path': str(media), 'target_language': 'Khmer',
+        'id': pid, 'name': 'gate', 'mode': 'DUB', 'media_path': str(media), 'target_language': 'Thai',
         'duration': '00:00:10', 'segments': [
-            {'id': 1, 'start': 0.0, 'end': 2.0, 'speaker': 'Speaker 1', 'translation': 'សួស្តី'},
+            {'id': 1, 'start': 0.0, 'end': 2.0, 'speaker': 'Speaker 1', 'translation': 'สวัสดี'},
         ], 'audio_segments': [],
     }
     response = TestClient(main.app).post('/api/process/tts', json={
-        'project_id': pid, 'workflow': 'tts', 'target_language': 'Khmer', 'tts_provider': 'voxcpm_clone',
+        'project_id': pid, 'workflow': 'tts', 'target_language': 'Thai', 'tts_provider': 'voxcpm_clone',
     })
     assert response.status_code == 409
     assert 'verified languages' in response.json()['detail']
@@ -146,29 +187,29 @@ def test_process_tts_uses_clone_engine_per_line(tmp_path, monkeypatch, fake_mode
     main.projects.pop(pid, None)
 
 @HTTP_TESTS
-def test_explicit_voxcpm2_refuses_khmer_instead_of_falling_back_to_edge(tmp_path, monkeypatch):
-    """Picking VoxCPM2 for Khmer must fail loudly, not silently dub with Edge."""
+def test_explicit_voxcpm2_refuses_unverified_language_instead_of_falling_back_to_edge(tmp_path, monkeypatch):
+    """Picking VoxCPM2 for an unverified language must fail loudly, not silently dub with Edge."""
     from fastapi.testclient import TestClient
 
     from backend.app import main
 
     media = tmp_path / 'v.mp4'
     media.write_bytes(b'x')
-    pid = 'voxcpm2-khmer-gate'
+    pid = 'voxcpm2-thai-gate'
     main.projects[pid] = {
-        'id': pid, 'name': 'gate2', 'mode': 'DUB', 'media_path': str(media), 'target_language': 'Khmer',
+        'id': pid, 'name': 'gate2', 'mode': 'DUB', 'media_path': str(media), 'target_language': 'Thai',
         'duration': '00:00:10', 'segments': [
-            {'id': 1, 'start': 0.0, 'end': 2.0, 'speaker': 'Speaker 1', 'translation': 'សួស្តី'},
+            {'id': 1, 'start': 0.0, 'end': 2.0, 'speaker': 'Speaker 1', 'translation': 'สวัสดี'},
         ], 'audio_segments': [],
     }
     edge_calls: list[str] = []
     from backend.app import tts_service
     monkeypatch.setattr(tts_service, 'synthesize_line', lambda *a, **k: edge_calls.append('called') or {})
     response = TestClient(main.app).post('/api/process/tts', json={
-        'project_id': pid, 'workflow': 'tts', 'target_language': 'Khmer', 'tts_provider': 'voxcpm2',
+        'project_id': pid, 'workflow': 'tts', 'target_language': 'Thai', 'tts_provider': 'voxcpm2',
     })
     assert response.status_code == 409
-    assert 'only speaks English' in response.json()['detail']
+    assert 'VoxCPM2 is enabled for' in response.json()['detail']
     assert edge_calls == []
     main.projects.pop(pid, None)
 

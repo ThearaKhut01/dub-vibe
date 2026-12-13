@@ -1996,8 +1996,8 @@ function App() {
   }, [effectiveVoiceEngine, selectableVoices, targetLanguage, ttsModel]);
 
   const providerCaps = ttsProvider && ttsProvider !== 'auto' ? voiceCapabilities[ttsProvider] : null;
-  // VoxCPM2 is verified for English only; picking it for another target would silently use Edge.
-  const voxcpmUnavailable = voiceCapabilities['voxcpm2']?.installed === false || targetLanguage !== 'English';
+  const voxcpmLanguageOk = targetLanguage === 'English' || targetLanguage === 'Khmer';
+  const voxcpmUnavailable = voiceCapabilities['voxcpm2']?.installed === false || !voxcpmLanguageOk;
 
   const handleStartDub = async () => {
     if (!hasMedia) {
@@ -3240,13 +3240,13 @@ function App() {
                   <option value="edge">Edge TTS (free)</option>
                   <option value="voxcpm2" disabled={voxcpmUnavailable}>
                     {voiceCapabilities['voxcpm2']?.installed === false
-                      ? 'VoxCPM2 (offline, English) — download in AI Models'
-                      : targetLanguage !== 'English' ? 'VoxCPM2 (offline, English) — target must be English' : 'VoxCPM2 (offline, English)'}
+                      ? 'VoxCPM2 (offline, EN/KM) — download in AI Models'
+                      : !voxcpmLanguageOk ? 'VoxCPM2 (offline, EN/KM) — target must be English or Khmer' : 'VoxCPM2 (offline, EN/KM)'}
                   </option>
                   <option value="voxcpm_clone" disabled={voxcpmUnavailable}>
                     {voiceCapabilities['voxcpm2']?.installed === false
-                      ? 'VoxCPM2 Voice Clone (English) — download in AI Models'
-                      : targetLanguage !== 'English' ? 'VoxCPM2 Voice Clone (English) — target must be English' : 'VoxCPM2 Voice Clone (English, own voice)'}
+                      ? 'VoxCPM2 Voice Clone (EN/KM) — download in AI Models'
+                      : !voxcpmLanguageOk ? 'VoxCPM2 Voice Clone (EN/KM) — target must be English or Khmer' : 'VoxCPM2 Voice Clone (EN/KM, own voice)'}
                   </option>
                 </select>
                 <p className="mt-1 text-[10px] leading-4 text-slate-500">
@@ -4921,8 +4921,8 @@ function App() {
                       </div>
                       <p className="mt-1 text-xs leading-relaxed text-slate-500">
                         {voxcpmModel.installed
-                          ? `${voxcpmModel.size_mb?.toFixed(0)} MB · Offline English voice (Apache-2.0, commercial use allowed). CPU works but is slow; a CUDA GPU is much faster.`
-                          : `~${(voxcpmModel.total_mb / 1024).toFixed(1)} GB download · offline English voice. Apache-2.0 license. Slow on CPU; a CUDA GPU is recommended.`}
+                          ? `${voxcpmModel.size_mb?.toFixed(0)} MB · Offline English & Khmer voice (Apache-2.0, commercial use allowed). CPU works but is slow; a CUDA GPU is much faster.`
+                          : `~${(voxcpmModel.total_mb / 1024).toFixed(1)} GB download · offline English & Khmer voice. Apache-2.0 license. Slow on CPU; a CUDA GPU is recommended.`}
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">

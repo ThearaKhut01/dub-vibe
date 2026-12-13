@@ -75,10 +75,12 @@ def _cut_reference(ffmpeg: str, source: str, segment: dict[str, Any], target: Pa
 def build_references(ffmpeg: str, project: dict[str, Any], work: Path) -> dict[str, Path]:
     """One reference clip per speaker, taken from that speaker's longest line.
 
-    Longer lines give VoxCPM more of the voice to copy, so the longest clean line is used.
+    Prefers the Demucs-separated vocals stem when available so background music
+    and SFX do not pollute the cloned voice timbre.
     """
     work.mkdir(parents=True, exist_ok=True)
-    source = str(project['media_path'])
+    vocals = project.get('vocals_path')
+    source = str(vocals) if vocals and Path(str(vocals)).is_file() else str(project['media_path'])
     best: dict[str, dict[str, Any]] = {}
     for segment in project.get('segments') or []:
         key = _speaker_key(segment)
@@ -109,14 +111,15 @@ def synthesize_clone_line(text: str, reference: Path, out_path: Path) -> Path:
 
     if not voxcpm_local.is_installed():
         raise RuntimeError('VoxCPM2 is not installed. Download it from AI Models first.')
-    text = text.strip()
-    if not text:
+    cleaned = voxcpm_local._clean_text(text or '')
+    if not cleaned:
         raise ValueError('Line has no translated text to speak.')
     model = voxcpm_local._load()
     sample_rate = int(getattr(model.tts_model, 'sample_rate', 48000))
+    cfg = 2.5 if voxcpm_local._has_khmer(cleaned) else 2.0
     with voxcpm_local._INFERENCE_LOCK:
         waveform = model.generate(
-            text=text, reference_wav_path=str(reference), cfg_value=2.0, inference_timesteps=10,
+            text=cleaned, reference_wav_path=str(reference), cfg_value=cfg, inference_timesteps=10,
         )
     array = np.asarray(waveform, dtype=np.float32).squeeze()
     if array.size == 0:

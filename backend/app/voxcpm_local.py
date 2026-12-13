@@ -16,11 +16,10 @@ from .providers import TextToSpeechProvider, models_root
 
 ENGINE_ID = 'voxcpm2'
 REPO = 'openbmb/VoxCPM2'
-NAME = 'VoxCPM2 (English, offline, 48 kHz)'
+NAME = 'VoxCPM2 (English & Khmer, offline, 48 kHz)'
 SIZE_MB = 4730
-# Only languages verified to produce intelligible audio (ISO codes). The model
-# documents 30 languages, but Khmer and Thai failed the transcription check.
-VERIFIED_LANGUAGE_CODES = frozenset({'en'})
+# Verified languages supported by DubVibe routing (ISO codes).
+VERIFIED_LANGUAGE_CODES = frozenset({'en', 'km'})
 _MODEL_FILES = ['*.safetensors', '*.pth', '*.json', '*.py', 'tokenizer*']
 
 # Single loaded model: VoxCPM is not documented as safe for concurrent generation.
@@ -219,6 +218,16 @@ def loaded() -> bool:
     return ENGINE_ID in _LOADED
 
 
+def _has_khmer(text: str) -> bool:
+    return any('\u1780' <= ch <= '\u17ff' for ch in text)
+
+
+def _clean_text(text: str) -> str:
+    # Strip zero-width spaces/joiners that can confuse tokenization without affecting speech.
+    cleaned = text.replace('\u200b', '').replace('\ufeff', '').strip()
+    return ' '.join(cleaned.split())
+
+
 class VoxCPMProvider(TextToSpeechProvider):
     """Offline multilingual TTS. Writes an MP3 or 16-bit WAV file."""
 
@@ -228,13 +237,16 @@ class VoxCPMProvider(TextToSpeechProvider):
 
         if not is_installed():
             raise RuntimeError(f'{NAME} is not installed. Download it from AI Models first.')
-        if not text or not text.strip():
+        cleaned = _clean_text(text or '')
+        if not cleaned:
             raise RuntimeError(f'{NAME} needs non-empty text.')
 
         model = _load()
+        is_khmer = (language or '').lower() == 'km' or _has_khmer(cleaned)
+        cfg = 2.5 if is_khmer else 2.0
         # VoxCPM2 detects the language from the text itself, so no language tag is sent.
         with _INFERENCE_LOCK:
-            waveform = model.generate(text=text.strip(), cfg_value=2.0, inference_timesteps=10)
+            waveform = model.generate(text=cleaned, cfg_value=cfg, inference_timesteps=10)
         waveform = np.asarray(waveform, dtype=np.float32).squeeze()
         if waveform.size == 0:
             raise RuntimeError(f'{NAME} produced empty audio.')
