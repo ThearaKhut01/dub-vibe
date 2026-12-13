@@ -359,7 +359,18 @@ def _load():
                 device=load_device,
             )
             if use_4bit:
-                _move_model_to_4bit_cuda(model)
+                try:
+                    _move_model_to_4bit_cuda(model)
+                except Exception as exc:  # noqa: BLE001 - fall back to CPU on driver/VRAM errors
+                    import sys
+                    print(f'[voxcpm2] 4-bit CUDA init failed ({exc}); falling back to CPU.', file=sys.stderr)
+                    model = VoxCPM.from_pretrained(
+                        str(model_dir()),
+                        load_denoiser=False,
+                        optimize=False,
+                        local_files_only=True,
+                        device='cpu',
+                    )
             _LOADED[ENGINE_ID] = model
         return _LOADED[ENGINE_ID]
 

@@ -1,4 +1,4 @@
-﻿param(
+param(
   [switch]$BundleBaseModel,
   [switch]$RebuildReleaseVenv,
   [string]$PythonExe = ""
@@ -26,7 +26,7 @@ function Ensure-CpuReleaseVenv {
     (Join-Path $Root "backend\requirements-resemblyzer.txt"),
     (Join-Path $Root "backend\requirements-voxcpm.txt")
   )
-  $hashBuilder = "cpu-torch-v1:"
+  $hashBuilder = "cpu-torch-v2:"
   foreach ($rf in $reqFiles) {
     $hashBuilder += (Get-FileHash -Path $rf -Algorithm SHA256).Hash + ":"
   }
@@ -54,7 +54,7 @@ function Ensure-CpuReleaseVenv {
   if (-not $RebuildReleaseVenv -and (Test-Path $vpy)) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $probe = & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter, PyInstaller, voxcpm, resemblyzer, faster_whisper, demucs, llama_cpp, playwright; assert '+cu' not in torch.__version__; print('CPU_RELEASE_VENV_OK')" 2>$null
+    $probe = & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter, PyInstaller, voxcpm, resemblyzer, faster_whisper, demucs, llama_cpp, playwright, librosa, sklearn, narwhals, threadpoolctl, llvmlite; assert '+cu' not in torch.__version__; print('CPU_RELEASE_VENV_OK')" 2>$null
     $probeExit = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($probeExit -eq 0 -and ($probe -as [string]).Trim() -eq "CPU_RELEASE_VENV_OK") {
@@ -88,7 +88,8 @@ function Ensure-CpuReleaseVenv {
     $_ -notmatch 'download\.pytorch\.org/whl/cu' -and
     $_ -notmatch '^\s*torch==' -and
     $_ -notmatch '^\s*nvidia-cublas-cu12' -and
-    $_ -notmatch '^\s*nvidia-cudnn-cu12'
+    $_ -notmatch '^\s*nvidia-cudnn-cu12' -and
+    $_ -notmatch '^\s*bitsandbytes'
   }
   Set-Content -Path $tempCpuReq -Value $reqLines -Encoding UTF8
 
@@ -123,7 +124,7 @@ function Ensure-CpuReleaseVenv {
       & $vpy -m pip uninstall -y typing | Out-Host
     }
 
-    & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter, PyInstaller; assert '+cu' not in torch.__version__, torch.__version__; print('CPU_RELEASE_VENV_OK', torch.__version__, torchaudio.__version__)" | Out-Host
+    & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter, PyInstaller, librosa, sklearn, narwhals, threadpoolctl, llvmlite; assert '+cu' not in torch.__version__, torch.__version__; print('CPU_RELEASE_VENV_OK', torch.__version__, torchaudio.__version__)" | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "CPU release venv verification failed." }
   } finally {
     $ErrorActionPreference = $prevEap
@@ -224,6 +225,10 @@ $arguments = @(
   "--collect-all", "yaml",
   "--collect-all", "voxcpm",
   "--collect-all", "librosa",
+  "--collect-all", "numba",
+  "--collect-all", "llvmlite",
+  "--hidden-import", "narwhals",
+  "--hidden-import", "threadpoolctl",
   "--collect-all", "wetext",
   "--collect-all", "keyring",
   "--collect-all", "playwright",

@@ -35,6 +35,8 @@ playwright>=1.40
 torch==2.14.1+cu126
 nvidia-cublas-cu12
 nvidia-cudnn-cu12
+# Enables 4-bit NF4 GPU quantization for VoxCPM2 on 4 GB VRAM NVIDIA GPUs.
+bitsandbytes>=0.45
 # Prebuilt llama.cpp CPU wheel for Qwen3 local translation. The previous pin was a
 # cp310-only CUDA wheel that cannot install on Python 3.12; PyPI has no Windows wheel.
 # The project's CPU wheel index serves a py3-none-win_amd64 build (no NVIDIA driver needed).

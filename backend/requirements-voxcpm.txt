@@ -1,4 +1,4 @@
-# Optional offline VoxCPM2 TTS (English). Install with --no-deps so pip does not
+# Optional offline VoxCPM2 TTS (English & Khmer). Install with --no-deps so pip does not
 # upgrade the pinned transformers 4.x / fastapi stack. Its runtime imports are the
 # small packages listed below plus torch, transformers (4.x), numpy, soundfile.
 voxcpm==2.0.3
@@ -18,7 +18,10 @@ soxr
 audioread
 joblib
 scikit-learn
+narwhals
+threadpoolctl
 numba
+llvmlite
 pooch
 decorator
 platformdirs
