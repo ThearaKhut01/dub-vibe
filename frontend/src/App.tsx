@@ -39,7 +39,7 @@ import { fetchWithTimeout, useStudioStore, type LocalPickedVideo } from './store
 import type { QualityReport } from './types';
 import { usePreviewLayout } from './store/usePreviewLayout';
 import { useDesignStore } from './store/useDesignStore';
-import { captionAtTime } from './store/useDesignStore';
+import { captionCueAtTime } from './store/useDesignStore';
 import { applyTheme, useThemeStore } from './store/useThemeStore';
 import { applyZoom, useZoomStore } from './store/useZoomStore';
 import { useDragResize } from './hooks/useDragResize';
@@ -619,17 +619,19 @@ function App() {
     if (master === 'dubbed' && !dubbed.paused && source.paused) void source.play().catch(() => { });
   };
 
-  // The cue under the playhead: with a words-per-cue setting the line advances
-  // chunk by chunk while it plays, exactly as the burned ASS file does.
+  // The cue under the playhead: with a words-per-cue setting (or One Word style)
+  // the line advances chunk by chunk while it plays, exactly as the burned ASS file does.
   const wordsPerCue = useDesignStore((state) => state.subtitle.wordsPerLine);
-  const activeTranslation = useMemo(() => {
+  const captionStyle = useDesignStore((state) => state.subtitle.style ?? 'default');
+  const activeCaptionCue = useMemo(() => {
     const line = transcript.find((segment) => currentTime >= segment.start && currentTime < segment.end);
-    if (!line) return '';
-    return captionAtTime(
+    if (!line) return { text: '', progress: 0, cueKey: 'none' };
+    return captionCueAtTime(
       line.translation || line.text || '',
-      wordsPerCue, currentTime, line.start, line.end,
+      wordsPerCue, captionStyle, currentTime, line.start, line.end,
     );
-  }, [transcript, currentTime, wordsPerCue]);
+  }, [transcript, currentTime, wordsPerCue, captionStyle]);
+  const activeTranslation = activeCaptionCue.text;
 
   // The canvas platform select is the frame the user sees, and therefore the
   // frame the export makes: there is no second Platform style control any more.
@@ -2839,6 +2841,8 @@ function App() {
                       onPlay={handleSourcePlay}
                       onPause={handleSourcePause}
                       subtitleText={activeTranslation}
+                      subtitleProgress={activeCaptionCue.progress}
+                      subtitleCueKey={activeCaptionCue.cueKey}
                       empty={importBusy ? (
                         <div className="flex h-full w-full flex-col items-center justify-center gap-3 overflow-hidden rounded-xl border border-sky-500/30 bg-slate-950/95 p-4 text-center">
                           <Loader2 size={26} className="animate-spin text-sky-400" />
@@ -2971,6 +2975,8 @@ function App() {
                       onPlay={handleDubbedPlay}
                       onPause={handleDubbedPause}
                       subtitleText={activeTranslation}
+                      subtitleProgress={activeCaptionCue.progress}
+                      subtitleCueKey={activeCaptionCue.cueKey}
                       empty={(
                         <div className="flex h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-black p-2 text-center">
                           <div className="rounded-full border border-dashed border-white/15 p-2.5">

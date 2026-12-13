@@ -28,6 +28,17 @@ PLATFORM_FRAMES: dict[str, tuple[int, int]] = {
 }
 
 BACKGROUND_MODES = ('blur', 'color', 'gradient')
+CAPTION_STYLES = (
+    'default',
+    'bold_pop',
+    'karaoke',
+    'typewriter',
+    'one_word',
+    'neon',
+    'pop_3d',
+    'gradient',
+    'beast',
+)
 _HEX = re.compile(r'^#?[0-9a-fA-F]{6}$')
 
 
@@ -52,6 +63,7 @@ class Design:
     # 0 = the whole line in one cue; 1–12 = advance through the line in cues of
     # at most that many words.
     caption_words: int = 0
+    caption_style: str = 'default'
     # A blurred rectangle over the frame, hiding subtitles or logos that are
     # burned into the source video.
     blur_enabled: bool = False
@@ -114,6 +126,10 @@ def normalize_design(payload: Any) -> Design | None:
     subtitle = payload.get('subtitle') if isinstance(payload.get('subtitle'), dict) else {}
     blur = payload.get('blur_box') if isinstance(payload.get('blur_box'), dict) else {}
 
+    subtitle_style = str(subtitle.get('style') or 'default').strip().lower()
+    if subtitle_style not in CAPTION_STYLES:
+        subtitle_style = 'default'
+
     return Design(
         platform=platform,
         background_mode=mode,
@@ -132,6 +148,7 @@ def normalize_design(payload: Any) -> Design | None:
         caption_y=_clamp(_number(subtitle.get('y'), 0.88), 0.0, 1.0),
         caption_size=_clamp(_number(subtitle.get('size'), 0.06), 0.02, 0.2),
         caption_words=int(_clamp(_number(subtitle.get('wordsPerLine'), 0), 0, 12)),
+        caption_style=subtitle_style,
         blur_enabled=_flag(blur.get('enabled')),
         blur_x=_clamp(_number(blur.get('x'), 0.05), 0.0, 0.98),
         blur_y=_clamp(_number(blur.get('y'), 0.78), 0.0, 0.98),
@@ -235,7 +252,7 @@ def frame_filter_graph(design: Design, width: int, height: int, *,
 
     chains.append(
         f'{final}format=yuv420p'
-        + (f",subtitles='{caption_file}'" if caption_file else '')
+        + (f",ass='{caption_file}':shaping=complex" if caption_file else '')
         + '[v]'
     )
     return ';'.join(chains), '[v]'
@@ -367,6 +384,86 @@ def _split_cue_words(text: str, words: int) -> list[str]:
             if ''.join(clusters[index:index + chunk_size]).strip()]
 
 
+def _ass_bgr(r: int, g: int, b: int) -> str:
+    """RGB (0..255) -> ASS &H00BBGGRR& colour string."""
+    return f'&H00{b:02X}{g:02X}{r:02X}&'
+
+
+def _gradient_ass_text(wrapped_text: str) -> str:
+    """Colorize grapheme clusters smoothly across #FF6B6B -> #FFD93D -> #38BDF8."""
+    stops = ((255, 107, 107), (255, 217, 61), (56, 189, 248))
+    lines = wrapped_text.split(r'\N')
+    styled_lines: list[str] = []
+    for line in lines:
+        clusters = _grapheme_clusters(line)
+        count = len(clusters)
+        if count <= 1:
+            styled_lines.append(f'{{\\1c{_ass_bgr(*stops[1])}}}{line}')
+            continue
+        out: list[str] = []
+        for idx, cluster in enumerate(clusters):
+            t = idx / (count - 1)
+            if t <= 0.5:
+                u = t * 2.0
+                c0, c1 = stops[0], stops[1]
+            else:
+                u = (t - 0.5) * 2.0
+                c0, c1 = stops[1], stops[2]
+            r = int(round(c0[0] + (c1[0] - c0[0]) * u))
+            g = int(round(c0[1] + (c1[1] - c0[1]) * u))
+            b = int(round(c0[2] + (c1[2] - c0[2]) * u))
+            out.append(f'{{\\1c{_ass_bgr(r, g, b)}}}{cluster}')
+        styled_lines.append(''.join(out))
+    return r'\N'.join(styled_lines)
+
+
+def _karaoke_ass_text(wrapped_text: str, duration_sec: float) -> str:
+    """Build native libass \\kf highlight sweep across words (or Khmer chunks)."""
+    total_cs = max(10, int(round(max(0.1, duration_sec) * 100)))
+    lines = wrapped_text.split(r'\N')
+    tokens_per_line: list[tuple[list[str], str]] = []
+    total_tokens = 0
+    for line in lines:
+        words = line.split(' ')
+        if len(words) > 1:
+            tokens_per_line.append((words, ' '))
+            total_tokens += len(words)
+        else:
+            clusters = _grapheme_clusters(line)
+            step = max(1, min(3, len(clusters)))
+            grouped = [''.join(clusters[i:i + step]) for i in range(0, len(clusters), step)] or [line]
+            tokens_per_line.append((grouped, ''))
+            total_tokens += len(grouped)
+    per_tok_cs = max(5, total_cs // max(1, total_tokens))
+    out_lines: list[str] = []
+    for tokens, sep in tokens_per_line:
+        pieces = [f'{{\\kf{per_tok_cs}}}{tok}' for tok in tokens]
+        out_lines.append(sep.join(pieces))
+    return r'\N'.join(out_lines)
+
+
+def _typewriter_ass_text(wrapped_text: str, duration_sec: float) -> str:
+    """Reveal grapheme clusters progressively via libass \\alpha + \\t without jitter."""
+    total_ms = max(120, int(round(max(0.12, duration_sec) * 850)))
+    lines = wrapped_text.split(r'\N')
+    all_clusters = [(_grapheme_clusters(line)) for line in lines]
+    total_clusters = sum(len(c) for c in all_clusters)
+    if total_clusters <= 1:
+        return wrapped_text
+    step_ms = total_ms / total_clusters
+    cursor = 0
+    out_lines: list[str] = []
+    for clusters in all_clusters:
+        pieces: list[str] = []
+        for cluster in clusters:
+            t0 = int(round(cursor * step_ms))
+            t1 = max(t0 + 1, int(round((cursor + 1) * step_ms)))
+            pieces.append(f'{{\\alpha&HFF&\\t({t0},{t1},\\alpha&H00&)}}{cluster}')
+            cursor += 1
+        out_lines.append(''.join(pieces))
+    return r'\N'.join(out_lines)
+
+
 def caption_ass(segments: Iterable[dict[str, Any]], width: int, height: int,
                 design: Design) -> str:
     """An ASS subtitle file placed exactly where the preview draws the caption.
@@ -375,14 +472,87 @@ def caption_ass(segments: Iterable[dict[str, Any]], width: int, height: int,
     normalised numbers the preview uses — no per-platform recolouring.
     """
     segment_list = list(segments)
+    style_key = design.caption_style if design.caption_style in CAPTION_STYLES else 'default'
     font_size = max(8, int(round(design.caption_size * height)))
     pos_x = int(round(design.caption_x * width))
     pos_y = int(round(design.caption_y * height))
     outline = max(1, int(round(height / 360)))
     margin_x = max(24, int(round(width * 0.06)))
     all_text = ' '.join(str(seg.get('text') or seg.get('translation') or '') for seg in segment_list)
-    font_name = 'Leelawadee UI' if _has_sea_script(all_text) else 'Arial'
+    sea_script = _has_sea_script(all_text)
+    font_name = 'Leelawadee UI' if sea_script else 'Arial'
+    # Non-zero ASS Spacing disables HarfBuzz cluster shaping in libass and breaks
+    # Khmer coeng subscripts / split vowels into dotted circles.
+    letter_spacing = 0 if sea_script else 1
     max_chars = max(18, int((width * 0.90) / max(1.0, font_size * 0.45)))
+
+    # Style definitions per preset. Keep 'default' byte-identical to the original style.
+    if style_key == 'bold_pop':
+        heavy_outline = max(3, int(round(outline * 2.2)))
+        shadow = max(2, int(round(outline * 1.4)))
+        style_lines = [
+            f'Style: Default,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,'
+            f'-1,0,0,0,100,100,{letter_spacing},0,1,{heavy_outline},{shadow},5,{margin_x},{margin_x},0,1',
+        ]
+    elif style_key == 'karaoke':
+        heavy_outline = max(2, int(round(outline * 1.8)))
+        shadow = max(1, outline)
+        style_lines = [
+            f'Style: Default,{font_name},{font_size},&H0000E6FF,&H00FFFFFF,&H00000000,&H80000000,'
+            f'-1,0,0,0,100,100,0,0,1,{heavy_outline},{shadow},5,{margin_x},{margin_x},0,1',
+        ]
+    elif style_key == 'typewriter':
+        tw_font = 'Leelawadee UI' if sea_script else 'Consolas'
+        box_pad = max(6, int(round(font_size * 0.22)))
+        style_lines = [
+            f'Style: Default,{tw_font},{font_size},&H00C7F3D1,&H00C7F3D1,&H301C0F0A,&H301C0F0A,'
+            f'-1,0,0,0,100,100,0,0,3,{box_pad},0,5,{margin_x},{margin_x},0,1',
+        ]
+    elif style_key == 'one_word':
+        heavy_outline = max(3, int(round(outline * 2.5)))
+        shadow = max(2, int(round(outline * 1.6)))
+        style_lines = [
+            f'Style: Default,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,'
+            f'-1,0,0,0,100,100,{letter_spacing},0,1,{heavy_outline},{shadow},5,{margin_x},{margin_x},0,1',
+        ]
+    elif style_key == 'neon':
+        glow_outline = max(4, int(round(outline * 3.0)))
+        core_outline = max(1, int(round(outline * 1.2)))
+        style_lines = [
+            f'Style: NeonGlow,{font_name},{font_size},&H00FFFFE0,&H00FFFFE0,&H00B838FF,&H00000000,'
+            f'-1,0,0,0,100,100,{letter_spacing},0,1,{glow_outline},0,5,{margin_x},{margin_x},0,1',
+            f'Style: Default,{font_name},{font_size},&H00FFFFE0,&H00FFFFE0,&H00FFD900,&H00000000,'
+            f'-1,0,0,0,100,100,{letter_spacing},0,1,{core_outline},0,5,{margin_x},{margin_x},0,1',
+        ]
+    elif style_key == 'pop_3d':
+        heavy_outline = max(2, int(round(outline * 1.8)))
+        style_lines = [
+            f'Style: Pop3DShadow,{font_name},{font_size},&H00000000,&H00000000,&H00000000,&H80000000,'
+            f'-1,0,0,0,100,100,{letter_spacing},0,1,{heavy_outline},0,5,{margin_x},{margin_x},0,1',
+            f'Style: Pop3DMid,{font_name},{font_size},&H00F8BD38,&H00F8BD38,&H004B1B1E,&H80000000,'
+            f'-1,0,0,0,100,100,{letter_spacing},0,1,{heavy_outline},0,5,{margin_x},{margin_x},0,1',
+            f'Style: Default,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H002A170F,&H80000000,'
+            f'-1,0,0,0,100,100,{letter_spacing},0,1,{heavy_outline},0,5,{margin_x},{margin_x},0,1',
+        ]
+    elif style_key == 'gradient':
+        heavy_outline = max(2, int(round(outline * 1.8)))
+        shadow = max(2, int(round(outline * 1.3)))
+        style_lines = [
+            f'Style: Default,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,'
+            f'-1,0,0,0,100,100,{letter_spacing},0,1,{heavy_outline},{shadow},5,{margin_x},{margin_x},0,1',
+        ]
+    elif style_key == 'beast':
+        beast_outline = max(4, int(round(outline * 3.0)))
+        beast_shadow = max(3, int(round(outline * 2.0)))
+        style_lines = [
+            f'Style: Default,{font_name},{font_size},&H0000E5FF,&H0000E5FF,&H00000000,&H00000000,'
+            f'-1,0,0,0,100,100,{letter_spacing},0,1,{beast_outline},{beast_shadow},5,{margin_x},{margin_x},0,1',
+        ]
+    else:
+        style_lines = [
+            f'Style: Default,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,'
+            f'1,0,0,0,100,100,0,0,1,{outline},0,5,{margin_x},{margin_x},0,1',
+        ]
 
     lines = [
         '[Script Info]',
@@ -396,30 +566,68 @@ def caption_ass(segments: Iterable[dict[str, Any]], width: int, height: int,
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, '
         'BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, '
         'BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-        f'Style: Default,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,'
-        f'1,0,0,0,100,100,0,0,1,{outline},0,5,{margin_x},{margin_x},0,1',
+        *style_lines,
         '',
         '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
     ]
+
+    effective_words = 1 if style_key == 'one_word' else design.caption_words
+    depth_1 = max(2, int(round(font_size * 0.055)))
+    depth_3 = max(4, int(round(font_size * 0.14)))
+
     for segment in segment_list:
         text = segment.get('text') or segment.get('translation') or ''
         if not str(text).strip():
             continue
         start = float(segment.get('start') or 0)
         end = float(segment.get('end') or 0)
-        chunks = _split_cue_words(text, design.caption_words)
+        chunks = _split_cue_words(text, effective_words)
         if not chunks:
             continue
-        # One dialogue per word chunk, spread evenly over the cue's time, so the
-        # caption advances through the line while it plays — the same timing the
-        # preview uses (chunk index = elapsed / duration * chunk count).
         span = max(0.01, end - start) / len(chunks)
         for index, chunk in enumerate(chunks):
-            escaped = _ass_text(chunk)
+            c_start = _ass_time(start + index * span)
+            c_end = _ass_time(start + (index + 1) * span)
+            raw_chunk = chunk.upper() if style_key in ('bold_pop', 'one_word', 'beast') else chunk
+            escaped = _ass_text(raw_chunk)
             wrapped = _wrap_ass_line(escaped, max_chars)
-            lines.append(
-                f'Dialogue: 0,{_ass_time(start + index * span)},{_ass_time(start + (index + 1) * span)},'
-                f'Default,,0,0,0,,{{\\pos({pos_x},{pos_y})}}{wrapped}'
-            )
+
+            if style_key == 'bold_pop':
+                tag = f'{{\\pos({pos_x},{pos_y})\\fscx80\\fscy80\\t(0,90,\\fscx112\\fscy112)\\t(90,170,\\fscx100\\fscy100)}}'
+                lines.append(f'Dialogue: 0,{c_start},{c_end},Default,,0,0,0,,{tag}{wrapped}')
+            elif style_key == 'one_word':
+                tag = f'{{\\pos({pos_x},{pos_y})\\fscx84\\fscy84\\t(0,75,\\fscx110\\fscy110)\\t(75,150,\\fscx100\\fscy100)}}'
+                lines.append(f'Dialogue: 0,{c_start},{c_end},Default,,0,0,0,,{tag}{wrapped}')
+            elif style_key == 'karaoke':
+                body = _karaoke_ass_text(wrapped, span)
+                lines.append(f'Dialogue: 0,{c_start},{c_end},Default,,0,0,0,,{{\\pos({pos_x},{pos_y})}}{body}')
+            elif style_key == 'typewriter':
+                body = _typewriter_ass_text(wrapped, span)
+                lines.append(f'Dialogue: 0,{c_start},{c_end},Default,,0,0,0,,{{\\pos({pos_x},{pos_y})}}{body}')
+            elif style_key == 'neon':
+                glow_tag = f'{{\\pos({pos_x},{pos_y})\\blur10\\1a&H90&}}'
+                core_tag = f'{{\\pos({pos_x},{pos_y})\\blur1.2}}'
+                lines.append(f'Dialogue: 0,{c_start},{c_end},NeonGlow,,0,0,0,,{glow_tag}{wrapped}')
+                lines.append(f'Dialogue: 1,{c_start},{c_end},Default,,0,0,0,,{core_tag}{wrapped}')
+            elif style_key == 'pop_3d':
+                pop = r'\fscx80\fscy80\t(0,90,\fscx110\fscy110)\t(90,170,\fscx100\fscy100)'
+                lines.append(f'Dialogue: 0,{c_start},{c_end},Pop3DShadow,,0,0,0,,{{\\pos({pos_x + depth_3},{pos_y + depth_3}){pop}}}{wrapped}')
+                lines.append(f'Dialogue: 1,{c_start},{c_end},Pop3DMid,,0,0,0,,{{\\pos({pos_x + depth_1},{pos_y + depth_1}){pop}}}{wrapped}')
+                lines.append(f'Dialogue: 2,{c_start},{c_end},Default,,0,0,0,,{{\\pos({pos_x},{pos_y}){pop}}}{wrapped}')
+            elif style_key == 'gradient':
+                body = _gradient_ass_text(wrapped)
+                lines.append(f'Dialogue: 0,{c_start},{c_end},Default,,0,0,0,,{{\\pos({pos_x},{pos_y})}}{body}')
+            elif style_key == 'beast':
+                tag = (
+                    f'{{\\pos({pos_x},{pos_y})\\fscx72\\fscy72\\frz2'
+                    f'\\t(0,95,\\fscx115\\fscy115\\frz-1)'
+                    f'\\t(95,160,\\fscx97\\fscy97\\frz0.5)'
+                    f'\\t(160,210,\\fscx100\\fscy100\\frz0)}}'
+                )
+                lines.append(f'Dialogue: 0,{c_start},{c_end},Default,,0,0,0,,{tag}{wrapped}')
+            else:
+                lines.append(
+                    f'Dialogue: 0,{c_start},{c_end},Default,,0,0,0,,{{\\pos({pos_x},{pos_y})}}{wrapped}'
+                )
     return '\n'.join(lines) + '\n'

@@ -151,3 +151,88 @@ select {
   width: calc(100vw / var(--app-zoom)) !important;
   height: calc(100vh / var(--app-zoom)) !important;
 }
+
+/* ===========================================================================
+   Caption style animations (PreviewCanvas — mirrors ASS export animations)
+   =========================================================================== */
+@keyframes dubvibe-bold-pop {
+  0% {
+    transform: scale(0.8);
+    opacity: 0.7;
+  }
+  55% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes dubvibe-one-word {
+  0% {
+    transform: scale(0.84);
+    opacity: 0.6;
+  }
+  50% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes dubvibe-beast-pop {
+  0% {
+    transform: scale(0.72) rotate(-2deg);
+    opacity: 0.75;
+  }
+  50% {
+    transform: scale(1.15) rotate(1deg);
+    opacity: 1;
+  }
+  80% {
+    transform: scale(0.97) rotate(-0.5deg);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+    opacity: 1;
+  }
+}
+
+@keyframes dubvibe-caret-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.caption-anim-bold-pop {
+  display: inline-block;
+  animation: dubvibe-bold-pop 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.caption-anim-one-word {
+  display: inline-block;
+  animation: dubvibe-one-word 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.caption-anim-beast {
+  display: inline-block;
+  animation: dubvibe-beast-pop 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.caption-caret {
+  display: inline-block;
+  width: 0.12em;
+  height: 0.9em;
+  margin-left: 0.08em;
+  vertical-align: -0.1em;
+  background: currentColor;
+  animation: dubvibe-caret-blink 0.8s steps(1) infinite;
+}

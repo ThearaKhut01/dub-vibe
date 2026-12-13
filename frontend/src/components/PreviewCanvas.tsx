@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type React from 'react';
 import { DESIGN_PLATFORMS, useDesignStore } from '../store/useDesignStore';
+import type { CaptionStyle } from '../store/useDesignStore';
 
 interface PreviewCanvasProps {
   /** The media the canvas shows (empty string = placeholder). */
@@ -15,8 +16,239 @@ interface PreviewCanvasProps {
   onPause?: () => void;
   /** Current subtitle line, drawn where the export will draw it. */
   subtitleText?: string;
+  /** 0..1 progress inside the active cue window (drives karaoke & typewriter preview). */
+  subtitleProgress?: number;
+  /** Monotonic key per cue chunk so pop-in animations retrigger on every cue change. */
+  subtitleCueKey?: string;
   /** Rendered when `src` is empty. */
   empty?: React.ReactNode;
+}
+
+/** Split text into grapheme clusters without breaking Khmer coeng subscripts. */
+function splitGraphemes(text: string): string[] {
+  const clusters: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    let cluster = text[i++];
+    while (i < text.length) {
+      const code = text.charCodeAt(i);
+      if (code === 0x17d2) {
+        cluster += text[i++];
+        if (i < text.length) cluster += text[i++];
+        continue;
+      }
+      if ((code >= 0x17b4 && code <= 0x17dd) || (code >= 0x0300 && code <= 0x036f) || code === 0x200b || code === 0x200c || code === 0x200d) {
+        cluster += text[i++];
+        continue;
+      }
+      break;
+    }
+    clusters.push(cluster);
+  }
+  return clusters;
+}
+
+const SEA_SCRIPT_RE = /[\u1780-\u17ff\u0e00-\u0eff]/;
+
+function StyledCaptionBody({
+  text,
+  style,
+  progress,
+  cueKey,
+  fontPx,
+}: {
+  text: string;
+  style: CaptionStyle;
+  progress: number;
+  cueKey: string;
+  fontPx: number;
+}) {
+  const stroke = Math.max(1.5, fontPx * 0.08);
+  const thickStroke = Math.max(2.5, fontPx * 0.13);
+  const tracking = SEA_SCRIPT_RE.test(text) ? 'tracking-normal' : 'tracking-wide';
+  const trackingWide = SEA_SCRIPT_RE.test(text) ? 'tracking-normal' : 'tracking-wider';
+
+  if (style === 'bold_pop') {
+    return (
+      <span
+        key={cueKey}
+        className={`caption-anim-bold-pop font-black uppercase ${tracking} text-white`}
+        style={{
+          WebkitTextStroke: `${stroke.toFixed(1)}px #000000`,
+          paintOrder: 'stroke fill',
+          textShadow: `0 ${Math.max(2, fontPx * 0.09).toFixed(1)}px ${Math.max(4, fontPx * 0.16).toFixed(1)}px rgba(0,0,0,0.95)`,
+        }}
+      >
+        {text}
+      </span>
+    );
+  }
+
+  if (style === 'one_word') {
+    const words = text.trim().split(/\s+/);
+    const single = words.length > 1
+      ? words[Math.min(words.length - 1, Math.floor(Math.min(0.999, Math.max(0, progress)) * words.length))]
+      : text;
+    return (
+      <span
+        key={`${cueKey}-${single}`}
+        className={`caption-anim-one-word font-black uppercase ${trackingWide} text-white`}
+        style={{
+          WebkitTextStroke: `${thickStroke.toFixed(1)}px #000000`,
+          paintOrder: 'stroke fill',
+          textShadow: `0 ${Math.max(3, fontPx * 0.1).toFixed(1)}px ${Math.max(6, fontPx * 0.2).toFixed(1)}px rgba(0,0,0,0.95)`,
+        }}
+      >
+        {single}
+      </span>
+    );
+  }
+
+  if (style === 'karaoke') {
+    const words = text.trim().split(/\s+/);
+    const tokens = words.length > 1 ? words : splitGraphemes(text);
+    const joiner = words.length > 1 ? ' ' : '';
+    const activeIndex = Math.min(tokens.length - 1, Math.floor(Math.min(0.999, Math.max(0, progress)) * tokens.length));
+    return (
+      <span
+        className="font-extrabold"
+        style={{
+          WebkitTextStroke: `${stroke.toFixed(1)}px #000000`,
+          paintOrder: 'stroke fill',
+          textShadow: '0 2px 4px rgba(0,0,0,0.95)',
+        }}
+      >
+        {tokens.map((tok, idx) => {
+          const spoken = idx <= activeIndex;
+          const isCurrent = idx === activeIndex;
+          return (
+            <span key={`${idx}-${tok}`}>
+              <span
+                className="inline-block transition-transform duration-100"
+                style={{
+                  color: spoken ? '#FFE600' : '#FFFFFF',
+                  transform: isCurrent ? 'scale(1.08)' : 'scale(1)',
+                }}
+              >
+                {tok}
+              </span>
+              {idx < tokens.length - 1 ? joiner : ''}
+            </span>
+          );
+        })}
+      </span>
+    );
+  }
+
+  if (style === 'typewriter') {
+    const clusters = splitGraphemes(text);
+    const ratio = progress > 0 ? progress : 0.72;
+    const shown = Math.max(1, Math.min(clusters.length, Math.ceil(ratio * clusters.length)));
+    return (
+      <span
+        className="inline-block rounded-md px-2.5 py-1 font-mono font-semibold text-emerald-100"
+        style={{
+          backgroundColor: 'rgba(10, 15, 28, 0.82)',
+          boxShadow: '0 2px 10px rgba(0,0,0,0.65), inset 0 0 0 1px rgba(52,211,153,0.35)',
+        }}
+      >
+        {clusters.slice(0, shown).join('')}
+        <span className="caption-caret" aria-hidden />
+      </span>
+    );
+  }
+
+  if (style === 'neon') {
+    const glow = Math.max(4, fontPx * 0.28);
+    return (
+      <span
+        key={cueKey}
+        className={`font-bold ${tracking}`}
+        style={{
+          color: '#E0FFFF',
+          WebkitTextStroke: `${Math.max(1, fontPx * 0.045).toFixed(1)}px #00D9FF`,
+          paintOrder: 'stroke fill',
+          textShadow: [
+            `0 0 ${(glow * 0.45).toFixed(1)}px #00F5FF`,
+            `0 0 ${glow.toFixed(1)}px #00D9FF`,
+            `0 0 ${(glow * 1.9).toFixed(1)}px #FF38B8`,
+          ].join(', '),
+        }}
+      >
+        {text}
+      </span>
+    );
+  }
+
+  if (style === 'pop_3d') {
+    const d1 = Math.max(1.5, fontPx * 0.055);
+    const d2 = d1 * 2;
+    const d3 = d1 * 3;
+    return (
+      <span
+        key={cueKey}
+        className={`caption-anim-bold-pop font-black ${tracking} text-white`}
+        style={{
+          WebkitTextStroke: `${stroke.toFixed(1)}px #0F172A`,
+          paintOrder: 'stroke fill',
+          textShadow: [
+            `${d1.toFixed(1)}px ${d1.toFixed(1)}px 0 #38BDF8`,
+            `${d2.toFixed(1)}px ${d2.toFixed(1)}px 0 #1E1B4B`,
+            `${d3.toFixed(1)}px ${d3.toFixed(1)}px 0 #000000`,
+            `${(d3 + 2).toFixed(1)}px ${(d3 + 3).toFixed(1)}px ${Math.max(5, fontPx * 0.22).toFixed(1)}px rgba(0,0,0,0.85)`,
+          ].join(', '),
+        }}
+      >
+        {text}
+      </span>
+    );
+  }
+
+  if (style === 'gradient') {
+    return (
+      <span
+        key={cueKey}
+        className={`inline-block font-extrabold ${tracking}`}
+        style={{
+          backgroundImage: 'linear-gradient(90deg, #FF6B6B 0%, #FFD93D 50%, #38BDF8 100%)',
+          WebkitBackgroundClip: 'text',
+          backgroundClip: 'text',
+          color: 'transparent',
+          filter: `drop-shadow(0 2px 2px rgba(0,0,0,0.95)) drop-shadow(0 0 1px rgba(0,0,0,0.95))`,
+        }}
+      >
+        {text}
+      </span>
+    );
+  }
+
+  if (style === 'beast') {
+    const shadowOff = Math.max(2.5, fontPx * 0.11);
+    return (
+      <span
+        key={cueKey}
+        className={`caption-anim-beast font-black uppercase ${tracking}`}
+        style={{
+          color: '#FFE500',
+          WebkitTextStroke: `${thickStroke.toFixed(1)}px #000000`,
+          paintOrder: 'stroke fill',
+          textShadow: `${shadowOff.toFixed(1)}px ${shadowOff.toFixed(1)}px 0 #000000, 0 ${(shadowOff * 1.4).toFixed(1)}px ${(shadowOff * 2.2).toFixed(1)}px rgba(0,0,0,0.9)`,
+        }}
+      >
+        {text}
+      </span>
+    );
+  }
+
+  // Classic ('default')
+  return (
+    <span
+      className="font-semibold text-white"
+      style={{ textShadow: '0 1px 3px rgba(0,0,0,0.9), 0 0 1px rgba(0,0,0,0.9)' }}
+    >
+      {text}
+    </span>
+  );
 }
 
 const SNAP_PX = 8;
@@ -52,6 +284,8 @@ export function PreviewCanvas({
   onPlay,
   onPause,
   subtitleText,
+  subtitleProgress = 0.55,
+  subtitleCueKey = 'preview',
   empty,
 }: PreviewCanvasProps) {
   const { platform, editing, background, video, subtitle, blurBox, ocrBox, safeZone, setVideo, setBlurBox, setOcrBox } = useDesignStore();
@@ -557,12 +791,11 @@ export function PreviewCanvas({
 
         {src && subtitle.enabled && (
           <div
-            className={`absolute z-40 max-w-[92%] -translate-x-1/2 -translate-y-1/2 whitespace-pre-line text-center font-semibold leading-tight text-white ${editing ? 'cursor-move rounded border border-dashed border-white/40 px-1' : 'pointer-events-none'}`}
+            className={`absolute z-40 max-w-[92%] -translate-x-1/2 -translate-y-1/2 whitespace-pre-line text-center leading-tight ${editing ? 'cursor-move rounded border border-dashed border-white/40 px-1' : 'pointer-events-none'}`}
             style={{
               left: `${subtitle.x * 100}%`,
               top: `${subtitle.y * 100}%`,
               fontSize: box ? `${Math.max(8, subtitle.size * box.height)}px` : `${subtitle.size * 100}%`,
-              textShadow: '0 1px 3px rgba(0,0,0,0.9), 0 0 1px rgba(0,0,0,0.9)',
             }}
             onPointerDown={onCaptionPointerDown}
             onPointerMove={onCaptionPointerMove}
@@ -570,7 +803,13 @@ export function PreviewCanvas({
             onPointerCancel={endCaptionDrag}
             title={editing ? 'Drag to place the caption' : undefined}
           >
-            {subtitleText || 'Caption preview'}
+            <StyledCaptionBody
+              text={subtitleText || 'Caption preview'}
+              style={subtitle.style ?? 'default'}
+              progress={subtitleText ? subtitleProgress : 0.55}
+              cueKey={`${subtitle.style ?? 'default'}-${subtitleCueKey}`}
+              fontPx={box ? Math.max(8, subtitle.size * box.height) : 24}
+            />
             {editing && (
               <span
                 className="absolute -bottom-1.5 -right-1.5 h-3 w-3 cursor-ns-resize rounded-sm border border-white bg-emerald-400"

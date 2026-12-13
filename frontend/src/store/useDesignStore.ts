@@ -18,6 +18,34 @@ import { persist } from 'zustand/middleware';
 
 export type DesignPlatform = 'original' | 'vertical' | 'standard' | 'square';
 export type BackgroundMode = 'blur' | 'color' | 'gradient';
+export type CaptionStyle =
+  | 'default'
+  | 'bold_pop'
+  | 'karaoke'
+  | 'typewriter'
+  | 'one_word'
+  | 'neon'
+  | 'pop_3d'
+  | 'gradient'
+  | 'beast';
+
+export interface CaptionStyleInfo {
+  label: string;
+  hint: string;
+  previewClass: string;
+}
+
+export const CAPTION_STYLES: Record<CaptionStyle, CaptionStyleInfo> = {
+  default: { label: 'Classic', hint: 'Clean white caption with dark outline', previewClass: 'text-white' },
+  bold_pop: { label: 'Bold Pop', hint: 'Heavy bold caption with punchy elastic pop-in', previewClass: 'font-black uppercase text-white' },
+  karaoke: { label: 'Karaoke', hint: 'Word-by-word golden highlight sweep as it speaks', previewClass: 'font-extrabold text-amber-300' },
+  typewriter: { label: 'Typewriter', hint: 'Progressive character reveal on a dark terminal pill', previewClass: 'font-mono text-emerald-200' },
+  one_word: { label: 'One Word', hint: 'Rapid single-word punch in the center', previewClass: 'font-black uppercase text-white' },
+  neon: { label: 'Neon', hint: 'Glowing electric cyan & magenta neon halo', previewClass: 'font-bold text-cyan-300' },
+  pop_3d: { label: '3D Pop', hint: 'Extruded 3D block shadow with pop entrance', previewClass: 'font-black text-white' },
+  gradient: { label: 'Gradient', hint: 'Vibrant multi-color sunset-to-sky gradient text', previewClass: 'font-extrabold bg-gradient-to-r from-rose-400 via-amber-300 to-sky-400 bg-clip-text text-transparent' },
+  beast: { label: 'Beast', hint: 'Viral heavy yellow text with thick black stroke & bounce', previewClass: 'font-black uppercase text-yellow-300' },
+};
 
 export interface DesignPlatformInfo {
   label: string;
@@ -71,6 +99,7 @@ interface DesignState {
     size: number;
     /** 0 = keep each cue on one line; 1–12 = wrap the text after that many words. */
     wordsPerLine: number;
+    style: CaptionStyle;
   };
   /**
    * A blurred rectangle over the frame, for hiding subtitles or logos that are
@@ -111,7 +140,7 @@ interface DesignState {
 }
 
 const DEFAULT_VIDEO = { x: 0, y: 0, size: 1, rotation: 0, flipH: false, flipV: false };
-const DEFAULT_SUBTITLE = { enabled: true, x: 0.5, y: 0.88, size: 0.06, wordsPerLine: 0 };
+const DEFAULT_SUBTITLE = { enabled: true, x: 0.5, y: 0.88, size: 0.06, wordsPerLine: 0, style: 'default' as CaptionStyle };
 // Sits over the letterbox bar where burned-in subtitles usually are; wide and
 // short, so it reads as a strip rather than a blank rectangle.
 const DEFAULT_BLUR_BOX = { enabled: false, x: 0.05, y: 0.7, w: 0.9, h: 0.12, strength: 20 };
@@ -166,6 +195,9 @@ export const useDesignStore = create<DesignState>()(
           ...(update.size !== undefined ? { size: clamp(update.size, 0.02, 0.2) } : {}),
           ...(update.wordsPerLine !== undefined
             ? { wordsPerLine: Math.round(clamp(update.wordsPerLine, 0, 12)) }
+            : {}),
+          ...(update.style !== undefined && update.style in CAPTION_STYLES
+            ? { style: update.style }
             : {}),
         },
       })),
@@ -226,6 +258,42 @@ export function splitCueWords(text: string, words: number): string[] {
     chunks.push(parts.slice(index, index + words).join(' '));
   }
   return chunks;
+}
+
+export interface ActiveCaptionCue {
+  text: string;
+  /** 0..1 progress inside the current cue window. */
+  progress: number;
+  /** Monotonic key per cue chunk so CSS pop animations retrigger on every cue change. */
+  cueKey: string;
+}
+
+/**
+ * Compute the active caption cue and its 0..1 progress at `time`, respecting
+ * `one_word` (which always steps 1 word / short cluster at a time).
+ */
+export function captionCueAtTime(
+  text: string,
+  words: number,
+  style: CaptionStyle,
+  time: number,
+  start: number,
+  end: number,
+): ActiveCaptionCue {
+  const effectiveWords = style === 'one_word' ? 1 : words;
+  const chunks = splitCueWords(text, effectiveWords);
+  if (chunks.length === 0) return { text: '', progress: 0, cueKey: 'empty' };
+  const duration = Math.max(0.001, end - start);
+  const overall = Math.min(0.9999, Math.max(0, (time - start) / duration));
+  const idx = Math.min(chunks.length - 1, Math.floor(overall * chunks.length));
+  const chunkStart = idx / chunks.length;
+  const chunkSpan = 1 / chunks.length;
+  const progress = Math.min(1, Math.max(0, (overall - chunkStart) / chunkSpan));
+  return {
+    text: chunks[idx],
+    progress,
+    cueKey: `${start.toFixed(2)}-${idx}-${chunks[idx]}`,
+  };
 }
 
 /**

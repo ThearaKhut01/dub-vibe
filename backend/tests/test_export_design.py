@@ -105,7 +105,7 @@ def test_blur_box_is_skipped_when_disabled_or_strength_is_zero():
 
 def test_caption_is_burned_last_so_it_stays_on_the_final_frame():
     graph, _ = frame_filter_graph(design(), 1080, 1920, caption_file='C\\:/tmp/a.ass')
-    assert graph.endswith("format=yuv420p,subtitles='C\\:/tmp/a.ass'[v]")
+    assert graph.endswith("format=yuv420p,ass='C\\:/tmp/a.ass':shaping=complex[v]")
 
 
 def test_caption_ass_uses_the_same_normalised_position():
@@ -280,3 +280,76 @@ def test_frame_graph_runs_in_ffmpeg(tmp_path: Path):
     )
     stream = json.loads(probe.stdout)['streams'][0]
     assert (stream['width'], stream['height']) == (1080, 1920)
+
+
+@pytest.mark.parametrize('style_key', [
+    'bold_pop', 'karaoke', 'typewriter', 'one_word', 'neon', 'pop_3d', 'gradient', 'beast',
+])
+def test_caption_styles_generate_valid_ass_for_latin_and_khmer(style_key: str):
+    d = design(subtitle={'style': style_key, 'x': 0.5, 'y': 0.85, 'size': 0.07})
+    assert d.caption_style == style_key
+
+    ass_en = caption_ass([{'start': 0.0, 'end': 2.0, 'text': 'Hello viral world'}], 1080, 1920, d)
+    dialogues = [line for line in ass_en.splitlines() if line.startswith('Dialogue:')]
+    assert dialogues, f'no dialogues produced for {style_key}'
+
+    if style_key == 'one_word':
+        assert len(dialogues) == 3
+    elif style_key == 'karaoke':
+        assert '\\kf' in ass_en
+    elif style_key == 'typewriter':
+        assert '\\alpha&HFF&\\t(' in ass_en
+    elif style_key == 'neon':
+        assert 'Style: NeonGlow,' in ass_en and '\\blur10' in ass_en
+    elif style_key == 'pop_3d':
+        assert 'Style: Pop3DShadow,' in ass_en and 'Style: Pop3DMid,' in ass_en
+    elif style_key == 'gradient':
+        assert ass_en.count('\\1c&H00') >= 5
+    elif style_key == 'beast':
+        assert '&H0000E5FF' in ass_en and '\\frz' in ass_en
+    elif style_key == 'bold_pop':
+        assert '\\fscx112\\fscy112' in ass_en
+
+    # Khmer coeng subscripts must never be torn apart by grapheme-level tags,
+    # and ASS Spacing must be 0 so libass keeps HarfBuzz complex shaping enabled.
+    khmer = 'ត្រលប់ទៅទី សួស្តីពិភពលោក'
+    ass_km = caption_ass([{'start': 0.0, 'end': 2.0, 'text': khmer}], 1080, 1920, d)
+    assert 'Leelawadee UI' in ass_km
+    assert '\u17d2{' not in ass_km
+    for style_line in [line for line in ass_km.splitlines() if line.startswith('Style:')]:
+        fields = style_line.split(',')
+        assert fields[13] == '0', f'Khmer style {style_key} has non-zero Spacing: {style_line}'
+
+
+def test_unknown_caption_style_falls_back_to_default():
+    parsed = normalize_design({'subtitle': {'style': 'nonexistent_style'}})
+    assert parsed is not None
+    assert parsed.caption_style == 'default'
+
+
+@pytest.mark.skipif(FFMPEG is None, reason='ffmpeg is not installed')
+def test_all_caption_styles_burn_cleanly_in_ffmpeg(tmp_path: Path):
+    """Every new ASS style must parse and burn cleanly through real FFmpeg/libass."""
+    source = tmp_path / 'src.mp4'
+    subprocess.run(
+        [FFMPEG, '-y', '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=12:duration=1',
+         '-pix_fmt', 'yuv420p', str(source)],
+        check=True, capture_output=True,
+    )
+    for style_key in ('bold_pop', 'karaoke', 'typewriter', 'one_word', 'neon', 'pop_3d', 'gradient', 'beast'):
+        caption = tmp_path / f'{style_key}.ass'
+        caption.write_text(
+            caption_ass(
+                [{'start': 0.0, 'end': 1.0, 'text': 'Hello viral world'}],
+                360, 640,
+                design(subtitle={'style': style_key, 'x': 0.5, 'y': 0.82, 'size': 0.07}),
+            ),
+            encoding='utf-8',
+        )
+        out = tmp_path / f'{style_key}.mp4'
+        main._apply_platform_style(
+            FFMPEG, str(source), str(out), 360, 640, 'color',
+            design=design(background={'mode': 'color', 'color': '#111827'}, subtitle={'style': style_key}),
+            caption_file=caption,
+        )
+        assert out.is_file() and out.stat().st_size > 1000, f'FFmpeg burn failed for {style_key}'
