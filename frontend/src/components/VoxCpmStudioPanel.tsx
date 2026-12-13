@@ -425,7 +425,7 @@ export function VoxCpmStudioModal({
               )}
               {loaded && (
                 <span className="rounded-full bg-sky-500/15 px-2.5 py-0.5 text-xs font-medium text-sky-300">
-                  Loaded in VRAM
+                  {hardware?.device === 'cuda' ? 'Loaded in VRAM' : 'Loaded in RAM'}
                 </span>
               )}
             </div>
@@ -447,7 +447,11 @@ export function VoxCpmStudioModal({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
                 >
                   <Trash2 size={12} />
-                  {busyAction === 'unload' ? 'Unloading...' : 'Unload VRAM'}
+                  {busyAction === 'unload'
+                    ? 'Unloading...'
+                    : hardware?.device === 'cuda'
+                      ? 'Unload VRAM'
+                      : 'Unload Model'}
                 </button>
               )}
             </div>

@@ -1698,7 +1698,7 @@ function App() {
     }
     if (activeStep.id === 'voice') {
       if (ttsProvider === 'edge') return new Set(['edge_tts']);
-      if (ttsProvider === 'voxcpm2') return new Set(['voxcpm2']);
+      if (ttsProvider === 'voxcpm2' || ttsProvider === 'voxcpm_clone') return new Set(['voxcpm2']);
       if (ttsProvider === 'gemini' || ttsProvider === 'openai') return new Set<string>();
       return new Set(['edge_tts']);
     }
