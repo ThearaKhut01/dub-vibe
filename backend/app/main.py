@@ -4266,7 +4266,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         spoken again (once — the new clip is kept like any other). Cloned lines
         are never trimmed as they are spoken, so a clone run reuses as before.
         """
-        if clone_references is not None:
+        if clone_references is not None or payload.tts_provider == 'voxcpm2':
             return True
         return previous.get('trim_version') == tts_service.TRIM_VERSION
 
@@ -4294,6 +4294,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
 
             # Clone lines are stored as 'voxcpm_clone:<speaker>', so they match only the same speaker.
             expected_voice = f"{voxcpm_dub.CLONE_ENGINE}:{char_name}"
+        elif payload.tts_provider == 'voxcpm2':
+            expected_voice = f"{voxcpm_local.ENGINE_ID} (Offline):{voice_of(group[0]) or 'auto'}"
         else:
             expected_voice = voice_of(group[0])
         reusable: list[dict[str, Any]] = []
@@ -4301,7 +4303,10 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             segment = segments[index]
             previous = previous_by_id.get(str(segment['id']))
             stored_voice = str(previous.get('voice') or '') if previous else ''
-            voice_matches = stored_voice == expected_voice or stored_voice.endswith(f":{expected_voice}")
+            if payload.tts_provider == 'voxcpm2':
+                voice_matches = stored_voice.startswith(voxcpm_local.ENGINE_ID)
+            else:
+                voice_matches = stored_voice == expected_voice or stored_voice.endswith(f":{expected_voice}")
             if (previous and Path(str(previous.get('path') or '')).is_file() and voice_matches
                     and ending_is_intact(previous)):
                 reusable.append({
@@ -4396,6 +4401,14 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         else:
             voxcpm_device_badge = ' · CPU'
     voxcpm_normal_anchors: dict[str, str] = {}
+    if payload.tts_provider == 'voxcpm2' and voxcpm_voice_lock:
+        # Seed voice-lock anchors from already-finished reused lines so resumed lines keep the exact same voice.
+        for job in jobs:
+            reused = job.get('reused')
+            if reused and job['character'] not in voxcpm_normal_anchors:
+                first_path = str(reused[0].get('path') or '')
+                if first_path and Path(first_path).is_file():
+                    voxcpm_normal_anchors[job['character']] = first_path
     tts_started_at = time.monotonic()
 
     async def announce(message: str | None = None, progress: int | None = None) -> None:

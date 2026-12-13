@@ -408,4 +408,48 @@ def test_voxcpm_detect_characters_clusters_speakers_and_cuts_references(tmp_path
     main.projects.pop(pid, None)
 
 
+@HTTP_TESTS
+@AUDIO_TESTS
+def test_voxcpm_normal_dub_resume_reuses_finished_lines_and_preserves_voice_lock(tmp_path, monkeypatch, fake_model):
+    """Resuming a cancelled VoxCPM2 normal dub must keep finished lines and seed voice-lock from them."""
+    from fastapi.testclient import TestClient
+
+    from backend.app import main
+
+    media = tmp_path / 'v.mp4'
+    media.write_bytes(b'x')
+    pid = 'voxcpm2-resume'
+    data_root = tmp_path / 'data'
+    saved_wav = data_root / pid / 'dub' / '0001.wav'
+    saved_wav.parent.mkdir(parents=True, exist_ok=True)
+    saved_wav.write_bytes(b'RIFF' + b'\x00' * 100)
+
+    main.projects[pid] = {
+        'id': pid, 'name': 'resume2', 'mode': 'DUB', 'media_path': str(media), 'target_language': 'Khmer',
+        'duration': '00:00:10', 'segments': [
+            {'id': 1, 'start': 0.0, 'end': 2.0, 'speaker': 'Speaker 1', 'translation': 'សួស្តី'},
+            {'id': 2, 'start': 3.0, 'end': 5.0, 'speaker': 'Speaker 1', 'translation': 'ត្រឡប់ទៅទីនេះ'},
+        ],
+        'audio_segments': [
+            {
+                'id': 1, 'start': 0.0, 'end': 2.0, 'source_start': 0.0, 'text': 'សួស្តី',
+                'character': 'Speaker 1', 'voice': 'voxcpm2 (Offline):auto', 'path': str(saved_wav),
+            },
+        ],
+    }
+    monkeypatch.setattr(main, 'DATA_ROOT', data_root)
+    response = TestClient(main.app).post('/api/process/tts', json={
+        'project_id': pid, 'workflow': 'tts', 'target_language': 'Khmer',
+        'tts_provider': 'voxcpm2', 'voice': 'km-KH-PisethNeural',
+        'voxcpm_steps': 5, 'voxcpm_voice_lock': True,
+    })
+    assert response.status_code == 200, response.text
+    # Only line 2 should be synthesized; line 1 must be reused and used as the voice-lock anchor.
+    assert len(fake_model.calls) == 1
+    assert fake_model.calls[0]['text'] == 'ត្រឡប់ទៅទីនេះ'
+    assert fake_model.calls[0].get('reference_wav_path') == str(saved_wav)
+    main.projects.pop(pid, None)
+
+
+
 
