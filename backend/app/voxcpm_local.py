@@ -127,6 +127,96 @@ def download(progress_cb=None) -> None:
 # 360 MB audio VAE plus activations. Checked against available RAM before a load.
 LOAD_RAM_GB = 7.0
 MIN_CUDA_VRAM_GB = 6.0
+MIN_CUDA_4BIT_VRAM_GB = 3.5
+
+
+def _has_bitsandbytes() -> bool:
+    return importlib.util.find_spec('bitsandbytes') is not None
+
+
+def _should_use_4bit_cuda() -> bool:
+    """True on 4 GB-class CUDA GPUs (3.5..6.0 GB VRAM) when bitsandbytes is installed."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available() or not _has_bitsandbytes():
+            return False
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+        return MIN_CUDA_4BIT_VRAM_GB <= vram_gb < MIN_CUDA_VRAM_GB
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _quantize_linear_4bit(module, compute_dtype) -> int:
+    import bitsandbytes as bnb
+    import torch
+    import torch.nn as nn
+
+    replaced = 0
+    for name, child in list(module.named_children()):
+        if isinstance(child, nn.Linear):
+            q = bnb.nn.Linear4bit(
+                child.in_features,
+                child.out_features,
+                bias=child.bias is not None,
+                compute_dtype=compute_dtype,
+                compress_statistics=True,
+                quant_type='nf4',
+            )
+            q.weight = bnb.nn.Params4bit(
+                child.weight.data.to(dtype=torch.float16, device='cpu').contiguous(),
+                requires_grad=False,
+                compress_statistics=True,
+                quant_type='nf4',
+            )
+            if child.bias is not None:
+                q.bias = nn.Parameter(
+                    child.bias.data.to(dtype=compute_dtype, device='cpu').contiguous(),
+                    requires_grad=False,
+                )
+            setattr(module, name, q)
+            replaced += 1
+        else:
+            replaced += _quantize_linear_4bit(child, compute_dtype)
+    return replaced
+
+
+def _move_model_to_4bit_cuda(model) -> None:
+    """Quantize VoxCPM2 linear layers to 4-bit NF4 and move to CUDA (~2.0-2.3 GB peak VRAM)."""
+    import gc
+    import bitsandbytes as bnb
+    import torch
+
+    tts = model.tts_model
+    compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    dtype_name = 'bfloat16' if compute_dtype == torch.bfloat16 else 'float16'
+
+    for sub_name in ('base_lm', 'residual_lm', 'feat_encoder', 'feat_decoder'):
+        sub = getattr(tts, sub_name, None)
+        if sub is not None:
+            _quantize_linear_4bit(sub, compute_dtype)
+
+    tts.device = 'cuda'
+    tts.config.device = 'cuda'
+    tts.config.dtype = dtype_name
+
+    for name, child in tts.named_children():
+        if name == 'audio_vae':
+            child.to(device='cuda', dtype=torch.float32)
+        else:
+            for p in child.parameters():
+                if not isinstance(p, bnb.nn.Params4bit) and p.is_floating_point():
+                    p.data = p.data.to(dtype=compute_dtype)
+            for b in child.buffers():
+                if b.is_floating_point():
+                    b.data = b.data.to(dtype=compute_dtype)
+            child.to(device='cuda')
+
+    cache_len = min(int(tts.config.max_length), 1024)
+    tts.base_lm.setup_cache(1, cache_len, 'cuda', compute_dtype)
+    tts.residual_lm.setup_cache(1, cache_len, 'cuda', compute_dtype)
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def hardware_report() -> dict:
@@ -135,6 +225,7 @@ def hardware_report() -> dict:
 
     total_gb, available_gb = model_manager._memory_status_gb()
     device = resolve_device()
+    use_4bit = _should_use_4bit_cuda()
     gpu = None
     vram_gb = None
     note = None
@@ -147,11 +238,16 @@ def hardware_report() -> dict:
     except Exception:  # noqa: BLE001
         pass
     if device == 'cuda' and vram_gb is not None:
-        fits = vram_gb >= MIN_CUDA_VRAM_GB
-        reason = None if fits else f'Only {vram_gb} GB VRAM; VoxCPM2 needs about {MIN_CUDA_VRAM_GB:.0f} GB.'
+        if use_4bit:
+            fits = True
+            reason = None
+            note = f'GPU has {vram_gb} GB VRAM; running in 4-bit NF4 GPU mode (~2.3 GB VRAM).'
+        else:
+            fits = vram_gb >= MIN_CUDA_VRAM_GB
+            reason = None if fits else f'Only {vram_gb} GB VRAM; VoxCPM2 needs about {MIN_CUDA_VRAM_GB:.0f} GB.'
     else:
         if vram_gb is not None and vram_gb < MIN_CUDA_VRAM_GB:
-            note = f'GPU has {vram_gb} GB VRAM (VoxCPM2 needs ~{MIN_CUDA_VRAM_GB:.0f} GB); running on CPU instead.'
+            note = f'GPU has {vram_gb} GB VRAM (VoxCPM2 needs ~{MIN_CUDA_VRAM_GB:.0f} GB, or bitsandbytes for 4-bit GPU); running on CPU instead.'
         fits = available_gb <= 0 or available_gb >= LOAD_RAM_GB
         reason = None if fits else (
             f'Only {available_gb} GB RAM free; VoxCPM2 needs about {LOAD_RAM_GB:.0f} GB. '
@@ -159,6 +255,7 @@ def hardware_report() -> dict:
         )
     return {
         'device': device,
+        'quantized_4bit': use_4bit,
         'gpu': gpu,
         'vram_gb': vram_gb,
         'ram_total_gb': total_gb,
@@ -171,19 +268,18 @@ def hardware_report() -> dict:
 
 
 def resolve_device() -> str:
-    """'cuda' when torch can use CUDA with >= 6 GB VRAM; otherwise 'cpu'.
-
-    The GPU Acceleration Pack ships cuBLAS/cuDNN for ctranslate2, not torch
-    kernels, so torch.cuda is the signal that matters here. On 4 GB GPUs where
-    VoxCPM2 cannot fit in VRAM, falling back to CPU lets it still run in RAM.
-    """
+    """'cuda' when torch can use CUDA with >= 6 GB VRAM (or >= 3.5 GB with 4-bit bitsandbytes); otherwise 'cpu'."""
     try:
         import torch
 
         if not torch.cuda.is_available():
             return 'cpu'
         vram_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
-        return 'cuda' if vram_gb >= MIN_CUDA_VRAM_GB else 'cpu'
+        if vram_gb >= MIN_CUDA_VRAM_GB:
+            return 'cuda'
+        if vram_gb >= MIN_CUDA_4BIT_VRAM_GB and _has_bitsandbytes():
+            return 'cuda'
+        return 'cpu'
     except Exception:  # noqa: BLE001 - torch missing or broken: CPU path
         return 'cpu'
 
@@ -196,22 +292,37 @@ def _load():
             report = hardware_report()
             if not report['fits']:
                 raise MemoryError(report['reason'])
-            device = report['device']
+            use_4bit = bool(report.get('quantized_4bit'))
+            load_device = 'cpu' if use_4bit else report['device']
             # No denoiser (it would fetch a second ModelScope model) and no
             # torch.compile (CUDA-only and slow to warm up on first use).
-            _LOADED[ENGINE_ID] = VoxCPM.from_pretrained(
+            model = VoxCPM.from_pretrained(
                 str(model_dir()),
                 load_denoiser=False,
                 optimize=False,
                 local_files_only=True,
-                device=device,
+                device=load_device,
             )
+            if use_4bit:
+                _move_model_to_4bit_cuda(model)
+            _LOADED[ENGINE_ID] = model
         return _LOADED[ENGINE_ID]
 
 
 def unload() -> None:
     with _LOAD_LOCK:
-        _LOADED.pop(ENGINE_ID, None)
+        removed = _LOADED.pop(ENGINE_ID, None)
+    if removed is not None:
+        try:
+            import gc
+            import torch
+
+            del removed
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def loaded() -> bool:
