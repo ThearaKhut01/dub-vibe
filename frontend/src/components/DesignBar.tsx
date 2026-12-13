@@ -416,36 +416,34 @@ export function DesignBar({ onTestOcr, onExtractOcr, ocrBusy = false, ocrExtract
         </Category>
       </div>
 
-      {/* Row 3 — caption style presets */}
-      {subtitle.enabled && (
-        <div className="mt-2.5 flex flex-wrap items-stretch gap-2.5">
-          <Category label="Caption style" icon={Captions} className="w-full">
-            <div role="group" aria-label="Caption style presets" className="flex flex-wrap items-center gap-1.5">
-              {(Object.keys(CAPTION_STYLES) as CaptionStyle[]).map((key) => {
-                const info = CAPTION_STYLES[key];
-                const active = (subtitle.style ?? 'default') === key;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    aria-pressed={active}
-                    title={info.hint}
-                    onClick={() => setSubtitle({ style: key })}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 ${
-                      active
-                        ? 'border-sky-400/60 bg-sky-500/20 text-white shadow-[0_0_0_1px_rgba(56,189,248,0.25)]'
-                        : 'border-white/10 bg-slate-950/60 text-slate-300 hover:border-white/25 hover:bg-white/5'
-                    }`}
-                  >
-                    <span className={`text-[11px] leading-none ${info.previewClass}`}>Aa</span>
-                    <span className="font-medium">{info.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </Category>
-        </div>
-      )}
+      {/* Row 3 — caption style presets (always visible; picking a style enables Caption) */}
+      <div className={`mt-2.5 flex flex-wrap items-stretch gap-2.5 ${subtitle.enabled ? '' : 'opacity-65'}`}>
+        <Category label="Caption style" icon={Captions} className="w-full">
+          <div role="group" aria-label="Caption style presets" className="flex flex-wrap items-center gap-1.5">
+            {(Object.keys(CAPTION_STYLES) as CaptionStyle[]).map((key) => {
+              const info = CAPTION_STYLES[key];
+              const active = subtitle.enabled && (subtitle.style ?? 'default') === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={active}
+                  title={info.hint}
+                  onClick={() => setSubtitle({ enabled: true, style: key })}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 ${
+                    active
+                      ? 'border-sky-400/60 bg-sky-500/20 text-white shadow-[0_0_0_1px_rgba(56,189,248,0.25)]'
+                      : 'border-white/10 bg-slate-950/60 text-slate-300 hover:border-white/25 hover:bg-white/5'
+                  }`}
+                >
+                  <span className={`text-[11px] leading-none ${info.previewClass}`}>Aa</span>
+                  <span className="font-medium">{info.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </Category>
+      </div>
 
       {ocrMessage && (
         <p
