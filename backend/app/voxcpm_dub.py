@@ -10,7 +10,9 @@ so other target languages are rejected up front rather than producing garbled au
 """
 from __future__ import annotations
 
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,62 @@ from .providers import get_storage_dir
 
 REFERENCE_MIN_SECONDS = 4.0
 REFERENCE_MAX_SECONDS = 12.0
+
+BUILTIN_VOICES: tuple[dict[str, str], ...] = (
+    {'id': 'khmer_male', 'name': 'Khmer Male', 'khmer_label': 'បុរសខ្មែរ', 'category': 'Adult', 'filename': 'khmer_male.wav'},
+    {'id': 'khmer_female', 'name': 'Khmer Female', 'khmer_label': 'ស្ត្រីខ្មែរ', 'category': 'Adult', 'filename': 'khmer_female.wav'},
+    {'id': 'khmer_elder_man', 'name': 'Khmer Elderly Man', 'khmer_label': 'លោកតាខ្មែរ', 'category': 'Elder', 'filename': 'khmer_elder_man.wav'},
+    {'id': 'khmer_elder_woman', 'name': 'Khmer Elderly Woman', 'khmer_label': 'លោកយាយខ្មែរ', 'category': 'Elder', 'filename': 'khmer_elder_woman.wav'},
+    {'id': 'khmer_boy', 'name': 'Khmer Young Boy', 'khmer_label': 'ក្មេងប្រុសខ្មែរ', 'category': 'Child', 'filename': 'khmer_boy.wav'},
+    {'id': 'khmer_girl', 'name': 'Khmer Young Girl', 'khmer_label': 'ក្មេងស្រីខ្មែរ', 'category': 'Child', 'filename': 'khmer_girl.wav'},
+)
+
+
+def builtin_voices_dir() -> Path:
+    """Locate bundled Khmer reference voices in both dev and PyInstaller frozen builds."""
+    meipass = getattr(sys, '_MEIPASS', None)
+    if meipass:
+        bundled = Path(meipass) / 'backend' / 'assets' / 'voices' / 'khmer'
+        if bundled.is_dir():
+            return bundled
+    return Path(__file__).resolve().parent.parent / 'assets' / 'voices' / 'khmer'
+
+
+def builtin_voice_path(voice_id: str) -> Path | None:
+    entry = next((item for item in BUILTIN_VOICES if item['id'] == voice_id), None)
+    if entry is None:
+        return None
+    path = builtin_voices_dir() / entry['filename']
+    return path if path.is_file() else None
+
+
+def list_builtin_voices() -> list[dict[str, Any]]:
+    base = builtin_voices_dir()
+    items: list[dict[str, Any]] = []
+    for entry in BUILTIN_VOICES:
+        path = base / entry['filename']
+        available = path.is_file() and path.stat().st_size > 44
+        dur = round(max(0.0, (path.stat().st_size - 44) / (48000 * 2)), 1) if available else 0.0
+        items.append({
+            'id': entry['id'],
+            'name': entry['name'],
+            'khmer_label': entry['khmer_label'],
+            'category': entry['category'],
+            'available': available,
+            'duration_s': dur,
+        })
+    return items
+
+
+def apply_builtin_reference(project_id: str, speaker: str, voice_id: str) -> Path:
+    """Assign one of the bundled Khmer reference voices to `speaker` (or `__all__`)."""
+    src = builtin_voice_path(voice_id)
+    if src is None:
+        raise ValueError(f'Built-in voice "{voice_id}" is not available.')
+    target = custom_ref_path(project_id, speaker)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, target)
+    return target
 
 def dub_dir(project_id: str) -> Path:
     # Project work files live with the rest of the project data (same root as

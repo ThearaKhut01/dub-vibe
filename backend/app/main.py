@@ -735,6 +735,40 @@ async def upload_voxcpm_reference(project_id: str, speaker: str, file: UploadFil
     return {'status': 'ok', 'speaker': speaker, 'references': items}
 
 
+@app.get('/api/voxcpm/builtin-voices')
+async def list_voxcpm_builtin_voices() -> dict[str, Any]:
+    from . import voxcpm_dub
+
+    return {'status': 'ok', 'voices': voxcpm_dub.list_builtin_voices()}
+
+
+@app.get('/api/voxcpm/builtin-voices/{voice_id}/audio')
+async def get_voxcpm_builtin_voice_audio(voice_id: str):
+    from . import voxcpm_dub
+
+    path = voxcpm_dub.builtin_voice_path(voice_id)
+    if path is None:
+        raise HTTPException(status_code=404, detail=f'Built-in voice "{voice_id}" not found')
+    return FileResponse(str(path), media_type='audio/wav', filename=path.name)
+
+
+@app.post('/api/projects/{project_id}/voxcpm/references/{speaker}/builtin')
+async def assign_voxcpm_builtin_reference(project_id: str, speaker: str, payload: dict[str, Any]) -> dict[str, Any]:
+    from . import voxcpm_dub
+
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    voice_id = str(payload.get('voice_id') or '').strip()
+    try:
+        voxcpm_dub.apply_builtin_reference(project_id, speaker, voice_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    ffmpeg = find_media_tool('ffmpeg')
+    items = await run_in_threadpool(voxcpm_dub.list_references, ffmpeg, project, project_id)
+    return {'status': 'ok', 'speaker': speaker, 'voice_id': voice_id, 'references': items}
+
+
 @app.delete('/api/projects/{project_id}/voxcpm/references/{speaker}')
 async def delete_voxcpm_reference(project_id: str, speaker: str) -> dict[str, Any]:
     from . import voxcpm_dub

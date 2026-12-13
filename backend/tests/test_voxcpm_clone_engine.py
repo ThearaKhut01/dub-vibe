@@ -315,3 +315,36 @@ def test_voxcpm_normal_dub_locks_speaker_voice_anchor(tmp_path, monkeypatch, fak
     assert fake_model.calls[1].get('reference_wav_path', '').endswith('0001.wav')
     assert fake_model.calls[0]['inference_timesteps'] == 5
     main.projects.pop(pid, None)
+
+
+@HTTP_TESTS
+def test_builtin_khmer_voices_list_stream_and_assign(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend.app import main
+
+    client = TestClient(main.app)
+    res = client.get('/api/voxcpm/builtin-voices')
+    assert res.status_code == 200
+    voices = res.json()['voices']
+    ids = [v['id'] for v in voices]
+    assert ids == ['khmer_male', 'khmer_female', 'khmer_elder_man', 'khmer_elder_woman', 'khmer_boy', 'khmer_girl']
+    assert all(v['available'] and v['duration_s'] >= 3.0 for v in voices)
+
+    audio_res = client.get('/api/voxcpm/builtin-voices/khmer_male/audio')
+    assert audio_res.status_code == 200
+    assert len(audio_res.content) > 10000
+
+    pid = 'builtin-assign'
+    main.projects[pid] = {
+        'id': pid, 'name': 'builtin', 'mode': 'DUB', 'media_path': None, 'target_language': 'Khmer',
+        'duration': '00:00:10', 'segments': [{'id': 1, 'start': 0.0, 'end': 2.0, 'speaker': 'Speaker 1', 'translation': 'សួស្តី'}],
+        'audio_segments': [],
+    }
+    monkeypatch.setattr(voxcpm_dub, 'dub_dir', lambda _pid: tmp_path / 'work')
+    assign_res = client.post(f'/api/projects/{pid}/voxcpm/references/__all__/builtin', json={'voice_id': 'khmer_elder_man'})
+    assert assign_res.status_code == 200
+    refs = assign_res.json()['references']
+    assert any(r['speaker'] == '__all__' and r['is_custom'] for r in refs)
+    main.projects.pop(pid, None)
+

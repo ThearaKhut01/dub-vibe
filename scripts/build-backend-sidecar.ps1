@@ -235,6 +235,10 @@ $arguments = @(
   "--add-binary", "$($ffmpeg.Source);.",
   "--add-binary", "$($ffprobe.Source);."
 )
+$builtinVoicesDir = Join-Path $projectRoot "backend\assets\voices"
+if (Test-Path $builtinVoicesDir) {
+  $arguments += @("--add-data", "$builtinVoicesDir;backend\assets\voices")
+}
 $ffmpegToolDir = Split-Path $ffmpeg.Source -Parent
 Get-ChildItem -Path $ffmpegToolDir -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
   $arguments += @("--add-binary", "$($_.FullName);.")

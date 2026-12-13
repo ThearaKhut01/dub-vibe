@@ -43,6 +43,15 @@ interface ReferenceItem {
   duration_s: number;
 }
 
+interface BuiltinVoiceItem {
+  id: string;
+  name: string;
+  khmer_label: string;
+  category: string;
+  available: boolean;
+  duration_s: number;
+}
+
 export interface VoxCpmStudioModalProps {
   open: boolean;
   onClose: () => void;
@@ -92,8 +101,10 @@ export function VoxCpmStudioModal({
   });
   const [promptDraft, setPromptDraft] = useState('');
   const [references, setReferences] = useState<ReferenceItem[]>([]);
+  const [builtinVoices, setBuiltinVoices] = useState<BuiltinVoiceItem[]>([]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [playingSpeaker, setPlayingSpeaker] = useState<string | null>(null);
+  const [playingBuiltin, setPlayingBuiltin] = useState<string | null>(null);
   const [refVersion, setRefVersion] = useState(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -143,15 +154,29 @@ export function VoxCpmStudioModal({
     }
   }, [open, projectId]);
 
+  const refreshBuiltinVoices = useCallback(async () => {
+    if (!open) return;
+    try {
+      const res = await fetch(`${apiBase}/api/voxcpm/builtin-voices`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setBuiltinVoices(Array.isArray(data.voices) ? data.voices : []);
+    } catch {
+      // Ignore transient load error.
+    }
+  }, [open]);
+
   useEffect(() => {
     if (open) {
       void refreshStatus();
       void refreshReferences();
+      void refreshBuiltinVoices();
     } else {
       audioRef.current?.pause();
       setPlayingSpeaker(null);
+      setPlayingBuiltin(null);
     }
-  }, [open, refreshStatus, refreshReferences, hasSegments]);
+  }, [open, refreshStatus, refreshReferences, refreshBuiltinVoices, hasSegments]);
 
   useEffect(() => {
     return () => {
@@ -260,6 +285,7 @@ export function VoxCpmStudioModal({
       return;
     }
     audioRef.current?.pause();
+    setPlayingBuiltin(null);
     const url = `${apiBase}/api/projects/${projectId}/voxcpm/references/${encodeURIComponent(speaker)}/audio?v=${refVersion}`;
     const audio = new Audio(url);
     audioRef.current = audio;
@@ -270,6 +296,57 @@ export function VoxCpmStudioModal({
       onNotice?.(`Could not play reference clip for ${speaker}.`);
     };
     void audio.play().catch(() => setPlayingSpeaker(null));
+  };
+
+  const handlePlayBuiltin = (voiceId: string) => {
+    if (playingBuiltin === voiceId) {
+      audioRef.current?.pause();
+      setPlayingBuiltin(null);
+      return;
+    }
+    audioRef.current?.pause();
+    setPlayingSpeaker(null);
+    const url = `${apiBase}/api/voxcpm/builtin-voices/${encodeURIComponent(voiceId)}/audio?t=${Date.now()}`;
+    const audio = new Audio(url);
+    audioRef.current = audio;
+    setPlayingBuiltin(voiceId);
+    audio.onended = () => setPlayingBuiltin(null);
+    audio.onerror = () => {
+      setPlayingBuiltin(null);
+      onNotice?.(`Could not play built-in voice "${voiceId}".`);
+    };
+    void audio.play().catch(() => setPlayingBuiltin(null));
+  };
+
+  const handleAssignBuiltin = async (speaker: string, voiceId: string) => {
+    if (!projectId || !voiceId) return;
+    setBusyAction(`builtin:${speaker}:${voiceId}`);
+    try {
+      const res = await fetch(
+        `${apiBase}/api/projects/${projectId}/voxcpm/references/${encodeURIComponent(speaker)}/builtin`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ voice_id: voiceId }),
+        },
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        onNotice?.(err.detail || 'Could not assign built-in Khmer voice.');
+        return;
+      }
+      const data = await res.json();
+      setReferences(Array.isArray(data.references) ? data.references : []);
+      setRefVersion((v) => v + 1);
+      const voiceName = builtinVoices.find((v) => v.id === voiceId)?.name ?? voiceId;
+      onNotice?.(
+        speaker === '__all__'
+          ? `Assigned "${voiceName}" as global voice reference for all speakers.`
+          : `Assigned "${voiceName}" to ${speaker}.`,
+      );
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const defaultCfg = targetLanguage === 'Khmer' ? 2.5 : 2.0;
@@ -534,9 +611,65 @@ export function VoxCpmStudioModal({
             </div>
           )}
 
-          {/* Tab B: Voice Clone — Reference Voice Manager */}
+          {/* Tab B: Voice Clone — Built-in Khmer Voices + Reference Voice Manager */}
           {tab === 'voxcpm_clone' && (
-            <div className="space-y-3 rounded-xl border border-white/10 bg-slate-900/50 p-4">
+            <div className="space-y-4">
+              {/* Built-in Khmer Reference Voices Library */}
+              {builtinVoices.some((v) => v.available) && (
+                <div className="space-y-2.5 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-200">
+                        <Sparkles size={13} />
+                        Built-in Khmer Reference Voices
+                      </h3>
+                      <p className="mt-0.5 text-[11px] text-slate-400">
+                        Preview any bundled Khmer voice and apply it to all speakers, or assign per speaker below.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {builtinVoices.filter((v) => v.available).map((voice) => (
+                      <div
+                        key={voice.id}
+                        className="flex flex-col justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/80 p-3"
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-semibold text-slate-100">{voice.name}</span>
+                            <span className="rounded bg-white/5 px-1.5 py-0.5 text-[9px] font-medium text-slate-400">
+                              {voice.category}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-emerald-300/90">
+                            {voice.khmer_label} · {voice.duration_s}s
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handlePlayBuiltin(voice.id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 transition hover:border-sky-400/50 hover:text-sky-200"
+                          >
+                            {playingBuiltin === voice.id ? <Square size={10} /> : <Play size={10} />}
+                            {playingBuiltin === voice.id ? 'Stop' : 'Play'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!projectId || busyAction === `builtin:__all__:${voice.id}`}
+                            onClick={() => void handleAssignBuiltin('__all__', voice.id)}
+                            className="flex-1 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-100 transition hover:bg-emerald-500/25 disabled:opacity-40"
+                          >
+                            Use for All
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-3 rounded-xl border border-white/10 bg-slate-900/50 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
@@ -544,7 +677,7 @@ export function VoxCpmStudioModal({
                     Reference Voice Manager
                   </h3>
                   <p className="mt-0.5 text-[11px] text-slate-400">
-                    Preview auto-extracted speaker clips (from clean vocals) or upload your own 4–12s voice sample.
+                    Preview auto-extracted speaker clips (from clean vocals), assign a built-in Khmer voice, or upload your own 4–12s clip.
                   </p>
                 </div>
                 <button
@@ -571,7 +704,7 @@ export function VoxCpmStudioModal({
                   {references.map((item) => (
                     <div
                       key={item.speaker}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-slate-950/80 px-3.5 py-2.5"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/80 px-3.5 py-2.5"
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
@@ -594,6 +727,27 @@ export function VoxCpmStudioModal({
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
+                        {item.speaker !== '__all__' && builtinVoices.some((v) => v.available) && (
+                          <select
+                            defaultValue=""
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val) {
+                                void handleAssignBuiltin(item.speaker, val);
+                                e.target.value = '';
+                              }
+                            }}
+                            className="rounded-lg border border-white/10 bg-slate-900 px-2 py-1.5 text-[11px] text-slate-200 focus:border-emerald-400/60 focus:outline-none"
+                            title="Assign a built-in Khmer voice to this speaker"
+                          >
+                            <option value="">Khmer preset...</option>
+                            {builtinVoices.filter((v) => v.available).map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.name} ({v.khmer_label})
+                              </option>
+                            ))}
+                          </select>
+                        )}
                         {item.has_reference && (
                           <button
                             type="button"
@@ -630,6 +784,7 @@ export function VoxCpmStudioModal({
                   ))}
                 </div>
               )}
+              </div>
             </div>
           )}
         </div>
