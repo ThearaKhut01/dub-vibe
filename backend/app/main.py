@@ -662,6 +662,35 @@ async def delete_voxcpm_model() -> dict[str, str]:
     return {'status': 'ok', 'deleted': 'voxcpm2'}
 
 
+@app.get('/api/models/voxcpm-gpu')
+async def voxcpm_gpu_status() -> dict[str, Any]:
+    from . import cuda_torch_pack
+
+    return cuda_torch_pack.pack_status()
+
+
+@app.post('/api/models/voxcpm-gpu/download')
+async def download_voxcpm_gpu() -> dict[str, Any]:
+    from . import cuda_torch_pack
+
+    try:
+        job = cuda_torch_pack.start_download()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'pack': cuda_torch_pack.PACK_ID, 'job': job}
+
+
+@app.delete('/api/models/voxcpm-gpu')
+async def delete_voxcpm_gpu() -> dict[str, str]:
+    from . import cuda_torch_pack
+
+    try:
+        cuda_torch_pack.delete_pack()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'deleted': cuda_torch_pack.PACK_ID}
+
+
 @app.post('/api/models/voxcpm/unload')
 async def unload_voxcpm_model() -> dict[str, Any]:
     await run_in_threadpool(voxcpm_local.unload)

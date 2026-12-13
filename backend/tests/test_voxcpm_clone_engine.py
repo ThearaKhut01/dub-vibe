@@ -348,3 +348,24 @@ def test_builtin_khmer_voices_list_stream_and_assign(tmp_path, monkeypatch):
     assert any(r['speaker'] == '__all__' and r['is_custom'] for r in refs)
     main.projects.pop(pid, None)
 
+
+@HTTP_TESTS
+def test_voxcpm_gpu_runtime_status_and_overlay(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend.app import cuda_torch_pack, main
+
+    monkeypatch.setenv('DUBVIBE_MODELS_DIR', str(tmp_path))
+    client = TestClient(main.app)
+    res = client.get('/api/models/voxcpm-gpu')
+    assert res.status_code == 200
+    body = res.json()
+    assert body['id'] == 'voxcpm-gpu-runtime'
+    assert body['status'] in ('available', 'installed', 'unavailable')
+
+    # Verify the overlay finder routes only torch/bitsandbytes and ignores unrelated modules.
+    finder = cuda_torch_pack._CudaTorchOverlayFinder(tmp_path)
+    assert finder.find_spec('json') is None
+    assert finder.find_spec('fastapi') is None
+
+

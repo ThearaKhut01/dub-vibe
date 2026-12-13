@@ -810,3 +810,183 @@ export function VoxCpmStudioModal({
     </div>
   );
 }
+
+interface VoxCpmGpuPackStatus {
+  id: string;
+  name: string;
+  installed: boolean;
+  active: boolean;
+  restart_required: boolean;
+  status: 'available' | 'downloading' | 'installed' | 'error' | 'unavailable';
+  progress: number;
+  downloaded_mb: number;
+  total_mb: number;
+  size_mb: number | null;
+  error: string | null;
+  note: string | null;
+  gpu: { name: string; vram_gb: number } | null;
+}
+
+export function VoxCpmGpuRuntimeCard({ onNotice }: { onNotice?: (message: string) => void }) {
+  const [pack, setPack] = useState<VoxCpmGpuPackStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch(`${apiBase}/api/models/voxcpm-gpu`);
+      if (res.ok) setPack(await res.json());
+    } catch {
+      // Ignore transient offline error.
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    if (pack?.status !== 'downloading') return;
+    const id = window.setInterval(() => void load(), 1000);
+    return () => window.clearInterval(id);
+  }, [pack?.status, load]);
+
+  if (!pack) return null;
+
+  const pct = Math.max(0, Math.min(100, Math.round(pack.progress || 0)));
+  const hasPartial = !pack.installed && pack.downloaded_mb >= 1;
+
+  const startInstall = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch(`${apiBase}/api/models/voxcpm-gpu/download`, { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        onNotice?.(err.detail || 'Could not start VoxCPM GPU Runtime download.');
+      }
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removePack = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch(`${apiBase}/api/models/voxcpm-gpu`, { method: 'DELETE' });
+      if (res.ok) onNotice?.('VoxCPM GPU Runtime removed. Restart app to switch back to CPU PyTorch.');
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className={`mb-3 rounded-xl border p-3 ${
+        pack.installed
+          ? 'border-emerald-500/30 bg-emerald-500/5'
+          : pack.status === 'unavailable'
+            ? 'border-white/10 bg-slate-900/60'
+            : 'border-white/10 bg-slate-900/80'
+      }`}
+    >
+      <div className="flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-medium text-slate-200">{pack.name}</p>
+          <p className="text-[10px] text-slate-500">
+            {pack.gpu
+              ? `NVIDIA GPU detected: ${pack.gpu.name} · VRAM ${pack.gpu.vram_gb} GB`
+              : 'No NVIDIA GPU detected on this machine'}
+            {pack.installed && pack.size_mb ? ` · ${(pack.size_mb / 1024).toFixed(1)} GB installed` : ''}
+          </p>
+          <p className="mt-0.5 text-[10px] text-slate-500">
+            Enables 4-bit NF4 GPU acceleration for VoxCPM2 &amp; Voice Clone inside the installed desktop app (~4× faster on 4 GB+ NVIDIA GPUs).
+          </p>
+        </div>
+
+        <span
+          className={`shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold ${
+            pack.active
+              ? 'bg-emerald-500/20 text-emerald-200'
+              : pack.restart_required
+                ? 'bg-sky-500/20 text-sky-200'
+                : pack.status === 'downloading' || hasPartial
+                  ? 'bg-amber-500/20 text-amber-200'
+                  : pack.status === 'error'
+                    ? 'bg-rose-500/20 text-rose-200'
+                    : pack.status === 'unavailable'
+                      ? 'bg-slate-700/60 text-slate-400'
+                      : 'bg-sky-500/20 text-sky-200'
+          }`}
+        >
+          {pack.status === 'unavailable'
+            ? 'No NVIDIA GPU'
+            : pack.status === 'downloading'
+              ? `Downloading ${pct}%`
+              : pack.active
+                ? '✓ Active on GPU'
+                : pack.restart_required
+                  ? '✓ Installed · Restart app'
+                  : hasPartial
+                    ? `Paused · ${pct}%`
+                    : pack.status === 'error'
+                      ? 'Error'
+                      : `~${(pack.total_mb / 1024).toFixed(1)} GB`}
+        </span>
+
+        {(pack.status === 'available' || pack.status === 'error') && !pack.installed && (
+          <button
+            type="button"
+            onClick={() => void startInstall()}
+            disabled={busy}
+            className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+          >
+            {hasPartial ? 'Resume' : pack.status === 'error' ? 'Retry' : 'Download'}
+          </button>
+        )}
+
+        {(pack.installed || hasPartial) && pack.status !== 'downloading' && pack.size_mb !== null && (
+          <button
+            type="button"
+            onClick={() => void removePack()}
+            disabled={busy}
+            className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
+          >
+            Delete
+          </button>
+        )}
+      </div>
+
+      {(pack.status === 'downloading' || hasPartial) && (
+        <div className="mt-2">
+          <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+            <div
+              className={`h-full rounded-full transition-all ${
+                pack.status === 'downloading'
+                  ? 'bg-gradient-to-r from-sky-500 to-emerald-500'
+                  : 'bg-amber-500/70'
+              }`}
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+          <p className="mt-1 text-[10px] text-slate-500">
+            {Math.min(Math.round(pack.total_mb), Math.round(pack.downloaded_mb))} MB / ~{Math.round(pack.total_mb)} MB
+            {pack.note ? ` · ${pack.note}` : hasPartial ? ' saved — ready to resume' : ''}
+          </p>
+        </div>
+      )}
+
+      {pack.restart_required && (
+        <p className="mt-2 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[10px] text-sky-200">
+          CUDA PyTorch + 4-bit runtime is installed. Close and reopen DubVibe Studio to switch VoxCPM2 to GPU mode.
+        </p>
+      )}
+
+      {pack.status === 'error' && pack.error && (
+        <p className="mt-2 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
+          {pack.error}
+        </p>
+      )}
+    </div>
+  );
+}

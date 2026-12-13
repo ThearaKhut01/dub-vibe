@@ -9,6 +9,15 @@ from pathlib import Path
 # sys.path[0] and `backend.app.main` would not be importable.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# Activate optional on-demand CUDA PyTorch + bitsandbytes overlay BEFORE `main`
+# imports anything that could touch `torch`.
+try:
+    from backend.app.cuda_torch_pack import activate_cuda_torch
+
+    activate_cuda_torch()
+except Exception:
+    pass
+
 import uvicorn
 
 from backend.app.main import app

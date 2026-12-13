@@ -49,7 +49,7 @@ import { DesignBar } from './components/DesignBar';
 import { PreviewCanvas } from './components/PreviewCanvas';
 import { DubbingTrackEditor } from './components/DubbingTrackEditor';
 import { TimelineEditor } from './components/TimelineEditor';
-import { VoxCpmStudioModal } from './components/VoxCpmStudioPanel';
+import { VoxCpmGpuRuntimeCard, VoxCpmStudioModal } from './components/VoxCpmStudioPanel';
 import {
   MultiVideoModal,
   extractDroppedVideos,
@@ -4632,6 +4632,8 @@ function App() {
                   )}
                 </div>
               )}
+
+              <VoxCpmGpuRuntimeCard onNotice={setNotice} />
 
               {qwenModel && (
                 <div className={`mt-3 rounded-xl border p-4 ${qwenModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
