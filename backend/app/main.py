@@ -4275,14 +4275,26 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     # back as one clip per line. A line with nothing speakable in it stays on
     # its own, so it is still reported on its own. Cloned voices are always
     # spoken line by line.
+    use_smart_edge = (
+        clone_references is None
+        and payload.tts_provider in ('edge', 'auto')
+        and tts_service.candidate_providers(payload.tts_provider, lang_code, None)[:1] == ['edge']
+    )
     merge = payload.merge_lines and clone_references is None
-    groups = (
-        segment_tts.group_lines_for_tts(
+    if use_smart_edge and not merge:
+        groups = segment_tts.smart_edge_groups(
             segments, voice_of,
             can_merge=lambda index: _text_speakable(
                 segments[index]['translation'], payload.target_language, voice_of(index)),
-        ) if merge else [[index] for index in range(total_segments)]
-    )
+        )
+    elif merge:
+        groups = segment_tts.group_lines_for_tts(
+            segments, voice_of,
+            can_merge=lambda index: _text_speakable(
+                segments[index]['translation'], payload.target_language, voice_of(index)),
+        )
+    else:
+        groups = [[index] for index in range(total_segments)]
 
     # One job per group, in timeline order. A group whose lines all have usable
     # audio from an earlier run is reused as it is; the others are spoken.
@@ -4439,10 +4451,21 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         if due_soon or now - emitted_at >= 2.0:
             await announce()
 
+    # Adaptive AIMD concurrency gate: starts at 4 for Smart Edge (ramps up to 6
+    # while healthy; immediately drops to 1 on any rate-limit pause).
+    _gate_cond = asyncio.Condition()
+    _gate_active = 0
+    _gate_limit = 4 if use_smart_edge else TTS_CONCURRENCY
+    _gate_max = 6 if use_smart_edge else TTS_CONCURRENCY
+    _gate_clean = 0
+
     def on_rate_limited(seconds: float) -> None:
         """Heard from the voice engine: a pause of `seconds` has begun, or 0.0 once requests go through."""
-        nonlocal rate_limited
+        nonlocal rate_limited, _gate_limit, _gate_clean
         limited = seconds > 0
+        if limited:
+            _gate_limit = 1
+            _gate_clean = 0
         if limited == rate_limited:
             return
         rate_limited = limited
@@ -4634,12 +4657,24 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         job['entries'], job['lengths'], job['cached'] = entries, lengths, from_cache
         await finished(job)
 
-    semaphore = asyncio.Semaphore(TTS_CONCURRENCY)
-
     async def run_job(job: dict[str, Any]) -> None:
-        async with semaphore:
+        nonlocal _gate_active, _gate_limit, _gate_clean
+        async with _gate_cond:
+            while _gate_active >= _gate_limit:
+                await _gate_cond.wait()
+            _gate_active += 1
+        try:
             if not should_cancel():
                 await speak(job)
+                if use_smart_edge and not rate_limited:
+                    _gate_clean += 1
+                    if _gate_clean >= 3 and _gate_limit < _gate_max:
+                        _gate_limit += 1
+                        _gate_clean = 0
+        finally:
+            async with _gate_cond:
+                _gate_active -= 1
+                _gate_cond.notify_all()
 
     to_speak = [job for job in jobs if job['reused'] is None]
     if to_speak:

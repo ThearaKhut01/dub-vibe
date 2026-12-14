@@ -556,7 +556,7 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
         from .providers import EdgeTTSProvider
 
         voice = _default_voice('edge', profile.get('voice') or voice_pref)
-        spoken_as = ' '.join(lines)
+        spoken_as = '\n'.join(lines)
         stem = edge_clip_name(EdgeTTSProvider._select_voice(voice, language_name), spoken_as)
         saved = await run_in_threadpool(_edge_saved_clips, stem, len(lines))
         if saved:

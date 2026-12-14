@@ -2421,23 +2421,24 @@ class EdgeTTSProvider(TextToSpeechProvider):
             raise SpeechUnavailableError(f'Edge TTS has no {language} voice.')
 
     @staticmethod
-    async def _stream(text: str, voice: str, output: Path) -> list[tuple[int, int, str]]:
-        """Write the audio for `text` to `output`; returns the service's word timings.
+    async def _stream(text: str, voice: str, output: Path, *, boundary: str = 'SentenceBoundary') -> list[tuple[int, int, str]]:
+        """Write the audio for `text` to `output`; returns the service's boundary timings.
 
-        Each timing is (offset ticks, duration ticks, word) counted from the first
+        Each timing is (offset ticks, duration ticks, text) counted from the first
         byte of the audio, which is a constant-bitrate stream — so a time is also a
-        place in the file.
+        place in the file. `SentenceBoundary` works reliably across Khmer and all
+        other Edge Neural voices where `WordBoundary` can close with code 1006.
         """
         import edge_tts
 
-        words: list[tuple[int, int, str]] = []
+        events: list[tuple[int, int, str]] = []
         with output.open('wb') as audio:
-            async for chunk in edge_tts.Communicate(text, voice, boundary='WordBoundary').stream():
+            async for chunk in edge_tts.Communicate(text, voice, boundary=boundary).stream():
                 if chunk['type'] == 'audio':
                     audio.write(chunk['data'])
-                elif chunk['type'] == 'WordBoundary':
-                    words.append((int(chunk['offset']), int(chunk['duration']), str(chunk['text'])))
-        return words
+                elif chunk['type'] in ('SentenceBoundary', 'WordBoundary'):
+                    events.append((int(chunk['offset']), int(chunk['duration']), str(chunk['text'])))
+        return events
 
     async def _request(self, text: str, voice: str, output: Path, *,
                        word_boundaries: bool = False,
@@ -2582,7 +2583,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
         first.parent.mkdir(parents=True, exist_ok=True)
         whole = first.with_name(f'{first.stem}.group{first.suffix}')
         try:
-            words = await self._request(' '.join(lines), selected_voice, whole,
+            words = await self._request('\n'.join(lines), selected_voice, whole,
                                         word_boundaries=True, on_rate_limited=on_rate_limited)
             if not words:
                 # This voice reports no word timings; asking again would cost a wasted request every time.
