@@ -409,6 +409,31 @@ def _clean_text(text: str) -> str:
     return ' '.join(cleaned.split())
 
 
+def _apply_speed_atempo(path: Path, speed: float) -> None:
+    """Apply pitch-preserving FFmpeg `atempo` in place when speed differs from 1.0."""
+    import shutil
+    import subprocess
+
+    clamped = max(0.5, min(2.0, float(speed or 1.0)))
+    if abs(clamped - 1.0) <= 0.02 or not path.is_file():
+        return
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        local_ff = Path(__file__).resolve().parent.parent.parent / 'tools' / 'ffmpeg' / 'bin' / 'ffmpeg.exe'
+        if local_ff.is_file():
+            ffmpeg = str(local_ff)
+    if not ffmpeg:
+        return
+    tmp_out = path.with_name(f'{path.stem}_spd{path.suffix}')
+    codec_args = ['-c:a', 'pcm_s16le'] if path.suffix.lower() == '.wav' else ['-c:a', 'libmp3lame', '-q:a', '2']
+    cmd = [ffmpeg, '-y', '-i', str(path), '-af', f'atempo={clamped:.3f}', *codec_args, str(tmp_out)]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 44:
+        tmp_out.replace(path)
+    else:
+        tmp_out.unlink(missing_ok=True)
+
+
 class VoxCPMProvider(TextToSpeechProvider):
     """Offline multilingual TTS. Writes an MP3 or 16-bit WAV file."""
 
@@ -467,6 +492,7 @@ class VoxCPMProvider(TextToSpeechProvider):
             sf.write(str(target), waveform, sample_rate, format='MP3')
         else:
             sf.write(str(target), waveform, sample_rate, subtype='PCM_16')
+        _apply_speed_atempo(target, speed)
         return {
             'provider': f'{ENGINE_ID} (Offline)',
             'voice': voice or 'auto',

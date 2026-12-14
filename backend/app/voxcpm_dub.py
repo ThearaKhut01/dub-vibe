@@ -322,6 +322,7 @@ def synthesize_clone_line(
     *,
     cfg_value: float | None = None,
     inference_timesteps: int | None = None,
+    speed: float = 1.0,
 ) -> Path:
     """Speak one translated line in the reference speaker's voice. Raises on failure.
 
@@ -358,4 +359,5 @@ def synthesize_clone_line(
         array = array / peak
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(out_path), array, sample_rate, subtype='PCM_16')
+    voxcpm_local._apply_speed_atempo(out_path, speed)
     return out_path

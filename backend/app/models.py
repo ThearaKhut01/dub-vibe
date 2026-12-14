@@ -84,7 +84,7 @@ class ProcessingRequest(BaseModel):
     # Transcription quality options (movie dialogue).
     language: str | None = None          # None = auto-detect; else ISO code
     beam_size: int = Field(default=5, ge=1, le=10)
-    word_timestamps: bool = False
+    word_timestamps: bool = True
     # Translation engine: which provider goes first (the chain still falls back).
     translation_provider: str = 'auto'   # auto | qwen | nllb | argos | google | gemini | openai | codecraft | gemini_web
     # Ignore both the saved translations on the segments and the translation

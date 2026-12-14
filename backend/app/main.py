@@ -4548,6 +4548,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                     clone_kwargs['cfg_value'] = voxcpm_cfg
                 if voxcpm_steps is not None:
                     clone_kwargs['inference_timesteps'] = voxcpm_steps
+                if abs(float(payload.speed or 1.0) - 1.0) > 0.02:
+                    clone_kwargs['speed'] = payload.speed
                 await run_in_threadpool(
                     voxcpm_dub.synthesize_clone_line, segments[index]['translation'], reference, clone_out, **clone_kwargs,
                 )
@@ -5791,10 +5793,11 @@ def _strip_clip_silence(ffmpeg: str, ffprobe: str, path: str) -> str:
         clean_dir.mkdir(parents=True, exist_ok=True)
         target = clean_dir / f'{source.stem}.trim{tts_service.TRIM_VERSION}{source.suffix}'
         if not (target.is_file() and target.stat().st_size > 0):
+            codec_args = ['-c:a', 'pcm_s16le'] if source.suffix.lower() == '.wav' else ['-c:a', 'libmp3lame', '-q:a', '4']
             cmd = [
                 ffmpeg, '-y', '-i', str(source),
                 '-af', tts_service.SILENCE_TRIM_FILTER,
-                '-c:a', 'libmp3lame', '-q:a', '4', str(target),
+                *codec_args, str(target),
             ]
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode != 0 or not target.is_file() or target.stat().st_size == 0:

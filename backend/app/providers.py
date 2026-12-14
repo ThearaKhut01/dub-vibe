@@ -162,7 +162,7 @@ class FasterWhisperProvider(SpeechToTextProvider):
 
     def transcribe(self, file_path: str, progress_callback=None, should_cancel=None,
                    language: str | None = None, beam_size: int = 5,
-                   word_timestamps: bool = False) -> dict:
+                   word_timestamps: bool = True) -> dict:
         from . import model_manager
 
         model = model_manager.get_whisper_model()
@@ -177,6 +177,7 @@ class FasterWhisperProvider(SpeechToTextProvider):
         segments, info = model.transcribe(
             file_path,
             vad_filter=True,
+            vad_parameters={'min_silence_duration_ms': 350, 'speech_pad_ms': 120},
             beam_size=beam_size,
             language=language,
             word_timestamps=word_timestamps,
@@ -194,14 +195,24 @@ class FasterWhisperProvider(SpeechToTextProvider):
             text = segment.text.strip()
             if not text:
                 continue
+            seg_start = float(segment.start)
+            seg_end = float(segment.end)
+            words = list(segment.words) if (word_timestamps and segment.words) else []
+            if words:
+                # Snap cue boundaries to the exact first/last spoken word instead of
+                # Whisper's coarse segment token timestamps (prevents 1-2s lip-sync drift).
+                w_start = float(words[0].start)
+                w_end = float(words[-1].end)
+                if w_end > w_start >= 0.0:
+                    seg_start, seg_end = w_start, w_end
             entry = {
                 'id': f'seg_{len(results) + 1}',
-                'start': round(segment.start, 3),
-                'end': round(segment.end, 3),
+                'start': round(seg_start, 3),
+                'end': round(seg_end, 3),
                 'speaker': 'Speaker 1',
                 'text': text,
             }
-            if word_timestamps and segment.words:
+            if words:
                 entry['words'] = [
                     {
                         'start': round(word.start, 3),
@@ -209,7 +220,7 @@ class FasterWhisperProvider(SpeechToTextProvider):
                         'word': word.word,
                         'probability': round(word.probability, 2),
                     }
-                    for word in segment.words
+                    for word in words
                 ]
             results.append(entry)
             # Throttled: one frame per 10 segments keeps progress useful without
