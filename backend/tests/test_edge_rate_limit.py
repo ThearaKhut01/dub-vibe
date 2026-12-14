@@ -297,3 +297,54 @@ def test_an_engine_that_is_not_the_one_for_a_language_is_not_used(monkeypatch, t
         asyncio.run(providers.EdgeTTSProvider().synthesize(
             'qapla', 'Male Voice A', str(tmp_path / 'a.mp3'), 'Klingon',
         ))
+
+
+def test_proxy_pool_rotates_on_429_without_pausing_workers(monkeypatch, tmp_path):
+    seen_proxies: list[str | None] = []
+    outcomes = iter([_refused(429), None])
+
+    class Communicate:
+        def __init__(self, text: str, voice: str, **kwargs) -> None:
+            seen_proxies.append(kwargs.get('proxy'))
+
+        async def save(self, path: str) -> None:
+            outcome = next(outcomes)
+            if outcome is not None:
+                raise outcome
+            Path(path).write_bytes(b'ID3' + b'\0' * 2000)
+
+    monkeypatch.setenv('EDGE_TTS_PROXIES', 'http://p1:8080, http://p2:8080')
+    monkeypatch.setitem(sys.modules, 'edge_tts', types.SimpleNamespace(Communicate=Communicate))
+    _fast(monkeypatch)
+    monkeypatch.setattr(providers, '_audio_has_sound', lambda _path: True)
+    providers.edge_proxies.reset()
+
+    asyncio.run(providers.EdgeTTSProvider().synthesize(
+        'hello', 'Male Voice A', str(tmp_path / 'a.mp3'), 'English',
+    ))
+
+    assert seen_proxies == ['http://p1:8080', 'http://p2:8080']
+    assert providers.edge_cooldown.remaining() == 0
+
+
+def test_no_proxy_kwarg_is_passed_when_env_is_unset(monkeypatch, tmp_path):
+    kwargs_seen: list[dict] = []
+
+    class Communicate:
+        def __init__(self, text: str, voice: str, **kwargs) -> None:
+            kwargs_seen.append(dict(kwargs))
+
+        async def save(self, path: str) -> None:
+            Path(path).write_bytes(b'ID3' + b'\0' * 2000)
+
+    monkeypatch.delenv('EDGE_TTS_PROXIES', raising=False)
+    monkeypatch.setitem(sys.modules, 'edge_tts', types.SimpleNamespace(Communicate=Communicate))
+    _fast(monkeypatch)
+    monkeypatch.setattr(providers, '_audio_has_sound', lambda _path: True)
+    providers.edge_proxies.reset()
+
+    asyncio.run(providers.EdgeTTSProvider().synthesize(
+        'hello', 'Male Voice A', str(tmp_path / 'a.mp3'), 'English',
+    ))
+
+    assert kwargs_seen == [{}]

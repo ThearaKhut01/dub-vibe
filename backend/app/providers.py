@@ -2130,7 +2130,7 @@ _NEURAL_ID_RE = re.compile(r'^[a-z]{2}-[A-Z]{2}-\w+Neural$')
 
 # One stalled WebSocket must never hang a two-hour dub. This bounds a single try.
 EDGE_REQUEST_TIMEOUT = 20.0
-EDGE_BATCH_TIMEOUT = 45.0
+EDGE_BATCH_TIMEOUT = 90.0
 # A rate limit or a dropped connection is retried this many times, waiting
 # 2 s, 4 s, 8 s, 16 s in between (30 s in all) before the line is given up on.
 EDGE_TRANSIENT_RETRIES = 4
@@ -2176,6 +2176,55 @@ class _SharedCooldown:
 
 
 edge_cooldown = _SharedCooldown()
+
+
+class _EdgeProxyPool:
+    """Optional round-robin proxy pool read from EDGE_TTS_PROXIES.
+
+    Accepts comma- or whitespace-separated proxy URLs (e.g.
+    ``http://host1:8080,http://host2:8080``). When unset or empty, requests
+    go straight out as before with no ``proxy`` argument.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._index = 0
+        self._raw = ''
+        self._proxies: list[str] = []
+
+    def _refresh(self) -> list[str]:
+        raw = os.environ.get('EDGE_TTS_PROXIES', '')
+        if raw != self._raw:
+            self._raw = raw
+            self._proxies = [
+                entry.strip()
+                for entry in re.split(r'[,\s]+', raw)
+                if entry.strip()
+            ]
+            self._index = 0
+        return self._proxies
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._refresh())
+
+    def next(self) -> str | None:
+        with self._lock:
+            proxies = self._refresh()
+            if not proxies:
+                return None
+            proxy = proxies[self._index % len(proxies)]
+            self._index += 1
+            return proxy
+
+    def reset(self) -> None:
+        with self._lock:
+            self._index = 0
+            self._raw = ''
+            self._proxies = []
+
+
+edge_proxies = _EdgeProxyPool()
 
 # Failure class names that mean "the service could not be reached or dropped the
 # line": aiohttp's connection errors and the edge-tts exceptions for a socket the
@@ -2422,7 +2471,8 @@ class EdgeTTSProvider(TextToSpeechProvider):
             raise SpeechUnavailableError(f'Edge TTS has no {language} voice.')
 
     @staticmethod
-    async def _stream(text: str, voice: str, output: Path, *, boundary: str = 'SentenceBoundary') -> list[tuple[int, int, str]]:
+    async def _stream(text: str, voice: str, output: Path, *, boundary: str = 'SentenceBoundary',
+                      proxy: str | None = None) -> list[tuple[int, int, str]]:
         """Write the audio for `text` to `output`; returns the service's boundary timings.
 
         Each timing is (offset ticks, duration ticks, text) counted from the first
@@ -2433,8 +2483,11 @@ class EdgeTTSProvider(TextToSpeechProvider):
         import edge_tts
 
         events: list[tuple[int, int, str]] = []
+        kwargs: dict[str, str] = {'boundary': boundary}
+        if proxy:
+            kwargs['proxy'] = proxy
         with output.open('wb') as audio:
-            async for chunk in edge_tts.Communicate(text, voice, boundary=boundary).stream():
+            async for chunk in edge_tts.Communicate(text, voice, **kwargs).stream():
                 if chunk['type'] == 'audio':
                     audio.write(chunk['data'])
                 elif chunk['type'] in ('SentenceBoundary', 'WordBoundary'):
@@ -2451,6 +2504,10 @@ class EdgeTTSProvider(TextToSpeechProvider):
         SpeechRateLimitedError once the retries are used up. Any other failure is
         raised as it is, for the caller to judge.
 
+        When ``EDGE_TTS_PROXIES`` configures multiple proxies, each attempt
+        rotates to the next proxy and a rate limit retries on the next proxy
+        immediately without pausing every worker until the pool is exhausted.
+
         `on_rate_limited`, when given, hears the length of every pause that starts
         and 0.0 after a request finally goes through.
         """
@@ -2461,10 +2518,12 @@ class EdgeTTSProvider(TextToSpeechProvider):
             # Stagger the workers so they do not all arrive at the service at once.
             await asyncio.sleep(random.uniform(*EDGE_REQUEST_JITTER))
             output.unlink(missing_ok=True)
+            proxy = edge_proxies.next()
             try:
                 if word_boundaries:
-                    return await asyncio.wait_for(self._stream(text, voice, output), EDGE_BATCH_TIMEOUT)
-                await asyncio.wait_for(edge_tts.Communicate(text, voice).save(str(output)), EDGE_REQUEST_TIMEOUT)
+                    return await asyncio.wait_for(self._stream(text, voice, output, proxy=proxy), EDGE_BATCH_TIMEOUT)
+                save_kwargs: dict[str, str] = {'proxy': proxy} if proxy else {}
+                await asyncio.wait_for(edge_tts.Communicate(text, voice, **save_kwargs).save(str(output)), EDGE_REQUEST_TIMEOUT)
                 if on_rate_limited is not None:
                     on_rate_limited(0.0)
                 return []
@@ -2481,6 +2540,9 @@ class EdgeTTSProvider(TextToSpeechProvider):
                         f'{sum(EDGE_TRANSIENT_BACKOFF):.0f} s over {EDGE_TRANSIENT_RETRIES} retries. '
                         'Pause for a minute and press Dub again to resume with the same voice.'
                     ) from error
+                # Rotate immediately to the next IP when multiple proxies are configured.
+                if reason == 'rate_limited' and edge_proxies.count() > 1 and retry < edge_proxies.count() - 1:
+                    continue
                 delay = edge_cooldown.extend(EDGE_TRANSIENT_BACKOFF[retry])
                 if on_rate_limited is not None:
                     on_rate_limited(delay)
@@ -2616,8 +2678,9 @@ class EdgeTTSProvider(TextToSpeechProvider):
 
 
 def reset_edge_request_state() -> None:
-    """Forget the shared cooldown and the voices marked as lacking word timings (tests)."""
+    """Forget the shared cooldown, proxy rotation, and voices lacking word timings (tests)."""
     edge_cooldown.reset()
+    edge_proxies.reset()
     _VOICES_WITHOUT_WORD_TIMINGS.clear()
     _unaligned_streak.clear()
 

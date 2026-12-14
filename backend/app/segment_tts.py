@@ -72,8 +72,8 @@ def group_lines_for_tts(segments: list[dict[str, Any]], voice_of: Callable[[int]
     return groups
 
 
-SMART_EDGE_MAX_LINES = 8
-SMART_EDGE_MAX_CHARS = 900
+SMART_EDGE_MAX_LINES = 16
+SMART_EDGE_MAX_CHARS = 2000
 
 
 def smart_edge_groups(
