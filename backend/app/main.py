@@ -4451,12 +4451,12 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         if due_soon or now - emitted_at >= 2.0:
             await announce()
 
-    # Adaptive AIMD concurrency gate: starts at 4 for Smart Edge (ramps up to 6
+    # Adaptive AIMD concurrency gate: starts at 5 for Smart Edge (ramps up to 8
     # while healthy; immediately drops to 1 on any rate-limit pause).
     _gate_cond = asyncio.Condition()
     _gate_active = 0
-    _gate_limit = 4 if use_smart_edge else TTS_CONCURRENCY
-    _gate_max = 6 if use_smart_edge else TTS_CONCURRENCY
+    _gate_limit = 5 if use_smart_edge else TTS_CONCURRENCY
+    _gate_max = 8 if use_smart_edge else TTS_CONCURRENCY
     _gate_clean = 0
 
     def on_rate_limited(seconds: float) -> None:

@@ -2130,13 +2130,14 @@ _NEURAL_ID_RE = re.compile(r'^[a-z]{2}-[A-Z]{2}-\w+Neural$')
 
 # One stalled WebSocket must never hang a two-hour dub. This bounds a single try.
 EDGE_REQUEST_TIMEOUT = 20.0
+EDGE_BATCH_TIMEOUT = 45.0
 # A rate limit or a dropped connection is retried this many times, waiting
 # 2 s, 4 s, 8 s, 16 s in between (30 s in all) before the line is given up on.
 EDGE_TRANSIENT_RETRIES = 4
 EDGE_TRANSIENT_BACKOFF = (2.0, 4.0, 8.0, 16.0)
 # Workers do not leave at the same instant: each request waits a random moment
-# inside this range first, so three workers do not hit the service in lockstep.
-EDGE_REQUEST_JITTER = (0.2, 0.45)
+# inside this range first, so parallel workers do not hit the service in lockstep.
+EDGE_REQUEST_JITTER = (0.05, 0.18)
 # Microsoft reports word timings in 100-nanosecond ticks.
 _TICKS_PER_SECOND = 10_000_000
 
@@ -2462,7 +2463,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
             output.unlink(missing_ok=True)
             try:
                 if word_boundaries:
-                    return await asyncio.wait_for(self._stream(text, voice, output), EDGE_REQUEST_TIMEOUT)
+                    return await asyncio.wait_for(self._stream(text, voice, output), EDGE_BATCH_TIMEOUT)
                 await asyncio.wait_for(edge_tts.Communicate(text, voice).save(str(output)), EDGE_REQUEST_TIMEOUT)
                 if on_rate_limited is not None:
                     on_rate_limited(0.0)
