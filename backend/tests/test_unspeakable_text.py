@@ -209,7 +209,13 @@ def test_dub_run_still_completes_without_unspeakable_lines(monkeypatch, tmp_path
         Path(out_path).write_bytes(b'mp3')
         return {'provider': 'edge', 'voice': kwargs['voice_pref'], 'path': out_path}
 
+    async def fake_synthesize_group(lines, out_paths, **kwargs):
+        for out_path in out_paths:
+            Path(out_path).write_bytes(b'mp3')
+        return [{'provider': 'edge', 'voice': kwargs['voice_pref'], 'path': out_path} for out_path in out_paths]
+
     monkeypatch.setattr(main.tts_service, 'synthesize_line_async', fake_synthesize_line)
+    monkeypatch.setattr(main.tts_service, 'synthesize_group_async', fake_synthesize_group)
     pid = 'clean-dub'
     _install_project(pid, ['សួស្តី', 'អរគុណ'])
     try:

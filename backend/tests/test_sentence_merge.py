@@ -357,7 +357,7 @@ def dub_env(tmp_path, monkeypatch):
 
 
 def test_a_dub_leaves_lines_alone_by_default(dub_env):
-    """By default, Dub synthesizes each segment 1:1 at its exact original timestamps."""
+    """By default, Dub batches Edge lines with SentenceBoundary slicing while keeping 1:1 timestamps."""
     pid = 'dub-default-no-merge'
     _install_project(pid, [
         _segment(1, 0.0, 4.5, 'x', translation='គាត់ស្ថិតក្នុងវ័យកំពូល'),
@@ -369,7 +369,7 @@ def test_a_dub_leaves_lines_alone_by_default(dub_env):
             voice='Male Voice A', acting=False,
         )))
         assert body['result']['merged_lines'] == 0
-        assert dub_env.requests == [['គាត់ស្ថិតក្នុងវ័យកំពូល'], ['មុតស្រួច។']]
+        assert dub_env.requests == [['គាត់ស្ថិតក្នុងវ័យកំពូល', 'មុតស្រួច។']]
         assert len(main.projects[pid]['segments']) == 2
         assert len(body['result']['segments']) == 2
         assert [(seg['start'], seg['end']) for seg in body['result']['segments']] == [(0.0, 4.5), (4.5, 5.66)]

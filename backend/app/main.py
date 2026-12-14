@@ -4458,6 +4458,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     _gate_limit = 5 if use_smart_edge else TTS_CONCURRENCY
     _gate_max = 8 if use_smart_edge else TTS_CONCURRENCY
     _gate_clean = 0
+    _gate_failed = False
 
     def on_rate_limited(seconds: float) -> None:
         """Heard from the voice engine: a pause of `seconds` has begun, or 0.0 once requests go through."""
@@ -4658,19 +4659,24 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         await finished(job)
 
     async def run_job(job: dict[str, Any]) -> None:
-        nonlocal _gate_active, _gate_limit, _gate_clean
+        nonlocal _gate_active, _gate_limit, _gate_clean, _gate_failed
         async with _gate_cond:
-            while _gate_active >= _gate_limit:
+            while _gate_active >= _gate_limit and not _gate_failed:
                 await _gate_cond.wait()
+            if _gate_failed:
+                return
             _gate_active += 1
         try:
-            if not should_cancel():
+            if not should_cancel() and not _gate_failed:
                 await speak(job)
                 if use_smart_edge and not rate_limited:
                     _gate_clean += 1
                     if _gate_clean >= 3 and _gate_limit < _gate_max:
                         _gate_limit += 1
                         _gate_clean = 0
+        except BaseException:
+            _gate_failed = True
+            raise
         finally:
             async with _gate_cond:
                 _gate_active -= 1

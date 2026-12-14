@@ -33,7 +33,7 @@ def test_unknown_language_is_refused():
 
 def test_khmer_auto_order_routes_to_edge():
     order = tts_service.candidate_providers('auto', 'km', None)
-    assert order == ['edge']
+    assert order == ['edge', 'voxcpm2']
 
 
 def test_english_never_routes_to_a_khmer_only_model():

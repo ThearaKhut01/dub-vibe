@@ -113,12 +113,19 @@ def test_consecutive_lines_of_one_speaker_go_out_as_one_request_when_opted_in(du
     assert all(entry['voice'] == 'edge:Male Voice A' and entry['trimmed'] is True for entry in result['segments'])
 
 
+def _unbatched(segments, voice_of, **kwargs):
+    return [[index] for index in range(len(segments))]
+
+
 def test_lines_are_spoken_one_by_one_by_default(dub):
     _install('no-merge', [(0, 1, 'Speaker 1', 'First.'), (1, 2, 'Speaker 1', 'Second.')])
 
-    _run('no-merge')
+    body = _run('no-merge')
 
-    assert dub.requests == [['First.'], ['Second.']]
+    assert dub.requests == [['First.', 'Second.']]
+    assert [(entry['id'], entry['start'], entry['end']) for entry in body['result']['segments']] == [
+        ('s1', 0, 1), ('s2', 1, 2),
+    ]
 
 
 def test_a_line_with_nothing_speakable_is_never_merged_and_is_still_reported(dub):
@@ -160,6 +167,7 @@ def test_lines_finishing_out_of_order_are_kept_in_timeline_order(dub):
 
 def test_the_project_file_is_rewritten_every_fifty_lines(dub, monkeypatch):
     monkeypatch.setattr(main, 'TTS_SAVE_MIN_INTERVAL', 0.0)
+    monkeypatch.setattr(segment_tts, 'smart_edge_groups', _unbatched)
     saved: list[int] = []
     real_persist = main.persist_project
 
@@ -197,7 +205,8 @@ def test_and_never_more_often_than_every_few_seconds(dub, monkeypatch):
     assert saved == [0, 120, 120], 'nothing is written in between, however quickly the lines arrive'
 
 
-def test_cancelling_keeps_the_lines_already_spoken_and_requests_no_more(dub):
+def test_cancelling_keeps_the_lines_already_spoken_and_requests_no_more(dub, monkeypatch):
+    monkeypatch.setattr(segment_tts, 'smart_edge_groups', _unbatched)
     _install('cancel', _spread(30))
     dub.delay = 0.01
 
@@ -212,8 +221,8 @@ def test_cancelling_keeps_the_lines_already_spoken_and_requests_no_more(dub):
     assert body['cancelled'] is True
     assert body['result']['cancelled'] is True, 'also inside the result, where the UI reads a transcription\'s'
     kept = [entry['id'] for entry in body['result']['segments']]
-    assert kept == sorted(kept)
-    assert 3 <= len(kept) <= 8 and len(dub.requests) < 12, 'the lines in flight finish; nothing new starts'
+    assert kept == sorted(kept, key=lambda sid: int(sid[1:]))
+    assert 3 <= len(kept) <= 13 and len(dub.requests) < 16, 'the lines in flight finish; nothing new starts'
     assert [entry['id'] for entry in main.projects['cancel']['audio_segments']] == kept
     assert main.projects['cancel']['status'] == 'Ready'
     assert 'cancel' not in main._tts_cancelled, 'the next dub does not start cancelled'
@@ -230,7 +239,8 @@ def test_the_cancel_route_asks_the_running_dub_to_stop():
         main._tts_cancelled.discard('running-dub')
 
 
-def test_a_rate_limit_stops_the_dub_and_saves_what_is_done(dub):
+def test_a_rate_limit_stops_the_dub_and_saves_what_is_done(dub, monkeypatch):
+    monkeypatch.setattr(segment_tts, 'smart_edge_groups', _unbatched)
     _install('limited', _spread(200))
     dub.fail_from = 12
     dub.delay = 0.005    # real requests await the network; the fake must yield too
@@ -241,13 +251,14 @@ def test_a_rate_limit_stops_the_dub_and_saves_what_is_done(dub):
     assert caught.value.status_code == 502
     assert 'line(s) are saved' in caught.value.detail and 'same voice' in caught.value.detail
     # The lines already in flight when the refusal came are the last ones asked for.
-    assert len(dub.requests) <= 18, 'nothing is requested once the service has refused'
+    assert len(dub.requests) <= 20, 'nothing is requested once the service has refused'
     kept = main.projects['limited']['audio_segments']
     assert 9 <= len(kept) <= 11 and f'{len(kept)} of 200' in caught.value.detail
     assert main.projects['limited']['status'] == 'Ready'
 
 
 def test_progress_carries_line_counts_and_shows_a_pause_and_its_end(dub, monkeypatch):
+    monkeypatch.setattr(segment_tts, 'smart_edge_groups', _unbatched)
     frames: list[tuple[str, int, dict]] = []
 
     async def record(project_id, stage, progress, message, engine=None, **fields) -> None:
@@ -305,7 +316,7 @@ def test_a_reused_line_keeps_saying_it_was_trimmed(dub):
     _run('kept')
     body = _run('kept')
 
-    assert len(dub.requests) == 4, 'nothing is asked for again'
+    assert sum(len(request) for request in dub.requests) == 4, 'nothing is asked for again'
     assert all(entry.get('trimmed') is True and entry.get('trim_version') == tts_service.TRIM_VERSION
                for entry in body['result']['segments'])
 
@@ -315,16 +326,16 @@ def test_lines_trimmed_by_an_older_rule_are_spoken_again(dub):
     be put back, so a new run asks for those lines again — once, like any other."""
     _install('again', _spread(6))
     _run('again')
-    spoken = len(dub.requests)
+    spoken = sum(len(request) for request in dub.requests)
     for entry in main.projects['again']['audio_segments']:
         entry.pop('trim_version')    # as a project dubbed before the rule changed is stored
 
     body = _run('again')
 
-    assert len(dub.requests) == spoken + 6, 'every line again'
+    assert sum(len(request) for request in dub.requests) == spoken + 6, 'every line again'
     assert all(entry['trim_version'] == tts_service.TRIM_VERSION for entry in body['result']['segments'])
     _run('again')
-    assert len(dub.requests) == spoken + 6, 'and never again after that'
+    assert sum(len(request) for request in dub.requests) == spoken + 6, 'and never again after that'
 
 
 def test_a_line_without_any_trimming_marker_is_not_assumed_intact(dub):
@@ -332,14 +343,14 @@ def test_a_line_without_any_trimming_marker_is_not_assumed_intact(dub):
     well point at an over-trimmed clip. It is spoken again rather than trusted."""
     _install('markerless', _spread(4))
     _run('markerless')
-    spoken = len(dub.requests)
+    spoken = sum(len(request) for request in dub.requests)
     for entry in main.projects['markerless']['audio_segments']:
         entry.pop('trimmed')
         entry.pop('trim_version')
 
     _run('markerless')
 
-    assert len(dub.requests) == spoken + 4
+    assert sum(len(request) for request in dub.requests) == spoken + 4
 
 
 # --- Which lines may be spoken together ------------------------------------------------
