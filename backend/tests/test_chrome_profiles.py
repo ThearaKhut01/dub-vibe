@@ -210,7 +210,11 @@ def test_config_stores_only_the_selection(tmp_path: Path) -> None:
         'last_selected_profile_folder': 'Profile 1',
         'last_selected_root_path': r'C:\Users\me\AppData\Local\Google\Chrome\User Data',
         'headless': True,
+        'gemini_web_headless': True,
         'shared_window': False,
+        'gemini_account_pool': [],
+        'gemini_max_turns_per_account': 6,
+        'gemini_rate_window_min': 30,
     }
     assert config.read()['selected_profile_id'] == 'abc123'
 

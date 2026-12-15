@@ -15,12 +15,13 @@ what the Live tab draws.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import random
 import re
 import threading
 import time
 from typing import Any
 
-from backend.app import api_events, chrome_profiles
+from backend.app import account_router, api_events, chrome_profiles
 # The same target-script check the keyed engines use. A browser answer can drift
 # into the source language (a mostly-Chinese batch makes Gemini answer English
 # lines in Chinese) or echo the source; such a line is a missing line, not a
@@ -41,6 +42,11 @@ RESPONSE_SELECTORS = (
     '.model-response-text',
 )
 POLL_INTERVAL_MS = 450
+POLL_INTERVAL_RANGE_MS = (380, 520)
+STABILITY_WINDOW_MS = (1200, 1600)
+HUMAN_TYPE_DELAY_MS = (40, 120)
+PRE_ENTER_PAUSE_MS = (300, 900)
+INTER_BATCH_GAP_S = (2.0, 5.0)
 # Gemini assigns the conversation id and saves the chat right after an answer.
 # Closing the tab the instant the text stops growing loses that round trip (the
 # chat then never shows up in Gemini's history), so give it a moment first.
@@ -315,6 +321,207 @@ def _retry_indices(
             parsed[index] = again[slot]
 
 
+def _classify_failure(status: str, message: str) -> str:
+    """Map a Gemini web error/status into AccountPool.mark_failed penalty reasons."""
+    combined = f'{status} {message}'.lower()
+    if any(tok in combined for tok in ('login_required', 'sign in', 'challenge', 'captcha', '403', 'banned', 'verify')):
+        return 'challenge'
+    if any(tok in combined for tok in ('429', 'rate limit', 'hit its limit', 'too many requests', 'quota')):
+        return 'rate_limit'
+    if 'timeout' in combined or 'in time' in combined:
+        return 'timeout'
+    return 'error'
+
+
+def _health_check_profile(manager: chrome_profiles.ChromeProfileManager, profile_id: str,
+                          headless: bool = True) -> tuple[bool, str]:
+    """Open gemini.google.com/app headless on `profile_id` and confirm signed-in + composer."""
+    try:
+        launcher = getattr(manager, 'launch_profile_isolated', None) or manager.launch_profile
+        with launcher(profile_id, headless=headless) as session:
+            state, message, _url_val = chrome_profiles.gemini_state(session.page)
+            if state != 'ready':
+                return False, _classify_failure(state, message)
+            if _wait_for_prompt_box(session.page, timeout_s=8.0) is None:
+                return False, 'challenge'
+            return True, ''
+    except chrome_profiles.ChromeProfileError as err:
+        return False, _classify_failure(err.status, str(err))
+    except Exception as err:  # noqa: BLE001
+        return False, _classify_failure('error', str(err))
+
+
+def _configured_pool(manager: chrome_profiles.ChromeProfileManager) -> account_router.AccountPool | None:
+    """Return a configured AccountPool when `gemini_account_pool` has profiles, else None."""
+    try:
+        cfg = manager.config.read()
+    except Exception:  # noqa: BLE001
+        return None
+    raw_ids = cfg.get('gemini_account_pool')
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return None
+    pool = account_router.pool()
+    pool.configure(
+        [str(pid) for pid in raw_ids],
+        max_turns_per_account=int(cfg.get('gemini_max_turns_per_account', account_router.DEFAULT_MAX_TURNS_PER_ACCOUNT)),
+        rate_window_min=int(cfg.get('gemini_rate_window_min', account_router.DEFAULT_RATE_WINDOW_MIN)),
+    )
+    return pool if pool.profile_ids() else None
+
+
+def _sleep_inter_batch_gap() -> None:
+    lo, hi = INTER_BATCH_GAP_S
+    if hi > 0:
+        time.sleep(random.uniform(max(0.0, lo), max(lo, hi)))
+
+
+def _run_batch_on_automator(
+    active_automator: Any,
+    batch: list[str],
+    target_language: str,
+    source_language: str,
+    glossary: str,
+    batch_cues: list[tuple[float, float]] | None,
+    batch_context: list[str] | None,
+    timeout_s: float,
+) -> tuple[list[str | None], int]:
+    """Run one batch + tiered retries on `active_automator`. Returns (parsed, turns_used)."""
+    turns_used = 0
+    prompt = build_batch_prompt(batch, target_language, source_language, glossary,
+                                cues=batch_cues, context=batch_context)
+    answer = active_automator.ask(prompt, timeout_s=timeout_s, lines=len(batch))
+    turns_used += 1
+    if not answer.get('success'):
+        raise GeminiWebError(str(answer.get('message') or 'Gemini web did not answer.'), answer.get('status', 'error'))
+    parsed = parse_numbered_answer(answer.get('reply', ''), len(batch))
+    invalid = [
+        index for index, item in enumerate(parsed)
+        if not _answer_is_translation(item, batch[index], target_language)
+    ]
+    # A wrong-language answer is not a translation: drop it before the retry,
+    # otherwise it would survive whenever the retry also fails.
+    for index in invalid:
+        parsed[index] = None
+    if invalid:
+        # Re-ask for whatever the answer skipped or wrote in the wrong
+        # language in the same conversation. One message for a handful of
+        # lines; a large group is split into small groups.
+        if len(invalid) <= RETRY_BATCH_SIZE * 2:
+            groups = [invalid]
+        else:
+            groups = [
+                invalid[position:position + RETRY_BATCH_SIZE]
+                for position in range(0, len(invalid), RETRY_BATCH_SIZE)
+            ]
+        for group in groups:
+            _retry_indices(
+                active_automator, parsed, batch, group, target_language, source_language,
+                glossary, batch_cues, timeout_s,
+            )
+            turns_used += 1
+    # Last resort, capped: a single line at a time for at most three lines.
+    leftovers = [
+        index for index, item in enumerate(parsed)
+        if not _answer_is_translation(item, batch[index], target_language)
+    ][:3]
+    for index in leftovers:
+        single = active_automator.ask(
+            build_translation_prompt(batch[index], target_language, source_language),
+            timeout_s=timeout_s,
+        )
+        turns_used += 1
+        if single.get('success'):
+            candidate = str(single.get('reply') or '').strip().strip('"“”') or None
+            if _answer_is_translation(candidate, batch[index], target_language):
+                parsed[index] = candidate
+    return parsed, turns_used
+
+
+def _translate_lines_pooled(
+    lines: list[str],
+    pool: account_router.AccountPool,
+    *,
+    target_language: str,
+    source_language: str,
+    timeout_s: float,
+    glossary: str,
+    cues: list[tuple[float, float]] | None,
+    context: list[str] | None,
+    automator_factory: Any | None = None,
+    health_check: account_router.HealthCheckFn | None = None,
+) -> list[str | None]:
+    """Translate batches across an AccountPool with LRU rotation, rate caps, and failover."""
+    results: list[str | None] = []
+    batches = [
+        (start, lines[start:start + BATCH_SIZE], cues[start:start + BATCH_SIZE] if cues else None)
+        for start in range(0, len(lines), BATCH_SIZE)
+    ]
+    max_attempts = max(2, len(pool.profile_ids()))
+    for batch_idx, (start, batch, batch_cues) in enumerate(batches):
+        if batch_idx > 0:
+            _sleep_inter_batch_gap()
+        batch_context = context if start == 0 else None
+        tried_profiles: set[str] = set()
+        last_error: Exception | None = None
+        parsed: list[str | None] | None = None
+
+        for _attempt in range(max_attempts):
+            pid = pool.acquire(health_check=health_check, exclude=tried_profiles)
+            if pid is None:
+                break
+            tried_profiles.add(pid)
+            if len(tried_profiles) > 1:
+                ev_id = api_events.start(f'chrome:{pid}', provider='chrome', model=MODEL_LABEL, lines=len(batch))
+                api_events.finish(ev_id, f'chrome:{pid}', ok=True, provider='chrome', model=MODEL_LABEL,
+                                  lines=len(batch), latency_ms=0, error='account_switch')
+            acct_lock = pool.account_lock(pid)
+            failed_reason: str | None = None
+            with acct_lock:
+                auto = automator_factory(pid) if automator_factory is not None else GeminiWebAutomator(profile_id=pid)
+                try:
+                    if hasattr(auto, 'conversation'):
+                        with auto.conversation(max_turns_per_chat=pool.max_turns_per_account):
+                            candidate_parsed, turns_used = _run_batch_on_automator(
+                                auto, batch, target_language, source_language, glossary,
+                                batch_cues, batch_context, timeout_s,
+                            )
+                    else:
+                        candidate_parsed, turns_used = _run_batch_on_automator(
+                            auto, batch, target_language, source_language, glossary,
+                            batch_cues, batch_context, timeout_s,
+                        )
+                    for _ in range(max(1, turns_used)):
+                        pool.record_turn(pid)
+                    valid_count = sum(1 for item in candidate_parsed if item is not None)
+                    if valid_count == 0 and len(batch) > 0:
+                        failed_reason = 'zero_lines'
+                        last_error = GeminiWebError('Gemini returned zero valid translations for this batch.', 'error')
+                    else:
+                        parsed = candidate_parsed
+                except GeminiWebError as err:
+                    last_error = err
+                    failed_reason = _classify_failure(err.status, str(err))
+                except Exception as err:  # noqa: BLE001
+                    last_error = err
+                    failed_reason = _classify_failure('error', str(err))
+
+            if failed_reason is not None:
+                pool.mark_failed(pid, failed_reason)
+                continue
+            pool.release(pid)
+            break
+
+        if parsed is None:
+            if isinstance(last_error, GeminiWebError):
+                raise last_error
+            raise GeminiWebError(
+                str(last_error or 'All Gemini accounts in the pool are unavailable or cooling down.'),
+                'error',
+            )
+        results.extend(parsed)
+    return results
+
+
 def translate_lines(
     lines: list[str],
     target_language: str = 'Khmer',
@@ -324,70 +531,53 @@ def translate_lines(
     cues: list[tuple[float, float]] | None = None,
     context: list[str] | None = None,
     automator: Any | None = None,
+    pool: account_router.AccountPool | None = None,
+    automator_factory: Any | None = None,
+    health_check: account_router.HealthCheckFn | None = None,
 ) -> list[str | None]:
-    """Translate subtitle lines through the selected profile, reusing one chat session.
+    """Translate subtitle lines through the selected profile or multi-account pool.
 
-    Opens one browser session and keeps subsequent batches and retries in the
-    same Gemini conversation (rotating to a fresh chat only after
-    ``MAX_TURNS_PER_CHAT`` turns so context never bloats). A line the answer
-    skipped, or answered in the wrong language, is retried in one message with
-    the rest of the bad lines (split into small groups when large); if it is
-    still missing the entry stays ``None`` so the caller can report it instead
-    of dubbing it.
+    When an AccountPool is provided (or `gemini_account_pool` is configured in
+    Chrome profile settings), routes batches across accounts with LRU round-robin,
+    per-account rolling rate caps, health checks on acquire, and automatic failover.
+    Otherwise opens one headless Chrome session and keeps subsequent batches in the
+    same conversation (rotating to a fresh chat after `MAX_TURNS_PER_CHAT` turns).
     """
+    if automator is None:
+        active_pool = pool or _configured_pool(chrome_profiles.manager())
+        if active_pool is not None and active_pool.profile_ids():
+            mgr = chrome_profiles.manager()
+            hc = health_check if health_check is not None else (
+                (lambda pid: _health_check_profile(mgr, pid, headless=mgr.resolve_headless(None)))
+                if automator_factory is None else None
+            )
+            return _translate_lines_pooled(
+                lines, active_pool,
+                target_language=target_language,
+                source_language=source_language,
+                timeout_s=timeout_s,
+                glossary=glossary,
+                cues=cues,
+                context=context,
+                automator_factory=automator_factory,
+                health_check=hc,
+            )
+
     owns_session = automator is None
     active_automator = automator if automator is not None else GeminiWebAutomator()
 
     def _run() -> list[str | None]:
         results: list[str | None] = []
-        for start in range(0, len(lines), BATCH_SIZE):
+        for batch_idx, start in enumerate(range(0, len(lines), BATCH_SIZE)):
+            if batch_idx > 0 and owns_session:
+                _sleep_inter_batch_gap()
             batch = lines[start:start + BATCH_SIZE]
             batch_cues = cues[start:start + BATCH_SIZE] if cues else None
             batch_context = context if start == 0 else None
-            prompt = build_batch_prompt(batch, target_language, source_language, glossary,
-                                        cues=batch_cues, context=batch_context)
-            answer = active_automator.ask(prompt, timeout_s=timeout_s, lines=len(batch))
-            if not answer.get('success'):
-                raise GeminiWebError(str(answer.get('message') or 'Gemini web did not answer.'), answer.get('status', 'error'))
-            parsed = parse_numbered_answer(answer.get('reply', ''), len(batch))
-            invalid = [
-                index for index, item in enumerate(parsed)
-                if not _answer_is_translation(item, batch[index], target_language)
-            ]
-            # A wrong-language answer is not a translation: drop it before the retry,
-            # otherwise it would survive whenever the retry also fails.
-            for index in invalid:
-                parsed[index] = None
-            if invalid:
-                # Re-ask for whatever the answer skipped or wrote in the wrong
-                # language in the same conversation. One message for a handful of
-                # lines; a large group is split into small groups.
-                if len(invalid) <= RETRY_BATCH_SIZE * 2:
-                    groups = [invalid]
-                else:
-                    groups = [
-                        invalid[position:position + RETRY_BATCH_SIZE]
-                        for position in range(0, len(invalid), RETRY_BATCH_SIZE)
-                    ]
-                for group in groups:
-                    _retry_indices(
-                        active_automator, parsed, batch, group, target_language, source_language,
-                        glossary, batch_cues, timeout_s,
-                    )
-            # Last resort, capped: a single line at a time for at most three lines.
-            leftovers = [
-                index for index, item in enumerate(parsed)
-                if not _answer_is_translation(item, batch[index], target_language)
-            ][:3]
-            for index in leftovers:
-                single = active_automator.ask(
-                    build_translation_prompt(batch[index], target_language, source_language),
-                    timeout_s=timeout_s,
-                )
-                if single.get('success'):
-                    candidate = str(single.get('reply') or '').strip().strip('"“”') or None
-                    if _answer_is_translation(candidate, batch[index], target_language):
-                        parsed[index] = candidate
+            parsed, _turns = _run_batch_on_automator(
+                active_automator, batch, target_language, source_language, glossary,
+                batch_cues, batch_context, timeout_s,
+            )
             results.extend(parsed)
         return results
 
@@ -432,12 +622,30 @@ class GeminiWebAutomator:
     conversation context keeps the single-prompt open/ask/close behaviour.
     """
 
-    def __init__(self, manager: chrome_profiles.ChromeProfileManager | None = None) -> None:
+    def __init__(
+        self,
+        manager: chrome_profiles.ChromeProfileManager | None = None,
+        *,
+        profile_id: str | None = None,
+        headless: bool | None = None,
+    ) -> None:
         self.manager = manager or chrome_profiles.manager()
+        self._profile_id = str(profile_id or '').strip()
+        self._headless = headless
         self._active_session: Any | None = None
         self._active_page: Any | None = None
         self._chat_turns: int = 0
         self._max_turns_per_chat: int = MAX_TURNS_PER_CHAT
+
+    def _open_session(self) -> Any:
+        if self._profile_id:
+            launcher = getattr(self.manager, 'launch_profile_isolated', None) or self.manager.launch_profile
+            if self._headless is not None:
+                return launcher(self._profile_id, headless=self._headless)
+            return launcher(self._profile_id)
+        if self._headless is not None:
+            return self.manager.launch_selected_profile(headless=self._headless)
+        return self.manager.launch_selected_profile()
 
     @contextmanager
     def conversation(self, max_turns_per_chat: int = MAX_TURNS_PER_CHAT):
@@ -448,9 +656,11 @@ class GeminiWebAutomator:
             return
         if not chrome_profiles.playwright_available():
             raise GeminiWebError(chrome_profiles.MISSING_PLAYWRIGHT_MESSAGE, 'error')
-        with _ASK_LOCK:
+        # Per-account lock when targeting an explicit pool profile; global lock otherwise.
+        lock = account_router.pool().account_lock(self._profile_id) if self._profile_id else _ASK_LOCK
+        with lock:
             try:
-                with self.manager.launch_selected_profile() as session:
+                with self._open_session() as session:
                     page = session.page
                     state, message, _url_val = chrome_profiles.gemini_state(page)
                     if state != 'ready':
@@ -490,7 +700,7 @@ class GeminiWebAutomator:
             raise GeminiWebError('An empty prompt has nothing to send.', 'error')
         if len(text) > 20_000:
             raise GeminiWebError('That prompt is longer than 20,000 characters.', 'error')
-        profile_id = str(self.manager.config.read().get('selected_profile_id') or '')
+        profile_id = self._profile_id or str(self.manager.config.read().get('selected_profile_id') or '')
         if not profile_id:
             raise GeminiWebError('Select a Chrome profile first.', 'error')
         if not chrome_profiles.playwright_available():
@@ -520,10 +730,17 @@ class GeminiWebAutomator:
 
     def _ask_in_open_session(self, session: Any, page: Any, text: str, timeout_s: float) -> dict[str, Any]:
         if self._chat_turns >= self._max_turns_per_chat:
-            # Rotate cleanly to a fresh chat only after several batches so the
-            # conversation stays sharp without flooding the user's sidebar.
+            # Rotate cleanly to a fresh chat by navigating to GEMINI_URL and re-finding composer.
             try:
                 _wait_for_conversation(page)
+            except Exception:
+                pass
+            try:
+                page.goto(
+                    chrome_profiles.GEMINI_URL,
+                    wait_until='domcontentloaded',
+                    timeout=chrome_profiles.PLAYWRIGHT_TIMEOUT_MS,
+                )
             except Exception:
                 pass
             state, message, url = chrome_profiles.gemini_state(page)
@@ -535,6 +752,7 @@ class GeminiWebAutomator:
                     'url': url,
                     'profile_id': session.profile['id'],
                 }
+            _wait_for_prompt_box(page)
             self._chat_turns = 0
         result = self._send_and_read(session, page, text, timeout_s, wait_for_save=False)
         if result.get('success'):
@@ -589,7 +807,7 @@ class GeminiWebAutomator:
 
     def _ask_locked(self, text: str, timeout_s: float) -> dict[str, Any]:
         try:
-            with self.manager.launch_selected_profile() as session:
+            with self._open_session() as session:
                 page = session.page
                 state, message, url = chrome_profiles.gemini_state(page)
                 if state != 'ready':
@@ -675,6 +893,52 @@ def _response_count(page: Any) -> int:
     return best
 
 
+HUMAN_TYPE_MAX_CHARS = 120
+
+
+def _human_type(page: Any, box: Any, text: str) -> None:
+    """Enter prompt text safely and fast:
+    - Short prompts (<= 120 chars): char-by-char typing (40-120ms/char), using
+      Shift+Enter for newlines so Gemini's composer never submits prematurely.
+    - Long/batch prompts (> 120 chars): human-like paste via keyboard.insert_text
+      with Shift+Enter between lines (avoids multi-minute typing delays).
+    - Always waits a random 300-900ms pause before Enter.
+    """
+    lo_ms, hi_ms = HUMAN_TYPE_DELAY_MS
+    keyboard = getattr(page, 'keyboard', None)
+    lines = text.split('\n')
+
+    if len(text) > HUMAN_TYPE_MAX_CHARS and hasattr(keyboard, 'insert_text'):
+        # Simulate pasting a prepared subtitle batch with a short human settle pause.
+        for idx, line in enumerate(lines):
+            if line:
+                keyboard.insert_text(line)
+            if idx + 1 < len(lines):
+                keyboard.press('Shift+Enter')
+        page.wait_for_timeout(random.randint(150, 350))
+    elif hasattr(box, 'type'):
+        for idx, line in enumerate(lines):
+            for ch in line:
+                delay_ms = random.randint(lo_ms, hi_ms) if hi_ms > 0 else 0
+                box.type(ch, delay=delay_ms)
+            if idx + 1 < len(lines) and hasattr(keyboard, 'press'):
+                keyboard.press('Shift+Enter')
+    elif hasattr(keyboard, 'type'):
+        for idx, line in enumerate(lines):
+            for ch in line:
+                keyboard.type(ch)
+                if hi_ms > 0:
+                    page.wait_for_timeout(random.randint(lo_ms, hi_ms))
+            if idx + 1 < len(lines) and hasattr(keyboard, 'press'):
+                keyboard.press('Shift+Enter')
+    else:
+        box.fill(text)
+
+    pre_lo, pre_hi = PRE_ENTER_PAUSE_MS
+    if pre_hi > 0:
+        page.wait_for_timeout(random.randint(pre_lo, pre_hi))
+
+
 def _submit(page: Any, text: str) -> None:
     # The editor hydrates after the shell: wait for it instead of failing on the
     # first paint.
@@ -683,28 +947,30 @@ def _submit(page: Any, text: str) -> None:
         raise GeminiWebError('The Gemini prompt box was not found; the page layout may have changed.', 'error')
     try:
         box.click()
-        box.fill(text)
+        _human_type(page, box, text)
         page.keyboard.press('Enter')
     except Exception as error:
         raise GeminiWebError(f'The prompt could not be typed into Gemini: {str(error).splitlines()[0][:300]}', 'error') from error
 
 
 def _read_answer(page: Any, before: int, timeout_s: float) -> str:
-    """Wait until a new answer stops growing, then return its text."""
+    """Wait until a new answer stops growing across a jittered stability window (1.2-1.6s)."""
     deadline = time.monotonic() + max(MIN_ANSWER_SECONDS, timeout_s)
     last_text = ''
-    stable_reads = 0
+    stable_ms = 0
+    target_stable_ms = random.randint(*STABILITY_WINDOW_MS)
     while time.monotonic() < deadline:
-        page.wait_for_timeout(POLL_INTERVAL_MS)
+        poll_ms = random.randint(*POLL_INTERVAL_RANGE_MS)
+        page.wait_for_timeout(poll_ms)
         if _response_count(page) <= before:
             continue
         current = _last_answer_text(page)
         if current and current == last_text:
-            stable_reads += 1
-            if stable_reads >= 3:
+            stable_ms += poll_ms
+            if stable_ms >= target_stable_ms:
                 return current
         else:
-            stable_reads = 0
+            stable_ms = 0
             last_text = current
     return last_text
 

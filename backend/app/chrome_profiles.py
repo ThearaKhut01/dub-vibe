@@ -60,10 +60,40 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     'selected_profile_id': '',
     'last_selected_profile_folder': '',
     'last_selected_root_path': '',
-    'headless': False,
+    # Silent background translation by default; toggle off for debugging only.
+    'headless': True,
+    'gemini_web_headless': True,
     # Keep one visible Chrome open and drive a tab in it (see Shared window).
     'shared_window': False,
+    # Multi-account Gmail router pool settings.
+    'gemini_account_pool': [],
+    'gemini_max_turns_per_account': 6,
+    'gemini_rate_window_min': 30,
 }
+
+STEALTH_ARGS: tuple[str, ...] = (
+    '--disable-blink-features=AutomationControlled',
+    '--no-sandbox',
+    '--disable-dev-shm-usage',
+)
+_STEALTH_INIT_SCRIPT = (
+    "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+)
+
+
+def _apply_stealth(context: Any) -> None:
+    """Remove navigator.webdriver via playwright-stealth (when installed) and init script."""
+    try:
+        from playwright_stealth import stealth_sync  # type: ignore[import-not-found]
+        for page in getattr(context, 'pages', ()) or ():
+            stealth_sync(page)
+    except Exception:  # noqa: BLE001 - optional dependency; init_script always runs below
+        pass
+    try:
+        if hasattr(context, 'add_init_script'):
+            context.add_init_script(_STEALTH_INIT_SCRIPT)
+    except Exception:  # noqa: BLE001
+        pass
 
 CHROME_EXECUTABLE_NAMES = ('chrome.exe', 'chrome-beta.exe', 'chrome-sxs.exe')
 CHROME_PROCESS_NAMES = {'chrome.exe', 'chrome-beta.exe', 'chrome-sxs.exe', 'chrome'}
@@ -741,14 +771,38 @@ class ChromeProfileManager:
             self._session = session
             return session
 
+    def resolve_headless(self, headless: bool | None = None) -> bool:
+        """Default to silent headless mode unless explicitly toggled off for debugging."""
+        if headless is not None:
+            return bool(headless)
+        state = self.config.read()
+        if 'gemini_web_headless' in state:
+            return bool(state.get('gemini_web_headless', True))
+        return bool(state.get('headless', True))
+
     def launch_selected_profile(self, headless: bool | None = None) -> ProfileSession:
         state = self.config.read()
         selected_id = state.get('selected_profile_id', '')
         if not selected_id:
             raise ChromeProfileError('No Chrome profile is selected yet.', 'error')
-        if headless is None:
-            headless = bool(state.get('headless', False))
-        return self.launch_profile(selected_id, headless=headless)
+        return self.launch_profile(selected_id, headless=self.resolve_headless(headless))
+
+    def launch_profile_isolated(self, profile_id_value: str, headless: bool | None = None) -> ProfileSession:
+        """Open one profile in its own persistent context without disturbing other accounts."""
+        profile = self.get_profile(profile_id_value)
+        if profile is None:
+            raise ChromeProfileError('That Chrome profile is no longer available. Refresh the list.', 'error')
+        self._ensure_usable(profile)
+        if not playwright_available():
+            raise ChromeProfileError(MISSING_PLAYWRIGHT_MESSAGE, 'error')
+        executable = chrome_executable()
+        if executable is None:
+            raise ChromeProfileError(MISSING_CHROME_MESSAGE, 'error')
+        resolved_headless = self.resolve_headless(headless)
+        if not resolved_headless and self.shared_window_enabled():
+            port = self.ensure_window(profile)
+            return self._attach_shared(profile, port)
+        return self._open(profile, executable, resolved_headless)
 
     def close(self) -> None:
         with self._lock:
@@ -761,6 +815,7 @@ class ChromeProfileManager:
         # The tool's own profile: a stable data directory Chrome accepts for
         # remote debugging, and the place a sign-in survives.
         user_data_dir = self.session_profile(profile)
+        use_headless = self.resolve_headless(headless)
 
         from playwright.sync_api import sync_playwright  # imported lazily: optional dependency
 
@@ -769,23 +824,28 @@ class ChromeProfileManager:
                 playwright = sync_playwright().start()
         except Exception as error:
             raise ChromeProfileError(_launch_error_message(error), _launch_error_status(error)) from error
+        launch_args = [
+            # Chrome keeps profiles inside one User Data root: the root is
+            # the user-data dir, the folder is selected by this flag.
+            f'--profile-directory={folder}',
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--hide-crash-restore-bubble',
+            *STEALTH_ARGS,
+        ]
+        if use_headless:
+            launch_args.append('--headless=new')
         try:
             context = playwright.chromium.launch_persistent_context(
                 user_data_dir=str(user_data_dir),
                 executable_path=str(executable),
-                headless=bool(headless),
-                args=[
-                    # Chrome keeps profiles inside one User Data root: the root is
-                    # the user-data dir, the folder is selected by this flag.
-                    f'--profile-directory={folder}',
-                    '--no-first-run',
-                    '--no-default-browser-check',
-                    '--hide-crash-restore-bubble',
-                ],
+                headless=use_headless,
+                args=launch_args,
                 # Do not advertise automation: Chrome shows a bar that changes
                 # the Gemini layout, and the user is signing in to a real account.
                 ignore_default_args=['--enable-automation'],
             )
+            _apply_stealth(context)
         except Exception as error:
             try:
                 playwright.stop()
@@ -1035,7 +1095,7 @@ class ChromeProfileManager:
         if chrome_executable() is None:
             return _validation(profile['id'], 'error', MISSING_CHROME_MESSAGE)
         try:
-            with self.launch_profile(profile['id'], headless=bool(self.config.read().get('headless', False))) as session:
+            with self.launch_profile(profile['id'], headless=self.resolve_headless(None)) as session:
                 state, message, url = gemini_state(session.page)
                 result = _validation(profile['id'], state, message)
                 result['url'] = url
@@ -1307,8 +1367,12 @@ def snapshot() -> dict[str, Any]:
         'selected_missing': bool(selected_id) and selected is None,
         'last_selected_profile_folder': state.get('last_selected_profile_folder', ''),
         'last_selected_root_path': state.get('last_selected_root_path', ''),
-        'headless': bool(state.get('headless', False)),
+        'headless': bool(state.get('headless', True)),
+        'gemini_web_headless': bool(state.get('gemini_web_headless', state.get('headless', True))),
         'shared_window': bool(state.get('shared_window', False)),
+        'gemini_account_pool': list(state.get('gemini_account_pool') or []),
+        'gemini_max_turns_per_account': int(state.get('gemini_max_turns_per_account', 6)),
+        'gemini_rate_window_min': int(state.get('gemini_rate_window_min', 30)),
         'roots': [str(root) for root in chrome_roots()],
         'session_account': profile_manager.session_account(selected) if selected else '',
         'chrome_path': str(executable) if executable else '',
