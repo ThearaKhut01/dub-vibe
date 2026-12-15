@@ -709,6 +709,8 @@ async def update_voxcpm_settings(payload: dict[str, Any]) -> dict[str, Any]:
         voice_lock=payload.get('voice_lock'),
         auto_diarize=payload.get('auto_diarize'),
         auto_unload=payload.get('auto_unload'),
+        cache_len=payload.get('cache_len'),
+        target_lufs=payload.get('target_lufs'),
     )
     return {'status': 'ok', 'model': model_manager.voxcpm_status()}
 
@@ -4407,8 +4409,9 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     )
     voxcpm_auto_unload = (
         payload.voxcpm_auto_unload if payload.voxcpm_auto_unload is not None
-        else bool(voxcpm_settings.get('auto_unload', False))
+        else bool(voxcpm_settings.get('auto_unload', True))
     )
+    voxcpm_target_lufs = float(voxcpm_settings.get('target_lufs', voxcpm_local.DEFAULT_TARGET_LUFS))
     voxcpm_device_badge = ''
     if is_voxcpm_run:
         hw = voxcpm_local.hardware_report()
@@ -4612,6 +4615,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                     cfg_value=voxcpm_cfg,
                     inference_timesteps=voxcpm_steps,
                     voice_prompt=voxcpm_voice_prompt,
+                    target_lufs=voxcpm_target_lufs,
                 )
                 if voxcpm_voice_lock and char_name not in voxcpm_normal_anchors and vox_out.is_file():
                     voxcpm_normal_anchors[char_name] = str(vox_out)
@@ -4705,6 +4709,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                 if should_cancel():
                     return
                 await speak(job)
+                if clone_references is not None:
+                    voxcpm_local.maybe_clear_cuda_cache()
         tasks = [asyncio.create_task(run_in_order())] if to_speak else []
     else:
         tasks = [asyncio.create_task(run_job(job)) for job in to_speak]
@@ -4799,16 +4805,23 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     }
     audio_segments = collect()
     squeezed = 0
+    fit_max_tempo = voxcpm_local.MAX_ATEMPO if is_voxcpm_run else segment_tts.MAX_FIT_TEMPO
     for entry in audio_segments:
         if entry.get('fit') or not str(entry.get('path') or ''):
             continue
         try:
             report = await run_in_threadpool(
-                segment_tts.fit_entry, entry, ffmpeg=ffmpeg_tool, ffprobe=ffprobe_tool,
+                segment_tts.fit_entry, entry, max_tempo=fit_max_tempo,
+                ffmpeg=ffmpeg_tool, ffprobe=ffprobe_tool,
                 clip_seconds=known_lengths.get(str(entry['id'])),
             )
             if float(report.get('tempo') or 1.0) > 1.0:
                 squeezed += 1
+            if is_voxcpm_run and float(report.get('overrun_seconds') or 0.0) > 0.05:
+                voxcpm_local.logger.warning(
+                    '[voxcpm2] Segment %s overran cue by %.2fs after %.2fx atempo cap; left uncrushed.',
+                    entry.get('id'), float(report['overrun_seconds']), fit_max_tempo,
+                )
         except Exception:
             # A line that cannot be measured stays as it is; the QC report lists it.
             continue

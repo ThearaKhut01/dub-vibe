@@ -56,7 +56,7 @@ def test_clone_line_writes_wav_with_reference(tmp_path, fake_model):
         'text': 'Hello there.',
         'reference_wav_path': str(reference),
         'cfg_value': 2.0,
-        'inference_timesteps': 10,
+        'inference_timesteps': 7,
     }]
 
 
@@ -98,7 +98,7 @@ def test_clone_line_uses_higher_cfg_for_khmer(tmp_path, fake_model):
         'text': 'សួស្តីកម្ពុជា',
         'reference_wav_path': str(reference),
         'cfg_value': 2.5,
-        'inference_timesteps': 10,
+        'inference_timesteps': 7,
     }]
 
 
