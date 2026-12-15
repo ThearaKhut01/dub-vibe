@@ -1194,6 +1194,94 @@ async def api_live_test(payload: dict[str, Any] | None = None) -> dict[str, Any]
     }
 
 
+def _gemini_web_pool_payload() -> dict[str, Any]:
+    """Read real per-account state from account_router + Chrome profile metadata (no fake accounts)."""
+    from backend.app import account_router
+
+    mgr = chrome_profiles.manager()
+    cfg = mgr.config.read()
+    pool = account_router.pool()
+    raw_pool_ids = cfg.get('gemini_account_pool')
+    selected_id = str(cfg.get('selected_profile_id') or '').strip()
+    configured_ids = (
+        [str(pid).strip() for pid in raw_pool_ids if str(pid).strip()]
+        if isinstance(raw_pool_ids, list) and raw_pool_ids
+        else ([selected_id] if selected_id else [])
+    )
+    if configured_ids:
+        pool.configure(
+            configured_ids,
+            max_turns_per_account=int(cfg.get('gemini_max_turns_per_account', account_router.DEFAULT_MAX_TURNS_PER_ACCOUNT)),
+            rate_window_min=int(cfg.get('gemini_rate_window_min', account_router.DEFAULT_RATE_WINDOW_MIN)),
+        )
+    snap = pool.snapshot()
+    profiles_by_id = {p['id']: p for p in mgr.refresh_profiles()}
+    now = time.time()
+    accounts: list[dict[str, Any]] = []
+    summary = {'ready': 0, 'busy': 0, 'cooldown': 0, 'banned': 0}
+    for entry in snap['accounts']:
+        pid = entry['profile_id']
+        meta = profiles_by_id.get(pid) or {}
+        state = entry['state']
+        ui_state = 'ready' if state == 'idle' else state
+        if ui_state in summary:
+            summary[ui_state] += 1
+        email = ''
+        if meta:
+            email = mgr.session_account(meta) or (meta.get('emails') or [''])[0]
+        rem = float(entry.get('cooldown_remaining_s') or 0.0)
+        accounts.append({
+            'profile_id': pid,
+            'label': str(meta.get('profile_folder') or pid[:8]),
+            'display_name': str(meta.get('display_name') or meta.get('profile_folder') or pid[:8]),
+            'email': email,
+            'state': ui_state,
+            'banned': bool(entry.get('banned', False)),
+            'turns_in_window': int(entry.get('turns_in_window', 0)),
+            'max_turns': int(entry.get('max_turns', snap['max_turns_per_account'])),
+            'cooldown_until': (now + rem) if rem > 0 else 0.0,
+            'cooldown_remaining_s': round(rem, 1),
+            'last_used': float(entry.get('last_used') or 0.0),
+            'fail_reason': str(entry.get('fail_reason') or ''),
+        })
+    return {
+        'configured_count': len(accounts),
+        'max_pool_size': account_router.DEFAULT_POOL_SIZE,
+        'max_turns_per_account': snap['max_turns_per_account'],
+        'rate_window_min': snap['rate_window_min'],
+        'summary': summary,
+        'accounts': accounts,
+    }
+
+
+@app.get('/api/accounts/gemini-web')
+async def get_gemini_web_accounts() -> dict[str, Any]:
+    """Return the persisted Gemini Web account router pool state."""
+    return await run_in_threadpool(_gemini_web_pool_payload)
+
+
+@app.post('/api/accounts/gemini-web/health-check')
+async def health_check_gemini_web_accounts() -> dict[str, Any]:
+    """Run headless Gemini health checks across configured pool profiles and return updated pool."""
+    from backend.app import account_router
+
+    def _run_checks() -> dict[str, Any]:
+        payload = _gemini_web_pool_payload()
+        mgr = chrome_profiles.manager()
+        pool = account_router.pool()
+        headless = mgr.resolve_headless(None)
+        for acct in payload['accounts']:
+            pid = acct['profile_id']
+            ok, reason = gemini_web._health_check_profile(mgr, pid, headless=headless)
+            if ok:
+                pool.release(pid)
+            else:
+                pool.mark_failed(pid, reason or 'challenge')
+        return _gemini_web_pool_payload()
+
+    return await run_in_threadpool(_run_checks)
+
+
 # --- Chrome profiles (reuse one already-signed-in Chrome profile) -------------
 # Scanning reads Chrome's metadata only (Local State, Preferences). No cookie,
 # password, Login Data or token file is opened, and nothing leaves this machine.

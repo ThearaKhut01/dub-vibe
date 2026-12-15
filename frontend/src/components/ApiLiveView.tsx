@@ -1,20 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity, AlertTriangle, CheckCircle2, CircleSlash, Cpu, Crown, Download,
-  Gift, Gauge, Loader2, Radio, Rocket, Timer, Wallet, Zap,
+  Activity, AlertTriangle, CheckCircle2, CircleSlash, Download,
+  Globe, KeyRound, Loader2, Radio, RefreshCw, ShieldAlert, Timer, Wallet, X, Zap,
 } from 'lucide-react';
 
 /**
- * Live activity: one hub and one node — the Chrome profile this tool drives
- * for Gemini web. API keys are not drawn here; they are checked from
- * Keys & endpoints.
+ * Online AI Providers -> Live tab.
  *
- * Data comes from two places only — `GET /api/api-live/snapshot` for the first
- * paint, then `api_event` frames on the existing /ws socket. No polling.
+ * Single primary view: node graph centered on DubVibe Router, tier filter pills
+ * above, unified status legend, right-side detail drawer (with expanded Gemini Web
+ * multi-account router pool), and an auto-expanding event log.
  *
- * Rendering is deliberately cheap: events are queued and applied once per
- * requestAnimationFrame, travelling dots are capped, and their motion is a single
- * CSS transform. `prefers-reduced-motion` drops the dots and keeps the colours.
+ * Data sources:
+ * - `GET /api/api-live/snapshot` (provider nodes, totals, recent log)
+ * - `GET /api/accounts/gemini-web` (real persisted account_router pool state)
+ * - `/ws` `api_event` frames (live routing animation, failover, active account highlight)
  */
 
 interface LiveNode {
@@ -32,13 +32,36 @@ interface LiveNode {
   tokens_total: number;
   last_latency_ms: number;
   last_error?: string;
-  // 9router-style quota tracker fields (local estimates, never billing).
   tier?: 'subscription' | 'cheap' | 'free' | string;
   quota_window?: number;
   quota_reset_in?: number;
   price_per_million?: number;
   cost_estimate?: number;
   accounts?: number;
+}
+
+interface PoolAccount {
+  profile_id: string;
+  label: string;
+  display_name: string;
+  email: string;
+  state: 'ready' | 'busy' | 'cooldown' | 'banned' | string;
+  banned: boolean;
+  turns_in_window: number;
+  max_turns: number;
+  cooldown_until: number; // epoch seconds
+  cooldown_remaining_s: number;
+  last_used: number; // epoch seconds
+  fail_reason: string;
+}
+
+interface GeminiPoolSnapshot {
+  configured_count: number;
+  max_pool_size: number;
+  max_turns_per_account: number;
+  rate_window_min: number;
+  summary: { ready: number; busy: number; cooldown: number; banned: number };
+  accounts: PoolAccount[];
 }
 
 interface ApiEvent {
@@ -90,8 +113,12 @@ interface Flight {
   color: string;
 }
 
+type NodeVisualState = 'ready' | 'busy' | 'cooldown' | 'banned' | 'unconfigured';
+type TierFilter = 'all' | 'subscription' | 'cheap' | 'free';
+
 const API_BASE = import.meta.env.DEV ? '' : 'http://127.0.0.1:8001';
 const MAX_FLIGHTS = 30;
+const nf = new Intl.NumberFormat('en-US');
 
 function wsUrl(): string {
   const base = import.meta.env.DEV
@@ -100,17 +127,9 @@ function wsUrl(): string {
   return `${base}/ws`;
 }
 
-const nf = new Intl.NumberFormat('en-US');
-
 function formatTokens(value: number): string {
   if (!value) return '0';
   return value >= 1000 ? `${(value / 1000).toFixed(value >= 10000 ? 0 : 1)}k` : String(value);
-}
-
-function ago(seconds: number): string {
-  if (seconds <= 0) return 'now';
-  if (seconds < 60) return `${seconds}s`;
-  return `${Math.round(seconds / 60)}m`;
 }
 
 function formatCost(value: number): string {
@@ -119,39 +138,113 @@ function formatCost(value: number): string {
   return `$${value.toFixed(2)}`;
 }
 
-function formatCountdown(seconds: number): string {
-  if (!seconds || seconds <= 0) return '—';
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const rest = seconds % 60;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m ${rest}s`;
-  return `${rest}s`;
+function formatMmSs(seconds: number): string {
+  if (!seconds || seconds <= 0) return '00:00';
+  const total = Math.ceil(seconds);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-const TIER_GROUPS = [
-  { id: 'subscription', label: 'Tier 1 · Subscription', short: 'Subscription', dot: 'bg-emerald-400', badge: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40' },
-  { id: 'cheap', label: 'Tier 2 · Cheap APIs', short: 'Cheap', dot: 'bg-sky-400', badge: 'bg-sky-500/15 text-sky-300 border-sky-400/40' },
-  { id: 'free', label: 'Tier 3 · Free', short: 'Free', dot: 'bg-orange-400', badge: 'bg-orange-500/15 text-orange-300 border-orange-400/40' },
-] as const;
+function formatRelative(epochSeconds: number, nowMs: number): string {
+  if (!epochSeconds || epochSeconds <= 0) return 'never';
+  const diff = Math.max(0, Math.floor(nowMs / 1000 - epochSeconds));
+  if (diff < 10) return 'just now';
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  return `${Math.floor(diff / 3600)}h ago`;
+}
+
+const STATUS_STYLE: Record<NodeVisualState, {
+  dot: string; pill: string; border: string; stroke: string; label: string;
+}> = {
+  ready: {
+    dot: 'bg-emerald-400',
+    pill: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200',
+    border: 'border-emerald-500/40 bg-slate-900/90',
+    stroke: 'rgba(52,211,153,0.45)',
+    label: 'Ready',
+  },
+  busy: {
+    dot: 'bg-sky-400',
+    pill: 'border-sky-500/40 bg-sky-500/15 text-sky-200',
+    border: 'border-sky-400/70 bg-sky-500/15',
+    stroke: 'rgba(56,189,248,0.85)',
+    label: 'Busy',
+  },
+  cooldown: {
+    dot: 'bg-amber-400',
+    pill: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
+    border: 'border-amber-400/60 bg-amber-500/10',
+    stroke: 'rgba(251,191,36,0.75)',
+    label: 'Cooldown',
+  },
+  banned: {
+    dot: 'bg-rose-400',
+    pill: 'border-rose-500/40 bg-rose-500/15 text-rose-200',
+    border: 'border-rose-400/60 bg-rose-500/10',
+    stroke: 'rgba(248,113,113,0.75)',
+    label: 'Banned / Error',
+  },
+  unconfigured: {
+    dot: 'bg-slate-600',
+    pill: 'border-slate-700 bg-slate-800/70 text-slate-400',
+    border: 'border-slate-700/80 bg-slate-900/60',
+    stroke: 'rgba(100,116,139,0.28)',
+    label: 'Unconfigured',
+  },
+};
+
+const TIER_FILTERS: Array<{ id: TierFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'subscription', label: 'Subscription' },
+  { id: 'cheap', label: 'Cheap' },
+  { id: 'free', label: 'Free' },
+];
+
+function displayTitle(node: LiveNode): string {
+  if (node.provider === 'chrome') {
+    const clean = node.label.startsWith('Chrome') ? node.label : `Chrome · ${node.label}`;
+    return `Gemini Web — ${clean}`;
+  }
+  if (node.provider === 'gemini') {
+    const model = node.model || 'gemini-2.5-flash';
+    return `Gemini API — ${model}`;
+  }
+  return node.model ? `${node.label} — ${node.model}` : node.label;
+}
+
+function shortSubtitle(node: LiveNode): string {
+  if (node.provider === 'chrome') return node.model || 'gemini.google.com';
+  return node.model || node.key_hint || node.provider;
+}
 
 export default function ApiLiveView() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [nodes, setNodes] = useState<LiveNode[]>([]);
+  const [pool, setPool] = useState<GeminiPoolSnapshot | null>(null);
   const [totals, setTotals] = useState({
     requests: 0, successes: 0, failures: 0, tokens_total: 0, cost_estimate: 0,
   });
   const [log, setLog] = useState<LogRow[]>([]);
   const [flights, setFlights] = useState<Flight[]>([]);
-  const [flashes, setFlashes] = useState<Record<string, { state: string; at: number }>>({});
+  const [activeNodes, setActiveNodes] = useState<Record<string, { state: string; at: number }>>({});
+  const [activeAccountId, setActiveAccountId] = useState<string>('');
+  const [failoverNote, setFailoverNote] = useState<string>('');
   const [ripples, setRipples] = useState<number[]>([]);
   const [floats, setFloats] = useState<Array<{ key: string; x: number; y: number; text: string }>>([]);
   const [live, setLive] = useState(false);
   const [cooldowns, setCooldowns] = useState<Record<string, number>>({});
+  const [tierFilter, setTierFilter] = useState<TierFilter>('all');
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [testBusy, setTestBusy] = useState(false);
   const [testNote, setTestNote] = useState<string>('');
-  const [size, setSize] = useState({ w: 760, h: 360 });
-  const [tick, setTick] = useState(0);
+  const [size, setSize] = useState({ w: 680, h: 360 });
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const boxRef = useRef<HTMLDivElement | null>(null);
   const queueRef = useRef<ApiEvent[]>([]);
@@ -169,9 +262,9 @@ export default function ApiLiveView() {
     return () => query.removeEventListener('change', onChange);
   }, []);
 
-  // Cooldown countdowns only need a slow tick.
+  // Live 1-second tick for cooldown countdowns and relative timestamps.
   useEffect(() => {
-    const timer = window.setInterval(() => setTick((value) => value + 1), 1000);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -180,48 +273,135 @@ export default function ApiLiveView() {
     if (!element) return undefined;
     const observer = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
-      if (rect) setSize({ w: rect.width, h: rect.height });
+      if (rect && rect.width > 0 && rect.height > 0) {
+        setSize({ w: rect.width, h: rect.height });
+      }
     });
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
 
+  const loadPool = useCallback(async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/accounts/gemini-web`);
+      if (!response.ok) return;
+      const data = (await response.json()) as GeminiPoolSnapshot;
+      setPool(data);
+    } catch {
+      // Pool endpoint unavailable while backend reloads; retry on next event/load.
+    }
+  }, []);
+
+  const loadSnapshot = useCallback(async () => {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const response = await fetch(`${API_BASE}/api/api-live/snapshot`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = (await response.json()) as Snapshot;
+        setSnapshot(data);
+        setNodes(data.nodes.map((node) => ({ ...node })));
+        setTotals({ ...data.totals, cost_estimate: data.totals.cost_estimate ?? 0 });
+        setLog(data.recent ?? []);
+        const until: Record<string, number> = {};
+        for (const node of data.nodes) {
+          if (node.state === 'cooling' && node.cooldown_remaining) {
+            until[node.id] = Date.now() + node.cooldown_remaining * 1000;
+          }
+        }
+        setCooldowns(until);
+        // Auto-select the Gemini Web Chrome node on first load so the pool drawer is immediately visible.
+        setSelectedNodeId((prev) => {
+          if (prev && data.nodes.some((n) => n.id === prev)) return prev;
+          const chromeNode = data.nodes.find((n) => n.provider === 'chrome');
+          return chromeNode?.id ?? data.nodes[0]?.id ?? null;
+        });
+        void loadPool();
+        return;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      }
+    }
+  }, [loadPool]);
+
+  useEffect(() => {
+    void loadSnapshot();
+  }, [loadSnapshot]);
+
+  const visibleNodes = useMemo(() => {
+    if (tierFilter === 'all') return nodes;
+    return nodes.filter((node) => (node.tier ?? 'cheap') === tierFilter);
+  }, [nodes, tierFilter]);
+
+  // Tightened radial geometry around DubVibe Router: compact, readable, zero wasted void.
   const geometry = useMemo(() => {
     const cx = size.w / 2;
     const cy = size.h / 2;
-    const count = nodes.length;
-    // Keep whole node cards inside the panel at every width, including phones.
-    const cardWidth = size.w < 480 ? 120 : 152;
-    const rx = Math.max(56, Math.min(size.w * 0.32, (size.w - cardWidth - 24) / 2, 320));
-    const ry = Math.max(62, Math.min(size.h * 0.34, 150));
-    const points = nodes.map((_, index) => {
+    const count = visibleNodes.length;
+    const nodeW = size.w < 520 ? 156 : 192;
+    const rx = Math.max(96, Math.min(size.w * 0.34, (size.w - nodeW - 24) / 2, 260));
+    const ry = Math.max(76, Math.min(size.h * 0.34, 138));
+    const points = visibleNodes.map((_, index) => {
       const angle = -Math.PI / 2 + (index * 2 * Math.PI) / Math.max(count, 1);
       return { x: cx + Math.cos(angle) * rx, y: cy + Math.sin(angle) * ry };
     });
     return { cx, cy, points };
-  }, [nodes, size.w, size.h]);
+  }, [visibleNodes, size.w, size.h]);
 
-  const nodeIndex = useMemo(() => {
+  const visibleIndex = useMemo(() => {
     const map = new Map<string, number>();
-    nodes.forEach((node, index) => map.set(node.id, index));
+    visibleNodes.forEach((node, index) => map.set(node.id, index));
     return map;
-  }, [nodes]);
+  }, [visibleNodes]);
+
+  const chromeGraphNode = useMemo(
+    () => nodes.find((node) => node.provider === 'chrome') ?? null,
+    [nodes],
+  );
+
+  const resolveVisualState = useCallback((node: LiveNode): NodeVisualState => {
+    const cooling = (cooldowns[node.id] ?? 0) > nowMs;
+    const flash = activeNodes[node.id];
+    const recentFlash = flash && (nowMs - flash.at < 4500 || flash.state === 'busy');
+
+    if (recentFlash && flash.state === 'busy') return 'busy';
+    if (node.provider === 'chrome' && pool && pool.configured_count > 0) {
+      const hasBusy = pool.accounts.some((a) => a.state === 'busy' || a.profile_id === activeAccountId);
+      if (hasBusy) return 'busy';
+      const hasReady = pool.accounts.some((a) => a.state === 'ready' && a.cooldown_until * 1000 <= nowMs);
+      if (hasReady) return 'ready';
+      const hasCooling = pool.accounts.some((a) => a.state === 'cooldown' && a.cooldown_until * 1000 > nowMs);
+      if (hasCooling) return 'cooldown';
+      if (pool.accounts.some((a) => a.banned || a.state === 'banned')) return 'banned';
+    }
+    if (!node.enabled) return 'unconfigured';
+    if (cooling || node.state === 'cooling' || node.state === 'cooldown') return 'cooldown';
+    if (node.state === 'failed' || node.state === 'fail' || node.state === 'banned') return 'banned';
+    return 'ready';
+  }, [activeAccountId, activeNodes, cooldowns, nowMs, pool]);
 
   const applyEvents = useCallback((events: ApiEvent[]) => {
     if (!events.length) return;
     const newFlights: Flight[] = [];
     const newFloats: Array<{ key: string; x: number; y: number; text: string }> = [];
     const now = Date.now();
+    let shouldRefreshPool = false;
 
     setNodes((current) => {
       if (!current.length) return current;
       const next = current.map((node) => ({ ...node }));
       const byId = new Map(next.map((node) => [node.id, node]));
+      const chromeFallback = next.find((n) => n.provider === 'chrome');
       for (const event of events) {
         if (event.phase === 'cache_hit') continue;
-        const node = byId.get(event.node_id);
+        const targetId = byId.has(event.node_id)
+          ? event.node_id
+          : (event.provider === 'chrome' && chromeFallback ? chromeFallback.id : event.node_id);
+        const node = byId.get(targetId);
         if (!node) continue;
-        if (event.phase === 'success') {
+        if (event.phase === 'start') {
+          node.requests += 1;
+          node.state = 'busy';
+        } else if (event.phase === 'success') {
           node.successes += 1;
           node.tokens_total += event.prompt_tokens + event.output_tokens + event.thoughts_tokens;
           node.cost_estimate = Number(
@@ -230,20 +410,18 @@ export default function ApiLiveView() {
           node.last_latency_ms = event.latency_ms;
           node.state = 'ready';
           if (event.model) node.model = event.model;
-          setCooldowns((value) => {
-            if (!(event.node_id in value)) return value;
-            const next = { ...value };
-            delete next[event.node_id];
-            return next;
+          setCooldowns((prev) => {
+            if (!(targetId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[targetId];
+            return copy;
           });
-        }
-        if (event.phase === 'start') node.requests += 1;
-        if (event.phase === 'fail' || event.phase === 'retry') {
+        } else if (event.phase === 'fail' || event.phase === 'retry') {
           node.failures += 1;
           node.last_latency_ms = event.latency_ms;
           node.state = event.http_status === 429 ? 'cooling' : 'failed';
           if (event.http_status === 429) {
-            setCooldowns((value) => ({ ...value, [event.node_id]: now + 60_000 }));
+            setCooldowns((prev) => ({ ...prev, [targetId]: now + 60_000 }));
           }
         }
       }
@@ -268,12 +446,17 @@ export default function ApiLiveView() {
       return next;
     });
 
-    setFlashes((current) => {
+    setActiveNodes((current) => {
       const next = { ...current };
       for (const event of events) {
         if (event.phase === 'cache_hit' || !event.node_id) continue;
-        next[event.node_id] = {
-          state: event.phase === 'success' ? 'success' : event.phase === 'start' ? 'sending' : event.phase,
+        const graphId = visibleIndex.has(event.node_id)
+          ? event.node_id
+          : (event.provider === 'chrome' && chromeGraphNode ? chromeGraphNode.id : event.node_id);
+        next[graphId] = {
+          state: event.phase === 'start' ? 'busy'
+            : event.phase === 'success' ? 'ready'
+              : event.phase === 'retry' ? 'cooldown' : 'banned',
           at: now,
         };
       }
@@ -281,11 +464,27 @@ export default function ApiLiveView() {
     });
 
     for (const event of events) {
+      if (event.provider === 'chrome' && event.node_id.startsWith('chrome:')) {
+        const pid = event.node_id.slice('chrome:'.length);
+        shouldRefreshPool = true;
+        if (event.error_short === 'account_switch') {
+          setFailoverNote(`Failover -> switched to account ${pid.slice(0, 8)}`);
+          setActiveAccountId(pid);
+        } else if (event.phase === 'start') {
+          setActiveAccountId(pid);
+        } else if (event.phase === 'success' || event.phase === 'fail') {
+          setActiveAccountId((curr) => (curr === pid ? '' : curr));
+        }
+      }
+
       if (event.phase === 'cache_hit') {
         setRipples((value) => [...value.slice(-4), now]);
         continue;
       }
-      const index = nodeIndex.get(event.node_id);
+      const targetId = visibleIndex.has(event.node_id)
+        ? event.node_id
+        : (event.provider === 'chrome' && chromeGraphNode ? chromeGraphNode.id : event.node_id);
+      const index = visibleIndex.get(targetId);
       if (index === undefined) continue;
       const point = geometry.points[index];
       if (!point) continue;
@@ -307,7 +506,7 @@ export default function ApiLiveView() {
         if (tokens) {
           newFloats.push({
             key: `${event.request_id}-tok`,
-            x: point.x, y: point.y - 26,
+            x: point.x, y: point.y - 28,
             text: `+${nf.format(tokens)} tok`,
           });
         }
@@ -316,10 +515,12 @@ export default function ApiLiveView() {
 
     if (newFlights.length) setFlights((value) => [...value, ...newFlights].slice(-MAX_FLIGHTS));
     if (newFloats.length) setFloats((value) => [...value, ...newFloats].slice(-8));
+    if (shouldRefreshPool) void loadPool();
 
     setLog((current) => {
       const rows = events
-        .filter((event) => event.phase !== 'start' && event.phase !== 'cache_hit')
+        .filter((event) => event.phase !== 'cache_hit')
+        .filter((event) => event.phase !== 'start' || event.provider === 'chrome')
         .map<LogRow>((event) => ({
           at: now,
           node_id: event.node_id,
@@ -328,13 +529,15 @@ export default function ApiLiveView() {
           lines: event.lines,
           latency_ms: event.latency_ms,
           tokens: event.prompt_tokens + event.output_tokens + event.thoughts_tokens,
-          status: event.phase,
-          error_short: event.error_short,
+          status: event.error_short === 'account_switch'
+            ? 'failover'
+            : event.phase === 'start' ? 'routed' : event.phase,
+          error_short: event.error_short === 'account_switch' ? 'switched account' : event.error_short,
           http_status: event.http_status,
         }));
       return [...rows.reverse(), ...current].slice(0, 50);
     });
-  }, [geometry, nodeIndex, nodes]);
+  }, [chromeGraphNode, geometry, loadPool, nodes, visibleIndex]);
 
   const drain = useCallback(() => {
     frameRef.current = null;
@@ -351,38 +554,6 @@ export default function ApiLiveView() {
     }
   }, [drain]);
 
-  const loadSnapshot = useCallback(async () => {
-    // A dev backend that is still starting (or reloading) answers 500 for a
-    // moment; retry instead of leaving the tab empty.
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      try {
-        const response = await fetch(`${API_BASE}/api/api-live/snapshot`);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = (await response.json()) as Snapshot;
-        setSnapshot(data);
-        setNodes(data.nodes.map((node) => ({ ...node })));
-        setTotals({ ...data.totals, cost_estimate: data.totals.cost_estimate ?? 0 });
-        setLog(data.recent ?? []);
-        const until: Record<string, number> = {};
-        for (const node of data.nodes) {
-          if (node.state === 'cooling' && node.cooldown_remaining) {
-            until[node.id] = Date.now() + node.cooldown_remaining * 1000;
-          }
-        }
-        setCooldowns(until);
-        return;
-      } catch {
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadSnapshot();
-  }, [loadSnapshot]);
-
-  // The socket must connect once: a changing dependency here (geometry) would
-  // tear it down and reopen it on every node move, resetting the counters.
   const enqueueRef = useRef(enqueue);
   useEffect(() => {
     enqueueRef.current = enqueue;
@@ -390,7 +561,6 @@ export default function ApiLiveView() {
 
   useEffect(() => {
     let closed = false;
-
     const connect = () => {
       if (closed) return;
       let socket: WebSocket;
@@ -410,7 +580,7 @@ export default function ApiLiveView() {
           const data = JSON.parse(String(message.data)) as ApiEvent | { type?: string };
           if (data && (data as ApiEvent).type === 'api_event') enqueueRef.current(data as ApiEvent);
         } catch {
-          // Progress frames from the workflow socket are ignored on purpose.
+          // Ignore non-API progress frames.
         }
       };
       socket.onclose = () => {
@@ -419,7 +589,6 @@ export default function ApiLiveView() {
       };
       socket.onerror = () => socket.close();
     };
-
     connect();
     return () => {
       closed = true;
@@ -428,7 +597,7 @@ export default function ApiLiveView() {
     };
   }, [loadSnapshot]);
 
-  const test = async () => {
+  const testPrompt = async () => {
     setTestBusy(true);
     setTestNote('');
     try {
@@ -444,6 +613,7 @@ export default function ApiLiveView() {
           ? `Gemini answered: “${String(body.reply || '').slice(0, 120)}”`
           : `${body.detail || 'Gemini did not answer'}`,
       );
+      void loadPool();
     } catch (error) {
       setTestNote(error instanceof Error ? error.message : 'Test failed');
     } finally {
@@ -451,41 +621,39 @@ export default function ApiLiveView() {
     }
   };
 
-  // 9router's dashboard has a "Test All" per provider group. Reuse the app's
-  // existing, already-safe test endpoints instead of inventing a new one.
-  const testAll = async (tier?: string) => {
-    const targets = tier ? nodes.filter((node) => (node.tier ?? 'cheap') === tier) : nodes;
-    if (!targets.length) return;
+  const testAll = async () => {
+    if (!visibleNodes.length) return;
     setTestBusy(true);
     setTestNote('');
     const results: string[] = [];
-    for (const node of targets) {
+    for (const node of visibleNodes) {
       try {
         if (node.provider === 'chrome') {
-          const response = await fetch(`${API_BASE}/api/api-live/test`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prompt: 'Reply with the single word OK.' }),
-          });
-          const body = await response.json().catch(() => ({}));
-          results.push(`${node.label}: ${response.ok && body.ok ? 'OK' : (body.detail || body.status || `HTTP ${response.status}`)}`);
-        } else {
+          const response = await fetch(`${API_BASE}/api/accounts/gemini-web/health-check`, { method: 'POST' });
+          const body = (await response.json().catch(() => ({}))) as Partial<GeminiPoolSnapshot> & { detail?: string };
+          if (response.ok && body.summary) {
+            setPool(body as GeminiPoolSnapshot);
+            results.push(`Gemini Web pool: ${body.summary.ready} ready, ${body.summary.cooldown} cooldown, ${body.summary.banned} banned`);
+          } else {
+            results.push(`Gemini Web: ${body.detail || `HTTP ${response.status}`}`);
+          }
+        } else if (node.enabled) {
           const response = await fetch(
             `${API_BASE}/api/providers/${encodeURIComponent(node.provider)}/test`,
             { method: 'POST' },
           );
           const body = await response.json().catch(() => ({}));
-          results.push(`${node.label}: ${response.ok ? 'connected' : (body.detail || `HTTP ${response.status}`)}`);
+          results.push(`${displayTitle(node)}: ${response.ok ? 'ready' : (body.detail || `HTTP ${response.status}`)}`);
         }
       } catch (error) {
-        results.push(`${node.label}: ${error instanceof Error ? error.message : 'failed'}`);
+        results.push(`${displayTitle(node)}: ${error instanceof Error ? error.message : 'failed'}`);
       }
     }
     setTestNote(results.join(' · ').slice(0, 400));
     setTestBusy(false);
+    void loadSnapshot();
   };
 
-  // 9router also exposes request logs for export/analysis.
   const exportLog = () => {
     const blob = new Blob([JSON.stringify(log, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -501,53 +669,91 @@ export default function ApiLiveView() {
     [nodes],
   );
 
-  const now = Date.now();
-  const coolingCount = nodes.filter((node) => (cooldowns[node.id] ?? 0) > now).length;
-  const failed = nodes.some((node) => node.state === 'failed' && (cooldowns[node.id] ?? 0) <= now);
-  const badge = failed ? 'Attention' : coolingCount ? `${coolingCount} cooling` : nodes.length ? 'All ready' : 'No nodes';
-  const badgeTone = failed ? 'text-rose-300 border-rose-500/40 bg-rose-500/10'
-    : coolingCount ? 'text-amber-300 border-amber-500/40 bg-amber-500/10'
-      : 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10';
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === selectedNodeId) ?? null,
+    [nodes, selectedNodeId],
+  );
+
+  // Live summary across all nodes for the top badge.
+  const visualStates = nodes.map((n) => resolveVisualState(n));
+  const hasBusy = visualStates.includes('busy');
+  const hasBanned = visualStates.includes('banned');
+  const coolingCount = visualStates.filter((s) => s === 'cooldown').length;
+  const badge = hasBusy ? 'Routing'
+    : hasBanned ? 'Attention'
+      : coolingCount ? `${coolingCount} cooldown`
+        : nodes.length ? 'All ready' : 'No nodes';
+  const badgeTone = hasBusy ? STATUS_STYLE.busy.pill
+    : hasBanned ? STATUS_STYLE.banned.pill
+      : coolingCount ? STATUS_STYLE.cooldown.pill
+        : STATUS_STYLE.ready.pill;
+
+  // Live pool summary recalculated against current second.
+  const livePoolCounts = useMemo(() => {
+    if (!pool) return { ready: 0, busy: 0, cooldown: 0, banned: 0 };
+    const counts = { ready: 0, busy: 0, cooldown: 0, banned: 0 };
+    for (const acct of pool.accounts) {
+      const rem = acct.cooldown_until > 0 ? Math.max(0, acct.cooldown_until - nowMs / 1000) : 0;
+      if (acct.profile_id === activeAccountId || acct.state === 'busy') counts.busy += 1;
+      else if ((acct.banned || acct.state === 'banned') && rem > 0) counts.banned += 1;
+      else if (acct.state === 'cooldown' && rem > 0) counts.cooldown += 1;
+      else counts.ready += 1;
+    }
+    return counts;
+  }, [activeAccountId, nowMs, pool]);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       <style>{`
         @keyframes api-fly { 0% { transform: translate(0,0) scale(.4); opacity: 0 } 18% { opacity: 1 } 100% { transform: translate(var(--dx), var(--dy)) scale(1); opacity: 0 } }
-        @keyframes api-pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(56,189,248,.5) } 50% { box-shadow: 0 0 0 9px rgba(56,189,248,0) } }
-        @keyframes api-shake { 0%,100% { transform: translateX(0) } 25% { transform: translateX(-4px) } 50% { transform: translateX(4px) } 75% { transform: translateX(-2px) } }
-        @keyframes api-ripple { 0% { transform: scale(.9); opacity: .5 } 100% { transform: scale(1.6); opacity: 0 } }
+        @keyframes api-pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(56,189,248,.55) } 50% { box-shadow: 0 0 0 8px rgba(56,189,248,0) } }
+        @keyframes api-dash { to { stroke-dashoffset: -20 } }
+        @keyframes api-ripple { 0% { transform: scale(.9); opacity: .55 } 100% { transform: scale(1.55); opacity: 0 } }
         @keyframes api-float { 0% { transform: translate(-50%,0); opacity: 1 } 100% { transform: translate(-50%,-26px); opacity: 0 } }
         .api-fly { animation: api-fly 560ms ease-out forwards }
         .api-ripple { animation: api-ripple 700ms ease-out forwards }
         .api-float { animation: api-float 900ms ease-out forwards }
-        .api-sending { animation: api-pulse 1.2s ease-in-out infinite }
-        .api-shake { animation: api-shake 380ms ease-in-out }
+        .api-busy { animation: api-pulse 1.2s ease-in-out infinite }
+        .api-edge-active { animation: api-dash 0.7s linear infinite }
         @media (prefers-reduced-motion: reduce) {
-          .api-fly, .api-ripple, .api-float, .api-sending, .api-shake { animation: none !important }
+          .api-fly, .api-ripple, .api-float, .api-busy, .api-edge-active { animation: none !important }
         }
       `}</style>
 
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-orange-500/15 text-orange-300">
-              <Radio size={14} className={live ? '' : 'opacity-50'} />
-            </span>
-            <div className="min-w-0">
-              <p className="text-[13px] font-medium text-slate-100">Live activity</p>
-              <p className="truncate text-[11px] text-slate-500">
-                {live ? 'Live over WebSocket' : 'Disconnected — retrying'} · {Math.round(snapshot?.req_per_min ?? 0)} req/min
-              </p>
-            </div>
+      {/* Top bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-orange-500/15 text-orange-300">
+            <Radio size={14} className={live ? '' : 'opacity-50'} />
+          </span>
+          <div className="min-w-0">
+            <p className="text-[13px] font-medium text-slate-100">Live activity</p>
+            <p className="text-[11px] text-slate-400">
+              {live ? 'Live over WebSocket' : 'Disconnected — retrying'} · {Math.round(snapshot?.req_per_min ?? 0)} req/min
+            </p>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-slate-900/80 px-2.5 py-1 text-[11px] text-slate-300">
+            <Wallet size={11} className="text-orange-300" /> {formatCost(costEstimate)} est.
+          </span>
           <button
-            onClick={() => void test()}
+            type="button"
+            onClick={() => void testAll()}
+            disabled={testBusy || !nodes.length}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-orange-500/35 bg-orange-500/10 px-2.5 py-1.5 text-[11px] font-medium text-orange-200 transition hover:bg-orange-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {testBusy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+            Test all
+          </button>
+          <button
+            type="button"
+            onClick={() => void testPrompt()}
             disabled={testBusy || !nodes.length}
             className="inline-flex items-center gap-1.5 rounded-lg border border-orange-500/40 bg-orange-500 px-3 py-1.5 text-[11px] font-medium text-slate-950 transition hover:bg-orange-400 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            {testBusy ? <Loader2 size={13} className="animate-spin" /> : <Zap size={13} />}
+            {testBusy ? <Loader2 size={12} className="animate-spin" /> : <Zap size={12} />}
             {testBusy ? 'Sending…' : 'Test prompt'}
           </button>
           <span className={`rounded-full border px-2.5 py-1 text-[10px] font-medium ${badgeTone}`}>{badge}</span>
@@ -555,290 +761,377 @@ export default function ApiLiveView() {
       </div>
 
       {testNote && (
-        <p className="rounded-lg border border-orange-500/30 bg-orange-500/10 px-3 py-2 text-[11px] text-orange-100">{testNote}</p>
+        <p className="rounded-lg border border-orange-500/30 bg-orange-500/10 px-3 py-2 text-[11px] text-orange-100">
+          {testNote}
+        </p>
+      )}
+      {failoverNote && (
+        <p className="flex items-center justify-between rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+          <span className="inline-flex items-center gap-1.5"><ShieldAlert size={12} /> {failoverNote}</span>
+          <button type="button" onClick={() => setFailoverNote('')} className="text-amber-300/70 hover:text-amber-100">
+            <X size={12} />
+          </button>
+        </p>
       )}
 
-      {/* 9router's Live page tracks quota, reset windows and cost per provider. */}
-      <div className="rounded-xl border border-white/10 bg-slate-950/60">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 px-3 py-2">
-          <div className="flex items-center gap-2">
-            <span className="flex h-6 w-6 items-center justify-center rounded-md bg-orange-500/15 text-orange-300">
-              <Gauge size={12} />
-            </span>
-            <div className="min-w-0">
-              <p className="text-[11px] font-medium text-slate-200">Provider quota</p>
-              <p className="text-[10px] text-slate-500">Live tokens · reset countdown · estimated cost per provider</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1 text-[10px] text-slate-500">
-              <Wallet size={10} /> {formatCost(costEstimate)} est.
-            </span>
-            <button
-              type="button"
-              onClick={() => void testAll()}
-              disabled={testBusy || !nodes.length}
-              className="inline-flex items-center gap-1 rounded-lg border border-orange-500/30 bg-orange-500/10 px-2.5 py-1 text-[10px] font-medium text-orange-200 transition hover:bg-orange-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {testBusy ? <Loader2 size={10} className="animate-spin" /> : <Zap size={10} />}
-              Test all
-            </button>
-          </div>
-        </div>
-
-        <div className="space-y-3 p-3">
-          {TIER_GROUPS.map((group) => {
-            const groupNodes = nodes.filter((node) => (node.tier ?? 'cheap') === group.id);
-            if (!groupNodes.length) return null;
+      {/* Tier filter pills + unified status legend */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {TIER_FILTERS.map((tier) => {
+            const count = tier.id === 'all'
+              ? nodes.length
+              : nodes.filter((n) => (n.tier ?? 'cheap') === tier.id).length;
+            const active = tierFilter === tier.id;
             return (
-              <div key={group.id}>
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-[0.12em] text-slate-500">
-                    <span className={`h-1.5 w-1.5 rounded-full ${group.dot}`} />
-                    {group.label}
-                    <span className="text-slate-600">{groupNodes.length}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void testAll(group.id)}
-                    disabled={testBusy}
-                    className="text-[10px] text-slate-500 transition hover:text-orange-300 disabled:opacity-40"
-                  >
-                    Test all
-                  </button>
-                </div>
-                <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-                  {groupNodes.map((node) => {
-                    const cooling = (cooldowns[node.id] ?? 0) > now;
-                    const state = cooling ? 'cooling' : !node.enabled ? 'disabled' : flashes[node.id]?.state ?? node.state;
-                    const dot = state === 'failed' || state === 'fail' ? 'bg-rose-400'
-                      : state === 'retry' || cooling ? 'bg-amber-400'
-                        : state === 'disabled' ? 'bg-slate-600' : 'bg-emerald-400';
-                    const rate = node.requests ? Math.round((node.successes / node.requests) * 100) : 0;
-                    return (
-                      <div key={node.id} className="rounded-lg border border-white/10 bg-slate-900/70 p-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-slate-800 text-slate-300">
-                              <Cpu size={10} />
-                            </span>
-                            <p className="truncate text-[11px] font-medium text-slate-200">{node.label}</p>
-                          </div>
-                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
-                        </div>
-                        <p className="mt-1 truncate text-[10px] text-slate-500">{node.model || node.provider}</p>
-                        <div className="mt-2 grid grid-cols-3 gap-2 border-t border-white/5 pt-2 text-[10px]">
-                          <div>
-                            <p className="text-slate-600">Tokens</p>
-                            <p className="text-slate-300">{formatTokens(node.tokens_total)}</p>
-                          </div>
-                          <div>
-                            <p className="text-slate-600">Requests</p>
-                            <p className="text-slate-300">{node.requests}</p>
-                          </div>
-                          <div>
-                            <p className="text-slate-600">Est. cost</p>
-                            <p className="text-slate-300">{formatCost(node.cost_estimate ?? 0)}</p>
-                          </div>
-                        </div>
-                        <div className="mt-2 flex items-center justify-between text-[9px] text-slate-500">
-                          <span className="inline-flex items-center gap-1">
-                            <Timer size={9} /> reset {formatCountdown(node.quota_reset_in ?? 0)}
-                          </span>
-                          <span>{node.accounts ?? 1} account</span>
-                        </div>
-                        <div className="mt-1 h-1 overflow-hidden rounded-full bg-white/5" title={`${rate}% success`}>
-                          <div className="h-full rounded-full bg-emerald-400/70" style={{ width: `${rate}%` }} />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+              <button
+                key={tier.id}
+                type="button"
+                onClick={() => setTierFilter(tier.id)}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                  active
+                    ? 'border-orange-400/60 bg-orange-500/20 text-orange-100'
+                    : 'border-white/10 bg-slate-900/70 text-slate-300 hover:border-white/20 hover:text-slate-100'
+                }`}
+              >
+                <span>{tier.label}</span>
+                <span className="text-[10px] text-slate-400">{count}</span>
+              </button>
             );
           })}
-          {!nodes.length && (
-            <p className="py-3 text-center text-[11px] text-slate-600">
-              No provider configured yet — add a key in Keys & endpoints or select a Chrome profile.
+        </div>
+
+        {/* Unified status legend — never truncated */}
+        <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-300">
+          {(['ready', 'busy', 'cooldown', 'banned', 'unconfigured'] as NodeVisualState[]).map((st) => (
+            <span key={st} className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <span className={`h-2 w-2 rounded-full ${STATUS_STYLE[st].dot}`} />
+              {STATUS_STYLE[st].label}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      {/* Primary single view: Node Graph + Right-Side Detail Drawer */}
+      <div className={`grid gap-3 ${selectedNode ? 'lg:grid-cols-[minmax(0,1fr)_340px]' : 'grid-cols-1'}`}>
+        <div
+          ref={boxRef}
+          className="relative h-[340px] overflow-hidden rounded-xl border border-white/10 bg-slate-950/75 sm:h-[380px]"
+        >
+          <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden>
+            {geometry.points.map((point, index) => {
+              const node = visibleNodes[index];
+              if (!node) return null;
+              const vState = resolveVisualState(node);
+              const isSelected = node.id === selectedNodeId;
+              const isBusy = vState === 'busy';
+              return (
+                <line
+                  key={node.id}
+                  x1={geometry.cx} y1={geometry.cy} x2={point.x} y2={point.y}
+                  stroke={isBusy ? STATUS_STYLE.busy.stroke : isSelected ? 'rgba(251,146,60,0.65)' : STATUS_STYLE[vState].stroke}
+                  strokeWidth={isBusy ? 2.2 : isSelected ? 1.8 : 1.1}
+                  strokeDasharray={isBusy ? '6 4' : '4 6'}
+                  className={isBusy ? 'api-edge-active' : ''}
+                />
+              );
+            })}
+          </svg>
+
+          {/* Center DubVibe Router node */}
+          <div
+            className="absolute z-10 flex w-[144px] flex-col items-center justify-center rounded-xl border border-orange-500/50 bg-slate-900/95 px-3 py-2.5 text-center shadow-lg shadow-orange-950/30"
+            style={{ left: geometry.cx, top: geometry.cy, transform: 'translate(-50%,-50%)' }}
+          >
+            <span className="flex h-6 w-6 items-center justify-center rounded-md bg-orange-500/20 text-orange-300">
+              <Activity size={13} />
+            </span>
+            <p className="mt-1 text-[11px] font-semibold text-slate-100">DubVibe Router</p>
+            <p className="text-[10px] text-slate-300">{visibleNodes.length} nodes · {totals.requests} req</p>
+            <p className="text-[10px] text-slate-400">{formatTokens(totals.tokens_total)} tok · {formatCost(costEstimate)}</p>
+            {ripples.map((at) => (
+              <span
+                key={at}
+                className="api-ripple pointer-events-none absolute inset-0 rounded-xl border border-orange-400/70"
+                onAnimationEnd={() => setRipples((value) => value.filter((item) => item !== at))}
+              />
+            ))}
+          </div>
+
+          {/* Animated packet flights only during active requests */}
+          {flights.map((flight) => (
+            <span
+              key={flight.key}
+              className="api-fly pointer-events-none absolute z-20 h-2 w-2 rounded-full"
+              style={{
+                left: flight.x, top: flight.y, background: flight.color,
+                boxShadow: `0 0 10px ${flight.color}`,
+                ['--dx' as string]: `${flight.dx}px`,
+                ['--dy' as string]: `${flight.dy}px`,
+              } as React.CSSProperties}
+              onAnimationEnd={() => setFlights((value) => value.filter((item) => item.key !== flight.key))}
+            />
+          ))}
+
+          {floats.map((float) => (
+            <span
+              key={float.key}
+              className="api-float pointer-events-none absolute z-20 whitespace-nowrap text-[10px] font-semibold text-emerald-300"
+              style={{ left: float.x, top: float.y }}
+              onAnimationEnd={() => setFloats((value) => value.filter((item) => item.key !== float.key))}
+            >
+              {float.text}
+            </span>
+          ))}
+
+          {/* Provider nodes */}
+          {visibleNodes.map((node, index) => {
+            const point = geometry.points[index];
+            if (!point) return null;
+            const vState = resolveVisualState(node);
+            const style = STATUS_STYLE[vState];
+            const isSelected = node.id === selectedNodeId;
+            const isWeb = node.provider === 'chrome';
+            const nodeCoolSec = cooldowns[node.id] ? Math.max(0, (cooldowns[node.id] - nowMs) / 1000) : 0;
+
+            return (
+              <button
+                key={node.id}
+                type="button"
+                onClick={() => setSelectedNodeId(node.id)}
+                className={`absolute w-[156px] rounded-xl border px-2.5 py-2 text-left transition sm:w-[192px] ${style.border} ${
+                  vState === 'busy' ? 'api-busy' : ''
+                } ${isSelected ? 'ring-2 ring-orange-400/70' : 'hover:border-white/30'}`}
+                style={{ left: point.x, top: point.y, transform: 'translate(-50%,-50%)' }}
+                title={node.last_error || displayTitle(node)}
+              >
+                <div className="flex items-start justify-between gap-1.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${
+                        isWeb ? 'bg-orange-500/20 text-orange-200' : 'bg-sky-500/20 text-sky-200'
+                      }`}>
+                        {isWeb ? <Globe size={9} /> : <KeyRound size={9} />}
+                        {isWeb ? 'Web' : 'API'}
+                      </span>
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`} />
+                    </div>
+                    <p className="mt-1 text-[11px] font-medium leading-snug text-slate-100">
+                      {displayTitle(node)}
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-1.5 flex items-center justify-between border-t border-white/10 pt-1 text-[10px] text-slate-300">
+                  <span className="truncate text-slate-400">{shortSubtitle(node)}</span>
+                  <span className="shrink-0 font-medium">{node.requests} req</span>
+                </div>
+                {isWeb && pool && (
+                  <p className="mt-0.5 text-[10px] text-slate-300">
+                    Pool: {pool.configured_count}/{pool.max_pool_size} · {livePoolCounts.ready} ready
+                  </p>
+                )}
+                {nodeCoolSec > 0 && (
+                  <p className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-amber-300">
+                    <Timer size={10} /> {formatMmSs(nodeCoolSec)}
+                  </p>
+                )}
+              </button>
+            );
+          })}
+
+          {!visibleNodes.length && (
+            <p className="absolute inset-0 flex items-center justify-center px-6 text-center text-xs text-slate-400">
+              No providers match this tier filter.
             </p>
           )}
         </div>
-        <p className="border-t border-white/5 px-3 py-2 text-[9px] leading-4 text-slate-600">
-          Estimates are for comparison only, never billing. Reset countdowns are local rolling windows,
-          not provider-reported quota.
-        </p>
-      </div>
 
-      <div
-        ref={boxRef}
-        className="relative h-[300px] overflow-hidden rounded-xl border border-white/10 bg-slate-950/60 sm:h-[360px]"
-      >
-        <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden>
-          {geometry.points.map((point, index) => (
-            <line
-              key={nodes[index]?.id ?? index}
-              x1={geometry.cx} y1={geometry.cy} x2={point.x} y2={point.y}
-              stroke="rgba(148,163,184,0.28)" strokeWidth={1}
-              strokeDasharray="4 6"
-            />
-          ))}
-        </svg>
+        {/* Right-side Detail Drawer */}
+        {selectedNode && (() => {
+          const vState = resolveVisualState(selectedNode);
+          const style = STATUS_STYLE[vState];
+          const isWeb = selectedNode.provider === 'chrome';
+          const nodeCoolSec = cooldowns[selectedNode.id]
+            ? Math.max(0, (cooldowns[selectedNode.id] - nowMs) / 1000)
+            : (selectedNode.quota_reset_in ?? 0);
 
-        {/* 9router architecture style: tier badges beside the routing topology. */}
-        <div className="pointer-events-none absolute right-2 top-1/2 z-10 hidden -translate-y-1/2 flex-col gap-2 xl:flex">
-          {TIER_GROUPS.map((group) => {
-            const members = nodes.filter((node) => (node.tier ?? 'cheap') === group.id);
-            const Icon = group.id === 'subscription' ? Crown : group.id === 'cheap' ? Rocket : Gift;
-            return (
-              <div key={group.id} className={`w-[104px] rounded-lg border bg-slate-900/95 p-2 text-center ${group.badge}`}>
-                <span className="mx-auto flex h-6 w-6 items-center justify-center rounded-md bg-black/20">
-                  <Icon size={12} />
-                </span>
-                <p className="mt-1 text-[9px] font-semibold uppercase tracking-[0.12em]">{group.short}</p>
-                <p className="mt-0.5 truncate text-[8px] opacity-70">
-                  {members.length ? members.map((node) => node.label.split(' · ')[0]).join(', ') : '—'}
-                </p>
-              </div>
-            );
-          })}
-        </div>
-
-        <div
-          className="absolute z-10 flex w-[132px] flex-col items-center justify-center rounded-xl border border-orange-500/40 bg-slate-900/95 px-3 py-2 text-center sm:w-[148px]"
-          style={{ left: geometry.cx, top: geometry.cy, transform: 'translate(-50%,-50%)' }}
-        >
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-orange-500/15 text-orange-300">
-            <Activity size={13} />
-          </span>
-          <p className="mt-1 text-[11px] font-medium text-slate-100">DubVibe Router</p>
-          <p className="text-[10px] text-slate-400">{nodes.length} nodes · {totals.requests} req</p>
-          <p className="text-[9px] text-slate-500">{formatTokens(totals.tokens_total)} tok · {formatCost(costEstimate)} est.</p>
-          {ripples.map((at) => (
-            <span
-              key={at}
-              className="api-ripple pointer-events-none absolute inset-0 rounded-xl border border-orange-400/70"
-              onAnimationEnd={() => setRipples((value) => value.filter((item) => item !== at))}
-            />
-          ))}
-        </div>
-
-        {flights.map((flight) => (
-          <span
-            key={flight.key}
-            className="api-fly pointer-events-none absolute h-2 w-2 rounded-full"
-            style={{
-              left: flight.x, top: flight.y, background: flight.color,
-              boxShadow: `0 0 10px ${flight.color}`,
-              ['--dx' as string]: `${flight.dx}px`,
-              ['--dy' as string]: `${flight.dy}px`,
-            } as React.CSSProperties}
-            onAnimationEnd={() => setFlights((value) => value.filter((item) => item.key !== flight.key))}
-          />
-        ))}
-
-        {floats.map((float) => (
-          <span
-            key={float.key}
-            className="api-float pointer-events-none absolute z-20 whitespace-nowrap text-[10px] font-semibold text-emerald-300"
-            style={{ left: float.x, top: float.y }}
-            onAnimationEnd={() => setFloats((value) => value.filter((item) => item.key !== float.key))}
-          >
-            {float.text}
-          </span>
-        ))}
-
-        {nodes.map((node, index) => {
-          const point = geometry.points[index];
-          if (!point) return null;
-          const flash = flashes[node.id];
-          const cooling = (cooldowns[node.id] ?? 0) > now;
-          const state = cooling ? 'cooling' : !node.enabled ? 'disabled' : flash?.state ?? node.state;
-          const tone = state === 'success' ? 'border-emerald-400/60 bg-emerald-500/10'
-            : state === 'fail' || state === 'failed' ? 'border-rose-400/60 bg-rose-500/10'
-              : state === 'retry' || state === 'cooling' || state === 'cooldown' ? 'border-amber-400/60 bg-amber-500/10'
-                : state === 'disabled' ? 'border-slate-700 bg-slate-900/60'
-                  : state === 'sending' ? 'border-sky-400/70 bg-sky-500/10' : 'border-cyan-500/30 bg-slate-900/80';
-          const dot = state === 'success' ? 'bg-emerald-400'
-            : state === 'fail' || state === 'failed' ? 'bg-rose-400'
-              : cooling ? 'bg-amber-400' : !node.enabled ? 'bg-slate-600' : 'bg-cyan-400';
           return (
-            <div
-              key={node.id}
-              className={`absolute w-[120px] rounded-lg border px-2.5 py-2 transition-colors sm:w-[152px] ${tone} ${state === 'sending' ? 'api-sending' : ''} ${state === 'fail' ? 'api-shake' : ''}`}
-              style={{ left: point.x, top: point.y, transform: 'translate(-50%,-50%)' }}
-              title={node.last_error ?? undefined}
-            >
-              <div className="flex items-center gap-1.5">
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-slate-800 text-slate-300">
-                  <Cpu size={10} />
-                </span>
-                <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-slate-100">{node.label}</p>
-                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
+            <div className="flex flex-col rounded-xl border border-white/10 bg-slate-950/85 p-3">
+              <div className="flex items-start justify-between gap-2 border-b border-white/10 pb-2.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
+                      isWeb ? 'bg-orange-500/20 text-orange-200' : 'bg-sky-500/20 text-sky-200'
+                    }`}>
+                      {isWeb ? <Globe size={10} /> : <KeyRound size={10} />}
+                      {isWeb ? 'Web' : 'API'}
+                    </span>
+                    <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${style.pill}`}>
+                      <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
+                      {style.label}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[12px] font-semibold text-slate-100">{displayTitle(selectedNode)}</p>
+                  <p className="text-[11px] text-slate-400">{selectedNode.model || selectedNode.provider}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedNodeId(null)}
+                  className="rounded-md p-1 text-slate-400 transition hover:bg-white/5 hover:text-slate-200"
+                  title="Close detail drawer"
+                >
+                  <X size={13} />
+                </button>
               </div>
-              <p className="mt-1 truncate text-[10px] text-slate-400">{node.model || '—'}</p>
-              <div className="mt-1 flex items-center justify-between border-t border-white/5 pt-1 text-[9px] text-slate-500">
-                <span className="truncate">{node.key_hint || node.provider}</span>
-                <span className="shrink-0">{node.requests} req</span>
+
+              {/* High-contrast metrics grid */}
+              <div className="mt-2.5 grid grid-cols-2 gap-2 text-[11px]">
+                <div className="rounded-lg border border-white/10 bg-slate-900/80 px-2.5 py-1.5">
+                  <p className="text-[10px] text-slate-400">Requests</p>
+                  <p className="font-medium text-slate-100">{selectedNode.requests} ({selectedNode.successes} ok)</p>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-slate-900/80 px-2.5 py-1.5">
+                  <p className="text-[10px] text-slate-400">Tokens</p>
+                  <p className="font-medium text-slate-100">{formatTokens(selectedNode.tokens_total)}</p>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-slate-900/80 px-2.5 py-1.5">
+                  <p className="text-[10px] text-slate-400">Est. cost</p>
+                  <p className="font-medium text-slate-100">{formatCost(selectedNode.cost_estimate ?? 0)}</p>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-slate-900/80 px-2.5 py-1.5">
+                  <p className="text-[10px] text-slate-400">Cooldown / Reset</p>
+                  <p className="inline-flex items-center gap-1 font-medium text-slate-100">
+                    <Timer size={11} className="text-amber-300" />
+                    {nodeCoolSec > 0 ? formatMmSs(nodeCoolSec) : 'ready'}
+                  </p>
+                </div>
               </div>
-              <div className="mt-0.5 flex items-center justify-between text-[9px] text-slate-500">
-                <span>{node.last_latency_ms ? `${node.last_latency_ms} ms` : '—'}</span>
-                <span>{formatTokens(node.tokens_total)}</span>
-              </div>
-              {flash?.state === 'retry' && (
-                <span className="mt-1 inline-block rounded bg-amber-500/20 px-1 py-0.5 text-[9px] text-amber-200">retry</span>
+
+              {/* Expanded 9-account Gemini Web router pool */}
+              {isWeb && (
+                <div className="mt-3 flex-1 border-t border-white/10 pt-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <p className="text-[11px] font-semibold text-slate-200">
+                      Gemini Web Pool ({pool?.configured_count ?? 0} of {pool?.max_pool_size ?? 9} configured)
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void loadPool()}
+                      className="text-[10px] text-slate-400 hover:text-orange-300"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                  <p className="mt-0.5 text-[10px] text-slate-300">
+                    Pool: {livePoolCounts.ready} ready · {livePoolCounts.busy} busy · {livePoolCounts.cooldown} cooldown · {livePoolCounts.banned} banned · window {pool?.rate_window_min ?? 30}m
+                  </p>
+
+                  <div className="mt-2 max-h-[200px] space-y-1.5 overflow-y-auto pr-0.5">
+                    {(!pool || pool.accounts.length === 0) && (
+                      <p className="rounded-lg border border-white/10 bg-slate-900/60 px-2.5 py-2 text-[11px] text-slate-400">
+                        No Chrome profiles configured in pool yet. Select a profile in Chrome Profiles to add it.
+                      </p>
+                    )}
+                    {pool?.accounts.map((acct) => {
+                      const rem = acct.cooldown_until > 0 ? Math.max(0, acct.cooldown_until - nowMs / 1000) : 0;
+                      const isActive = acct.profile_id === activeAccountId || acct.state === 'busy';
+                      const acctState: NodeVisualState = isActive ? 'busy'
+                        : (acct.banned || acct.state === 'banned') && rem > 0 ? 'banned'
+                          : acct.state === 'cooldown' && rem > 0 ? 'cooldown'
+                            : 'ready';
+                      const aStyle = STATUS_STYLE[acctState];
+                      return (
+                        <div
+                          key={acct.profile_id}
+                          className={`rounded-lg border px-2.5 py-1.5 text-[10px] transition ${
+                            isActive ? 'border-sky-400/70 bg-sky-500/15 api-busy' : 'border-white/10 bg-slate-900/75'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="truncate font-medium text-slate-100">
+                                {acct.label}{acct.email ? ` · ${acct.email}` : ''}
+                              </p>
+                            </div>
+                            <span className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9px] font-medium ${aStyle.pill}`}>
+                              <span className={`h-1.5 w-1.5 rounded-full ${aStyle.dot}`} />
+                              {acctState}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-slate-300">
+                            <span>Turns: {acct.turns_in_window}/{acct.max_turns}</span>
+                            <span>{rem > 0 ? `CD ${formatMmSs(rem)}` : 'CD —'}</span>
+                            <span className="text-slate-400">{formatRelative(acct.last_used, nowMs)}</span>
+                          </div>
+                          {acct.fail_reason && rem > 0 && (
+                            <p className="mt-0.5 text-[9px] text-amber-300">reason: {acct.fail_reason}</p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
-              {cooling && (
-                <p className="mt-0.5 text-[9px] text-amber-300">
-                  cooling {ago(Math.round(((cooldowns[node.id] ?? now) - now) / 1000))}
-                </p>
+
+              {!isWeb && (
+                <div className="mt-3 space-y-1.5 border-t border-white/10 pt-2.5 text-[11px] text-slate-300">
+                  <p>Endpoint / Provider: <span className="text-slate-100">{selectedNode.provider}</span></p>
+                  <p>Key: <span className="text-slate-100">{selectedNode.key_hint || 'Not configured'}</span></p>
+                  <p>Last latency: <span className="text-slate-100">{selectedNode.last_latency_ms ? `${selectedNode.last_latency_ms} ms` : '—'}</span></p>
+                  {selectedNode.last_error && (
+                    <p className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
+                      {selectedNode.last_error}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
           );
-        })}
-
-        {!nodes.length && (
-          <p className="absolute inset-0 flex items-center justify-center px-6 text-center text-xs text-slate-500">
-            No provider nodes available — add a key in Keys & endpoints or select a Chrome profile.
-          </p>
-        )}
+        })()}
       </div>
 
-      <div className="rounded-xl border border-white/10 bg-slate-950/60">
-        <div className="flex items-center justify-between border-b border-white/5 px-3 py-2">
+      {/* Event log: expands automatically once the first event arrives */}
+      <div className="rounded-xl border border-white/10 bg-slate-950/75">
+        <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">
           <div className="flex items-center gap-2">
-            <span className="flex h-5 w-5 items-center justify-center rounded-md bg-slate-800 text-slate-400">
+            <span className="flex h-5 w-5 items-center justify-center rounded-md bg-slate-800 text-slate-300">
               <Activity size={10} />
             </span>
             <p className="text-[11px] font-medium text-slate-200">Event log</p>
           </div>
           <div className="flex items-center gap-2">
-            <p className="text-[10px] text-slate-600">{log.length} / 50</p>
+            <p className="text-[10px] text-slate-400">{log.length} / 50</p>
             <button
               type="button"
               onClick={exportLog}
               disabled={!log.length}
               title="Export request log as JSON"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] text-slate-500 transition hover:bg-white/5 hover:text-orange-300 disabled:opacity-40"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] text-slate-300 transition hover:bg-white/5 hover:text-orange-300 disabled:opacity-40"
             >
               <Download size={10} /> Export
             </button>
           </div>
         </div>
-        <div className="max-h-52 overflow-x-auto overflow-y-auto px-3 py-1 font-mono text-[10px] leading-5">
-          {!log.length && <p className="py-2 text-slate-600">Waiting for API activity…</p>}
+        <div
+          className={`overflow-x-auto overflow-y-auto px-3 py-1.5 font-mono text-[10px] leading-5 transition-all ${
+            log.length ? 'max-h-72 min-h-[120px]' : 'max-h-12'
+          }`}
+        >
+          {!log.length && <p className="py-1 text-slate-400">Waiting for API activity…</p>}
           {log.map((row, index) => {
             const node = nodes.find((item) => item.id === row.node_id);
-            const label = node?.label ?? row.node_id;
+            const label = node ? displayTitle(node) : row.node_id;
             const tone = row.status === 'success' ? 'text-emerald-300'
-              : row.status === 'retry' ? 'text-amber-300' : 'text-rose-300';
+              : row.status === 'routed' ? 'text-sky-300'
+                : row.status === 'retry' || row.status === 'failover' ? 'text-amber-300'
+                  : 'text-rose-300';
             return (
-              <div key={`${row.at}-${index}`} className="flex gap-2 whitespace-nowrap">
-                <span className="text-slate-600">{new Date(row.at).toLocaleTimeString()}</span>
-                <span className="w-24 truncate text-slate-400">{label}</span>
-                <span className="w-36 truncate text-slate-500">{row.model || '—'}</span>
-                <span className="w-8 text-slate-500">{row.lines || ''}</span>
-                <span className="w-14 text-slate-500">{row.latency_ms} ms</span>
-                <span className="w-16 text-slate-500">{formatTokens(row.tokens)} tok</span>
+              <div key={`${row.at}-${index}`} className="flex gap-3 whitespace-nowrap">
+                <span className="text-slate-400">{new Date(row.at).toLocaleTimeString()}</span>
+                <span className="w-44 truncate text-slate-200">{label}</span>
+                <span className="w-32 truncate text-slate-400">{row.model || '—'}</span>
+                <span className="w-12 text-slate-300">{row.lines ? `${row.lines} ln` : ''}</span>
+                <span className="w-16 text-slate-300">{row.latency_ms ? `${row.latency_ms} ms` : '—'}</span>
+                <span className="w-16 text-slate-300">{row.tokens ? `${formatTokens(row.tokens)} tok` : ''}</span>
                 <span className={tone}>
                   {row.status}{row.http_status ? ` ${row.http_status}` : ''}
                   {row.error_short ? ` · ${row.error_short}` : ''}
@@ -849,12 +1142,11 @@ export default function ApiLiveView() {
         </div>
       </div>
 
-      <p className="flex items-center gap-1.5 text-[10px] text-slate-600">
-        {failed ? <AlertTriangle size={11} className="text-rose-400" />
+      <p className="flex items-center gap-1.5 text-[10px] text-slate-400">
+        {hasBanned ? <AlertTriangle size={11} className="text-rose-400" />
           : coolingCount ? <CircleSlash size={11} className="text-amber-400" />
             : <CheckCircle2 size={11} className="text-emerald-400" />}
-        One node: the Chrome profile used for Gemini web. Nothing is uploaded and no credential is shown.
-        {' '}Counters reset when the service restarts.
+        Estimates and reset windows are local rolling counters — never provider billing. No credentials are displayed.
       </p>
     </div>
   );
