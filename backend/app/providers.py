@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -12,11 +13,13 @@ import threading
 import time
 import unicodedata
 import wave
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -2183,7 +2186,8 @@ class _EdgeProxyPool:
 
     Accepts comma- or whitespace-separated proxy URLs (e.g.
     ``http://host1:8080,http://host2:8080``). When unset or empty, requests
-    go straight out as before with no ``proxy`` argument.
+    go straight out as before with no ``proxy`` argument. Tracks per-proxy
+    cooldowns so one rate-limited IP does not stall healthy proxies.
     """
 
     def __init__(self) -> None:
@@ -2191,6 +2195,7 @@ class _EdgeProxyPool:
         self._index = 0
         self._raw = ''
         self._proxies: list[str] = []
+        self._cooldowns: dict[str, float] = {}
 
     def _refresh(self) -> list[str]:
         raw = os.environ.get('EDGE_TTS_PROXIES', '')
@@ -2202,6 +2207,7 @@ class _EdgeProxyPool:
                 if entry.strip()
             ]
             self._index = 0
+            self._cooldowns.clear()
         return self._proxies
 
     def count(self) -> int:
@@ -2213,18 +2219,79 @@ class _EdgeProxyPool:
             proxies = self._refresh()
             if not proxies:
                 return None
-            proxy = proxies[self._index % len(proxies)]
-            self._index += 1
-            return proxy
+            now = time.monotonic()
+            total = len(proxies)
+            for offset in range(total):
+                idx = (self._index + offset) % total
+                candidate = proxies[idx]
+                if now >= self._cooldowns.get(candidate, 0.0):
+                    self._index = (idx + 1) % total
+                    return candidate
+            # Every proxy is cooling down; pick the one whose cooldown expires soonest.
+            soonest_idx = min(range(total), key=lambda i: self._cooldowns.get(proxies[i], 0.0))
+            self._index = (soonest_idx + 1) % total
+            return proxies[soonest_idx]
+
+    def mark_cooldown(self, proxy: str, seconds: float) -> float:
+        with self._lock:
+            deadline = max(self._cooldowns.get(proxy, 0.0), time.monotonic() + seconds)
+            self._cooldowns[proxy] = deadline
+            return max(0.0, deadline - time.monotonic())
+
+    def remaining_for(self, proxy: str) -> float:
+        with self._lock:
+            return max(0.0, self._cooldowns.get(proxy, 0.0) - time.monotonic())
+
+    def all_cooling(self) -> bool:
+        with self._lock:
+            proxies = self._refresh()
+            if not proxies:
+                return False
+            now = time.monotonic()
+            return all(self._cooldowns.get(p, 0.0) > now for p in proxies)
+
+    async def wait_for(self, proxy: str) -> None:
+        while (remaining := self.remaining_for(proxy)) > 0:
+            await asyncio.sleep(remaining)
 
     def reset(self) -> None:
         with self._lock:
             self._index = 0
             self._raw = ''
             self._proxies = []
+            self._cooldowns.clear()
 
 
 edge_proxies = _EdgeProxyPool()
+
+# One shared aiohttp TCPConnector per running event loop so Edge TTS reuses DNS
+# cache and keep-alive sockets across requests instead of rebuilding them each call.
+_EDGE_CONNECTORS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
+_EDGE_PROXY_JITTER = (0.02, 0.08)
+
+
+def _edge_connector(communicate_cls: Any) -> Any | None:
+    """Return a shared aiohttp.TCPConnector for the current loop if `communicate_cls` accepts it."""
+    try:
+        params = inspect.signature(communicate_cls.__init__).parameters
+    except (TypeError, ValueError):
+        return None
+    if 'connector' not in params:
+        return None
+    try:
+        import aiohttp
+        loop = asyncio.get_running_loop()
+    except (ImportError, RuntimeError):
+        return None
+    connector = _EDGE_CONNECTORS.get(loop)
+    if connector is None or getattr(connector, 'closed', True):
+        connector = aiohttp.TCPConnector(
+            limit=0,
+            ttl_dns_cache=300,
+            keepalive_timeout=60,
+        )
+        _EDGE_CONNECTORS[loop] = connector
+    return connector
 
 # Failure class names that mean "the service could not be reached or dropped the
 # line": aiohttp's connection errors and the edge-tts exceptions for a socket the
@@ -2483,9 +2550,12 @@ class EdgeTTSProvider(TextToSpeechProvider):
         import edge_tts
 
         events: list[tuple[int, int, str]] = []
-        kwargs: dict[str, str] = {'boundary': boundary}
+        kwargs: dict[str, Any] = {'boundary': boundary}
         if proxy:
             kwargs['proxy'] = proxy
+        connector = _edge_connector(edge_tts.Communicate)
+        if connector is not None:
+            kwargs['connector'] = connector
         with output.open('wb') as audio:
             async for chunk in edge_tts.Communicate(text, voice, **kwargs).stream():
                 if chunk['type'] == 'audio':
@@ -2514,15 +2584,25 @@ class EdgeTTSProvider(TextToSpeechProvider):
         import edge_tts
 
         for retry in range(EDGE_TRANSIENT_RETRIES + 1):
-            await edge_cooldown.wait()
-            # Stagger the workers so they do not all arrive at the service at once.
-            await asyncio.sleep(random.uniform(*EDGE_REQUEST_JITTER))
-            output.unlink(missing_ok=True)
+            proxy_count = edge_proxies.count()
             proxy = edge_proxies.next()
+            if proxy and proxy_count > 1:
+                await edge_proxies.wait_for(proxy)
+                await asyncio.sleep(random.uniform(*_EDGE_PROXY_JITTER))
+            else:
+                await edge_cooldown.wait()
+                # Stagger the workers so they do not all arrive at the service at once.
+                await asyncio.sleep(random.uniform(*EDGE_REQUEST_JITTER))
+            output.unlink(missing_ok=True)
             try:
                 if word_boundaries:
                     return await asyncio.wait_for(self._stream(text, voice, output, proxy=proxy), EDGE_BATCH_TIMEOUT)
-                save_kwargs: dict[str, str] = {'proxy': proxy} if proxy else {}
+                save_kwargs: dict[str, Any] = {}
+                if proxy:
+                    save_kwargs['proxy'] = proxy
+                connector = _edge_connector(edge_tts.Communicate)
+                if connector is not None:
+                    save_kwargs['connector'] = connector
                 await asyncio.wait_for(edge_tts.Communicate(text, voice, **save_kwargs).save(str(output)), EDGE_REQUEST_TIMEOUT)
                 if on_rate_limited is not None:
                     on_rate_limited(0.0)
@@ -2540,9 +2620,11 @@ class EdgeTTSProvider(TextToSpeechProvider):
                         f'{sum(EDGE_TRANSIENT_BACKOFF):.0f} s over {EDGE_TRANSIENT_RETRIES} retries. '
                         'Pause for a minute and press Dub again to resume with the same voice.'
                     ) from error
-                # Rotate immediately to the next IP when multiple proxies are configured.
-                if reason == 'rate_limited' and edge_proxies.count() > 1 and retry < edge_proxies.count() - 1:
-                    continue
+                # Rotate immediately to the next healthy IP when multiple proxies are configured.
+                if reason == 'rate_limited' and proxy and proxy_count > 1:
+                    edge_proxies.mark_cooldown(proxy, EDGE_TRANSIENT_BACKOFF[retry])
+                    if not edge_proxies.all_cooling() or retry < proxy_count - 1:
+                        continue
                 delay = edge_cooldown.extend(EDGE_TRANSIENT_BACKOFF[retry])
                 if on_rate_limited is not None:
                     on_rate_limited(delay)

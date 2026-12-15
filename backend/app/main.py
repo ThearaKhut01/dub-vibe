@@ -73,6 +73,7 @@ from backend.app.providers import (
     _resolve_lang_code,
     _translation_script_ok,
     edge_gender_voice,
+    edge_proxies,
     edge_voice_options,
     get_app_root,
     get_provider_status,
@@ -4363,6 +4364,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     def completed_lines() -> int:
         return reused_total + spoken
 
+    segment_order = {str(segment['id']): idx for idx, segment in enumerate(segments)}
+
     def collect() -> list[dict[str, Any]]:
         """Every audio entry finished so far, in timeline order."""
         audio: list[dict[str, Any]] = []
@@ -4370,6 +4373,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             entries = job['reused'] if job['reused'] is not None else job['entries']
             if entries:
                 audio.extend(entries)
+        audio.sort(key=lambda entry: segment_order.get(str(entry.get('id')), 0))
         return audio
 
     async def persist(force: bool) -> None:
@@ -4452,11 +4456,13 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             await announce()
 
     # Adaptive AIMD concurrency gate: starts at 5 for Smart Edge (ramps up to 8
-    # while healthy; immediately drops to 1 on any rate-limit pause).
+    # while healthy; immediately drops to 1 on any rate-limit pause). Scales with
+    # EDGE_TTS_PROXIES when multiple proxy endpoints are configured.
+    _proxy_count = max(1, edge_proxies.count()) if use_smart_edge else 1
     _gate_cond = asyncio.Condition()
     _gate_active = 0
-    _gate_limit = 5 if use_smart_edge else TTS_CONCURRENCY
-    _gate_max = 8 if use_smart_edge else TTS_CONCURRENCY
+    _gate_limit = min(5 * _proxy_count, 32) if use_smart_edge else TTS_CONCURRENCY
+    _gate_max = min(8 * _proxy_count, 48) if use_smart_edge else TTS_CONCURRENCY
     _gate_clean = 0
     _gate_failed = False
 
@@ -4616,7 +4622,10 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                 entries, from_cache = [entry], int(was_cached)
                 lengths = [length]
             else:
-                analyses = [(await line_analysis(index, char_name))[0] for index in indexes]
+                analyses = [
+                    (await line_analysis(index, str(segments[index].get('speaker') or 'Speaker 1')))[0]
+                    for index in indexes
+                ]
                 results = await tts_service.synthesize_group_async(
                     [segments[index]['translation'] for index in indexes],
                     [str(output) for output in outputs],
@@ -4633,7 +4642,10 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                     allow_fallback=payload.allow_tts_fallback,
                     on_rate_limited=on_rate_limited,
                 )
-                entries = [fresh_entry(index, result, char_name) for index, result in zip(indexes, results)]
+                entries = [
+                    fresh_entry(index, result, str(segments[index].get('speaker') or 'Speaker 1'))
+                    for index, result in zip(indexes, results)
+                ]
                 from_cache = sum(1 for result in results if result.get('cached'))
                 lengths = [result.get('clip_seconds') for result in results]
         except UnspeakableTextError as error:
@@ -4643,8 +4655,9 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                 # Not expected inside a group (each line was checked first). Speak the
                 # lines one at a time so only the line at fault is reported.
                 for index, output in zip(indexes, outputs):
+                    line_char = str(segments[index].get('speaker') or 'Speaker 1')
                     try:
-                        entry, was_cached, length = await speak_line(index, str(output), char_name)
+                        entry, was_cached, length = await speak_line(index, str(output), line_char)
                     except UnspeakableTextError as line_error:
                         await skip(index, line_error)
                         continue

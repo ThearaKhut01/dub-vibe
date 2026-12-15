@@ -72,8 +72,8 @@ def group_lines_for_tts(segments: list[dict[str, Any]], voice_of: Callable[[int]
     return groups
 
 
-SMART_EDGE_MAX_LINES = 16
-SMART_EDGE_MAX_CHARS = 2000
+SMART_EDGE_MAX_LINES = 24
+SMART_EDGE_MAX_CHARS = 3600
 
 
 def smart_edge_groups(
@@ -86,29 +86,33 @@ def smart_edge_groups(
 ) -> list[list[int]]:
     """Batch up to `max_lines` / `max_chars` same-voice lines into one Edge TTS request.
 
-    Unlike `group_lines_for_tts`, this ignores silence gaps between segments because
-    Edge's SentenceBoundary slicer cuts each line back into its own MP3 placed at its
-    exact original timestamp — cutting request count by ~80-85% with zero timing drift.
+    Buckets by voice across the whole script (ignoring timeline adjacency and silence
+    gaps) because Edge's SentenceBoundary slicer cuts each line back into its own MP3
+    placed at its exact original timestamp. In alternating multi-speaker dialogue this
+    keeps full batches instead of degrading to 1 line per request.
     """
     groups: list[list[int]] = []
-    lengths: list[int] = []
-    closed: list[bool] = []
+    # Maps voice -> (group_index, char_count) for the currently open batch of that voice.
+    open_by_voice: dict[str, tuple[int, int]] = {}
     for index, segment in enumerate(segments):
         text = str(segment.get('translation') or '').strip()
         mergeable = (can_merge is None or can_merge(index)) and bool(text)
-        previous = groups[-1] if groups else None
-        if previous and mergeable and not closed[-1]:
-            if (
-                len(previous) < max_lines
-                and voice_of(previous[-1]) == voice_of(index)
-                and lengths[-1] + 1 + len(text) <= max_chars
-            ):
-                previous.append(index)
-                lengths[-1] += 1 + len(text)
+        if not mergeable:
+            groups.append([index])
+            open_by_voice.clear()
+            continue
+        voice = voice_of(index)
+        active = open_by_voice.get(voice)
+        if active is not None:
+            group_idx, chars = active
+            bucket = groups[group_idx]
+            if len(bucket) < max_lines and chars + 1 + len(text) <= max_chars:
+                bucket.append(index)
+                open_by_voice[voice] = (group_idx, chars + 1 + len(text))
                 continue
+        new_idx = len(groups)
         groups.append([index])
-        lengths.append(len(text))
-        closed.append(not mergeable)
+        open_by_voice[voice] = (new_idx, len(text))
     return groups
 
 

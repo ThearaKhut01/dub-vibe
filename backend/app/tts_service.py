@@ -42,6 +42,8 @@ from .providers import (
     SpeechUnavailableError,
     UnspeakableTextError,
     _frames_without_ffprobe,
+    _mp3_frame_length,
+    _mp3_frame_seconds,
 )
 from .online_providers import (
     GEMINI_DEFAULT_MODEL,
@@ -297,8 +299,64 @@ def _edge_remember(text: str, voice: str, language_name: str, clip: Path, second
     _edge_remember_run(edge_clip_name(EdgeTTSProvider._select_voice(voice, language_name), text), [clip], [seconds])
 
 
+def _mp3_duration_seconds(path: Path) -> float | None:
+    """Fast decoder-free MP3 duration by summing MPEG audio frame durations.
+
+    Skips ID3v2 headers and Xing/Info/VBRI metadata frames (which ffmpeg writes
+    even for an empty/silent trim). Returns 0.0 for a header-only MP3 with no
+    audio frames, or None when the file is not an MP3 so callers fall back to ffprobe.
+    """
+    if path.suffix.lower() != '.mp3':
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    n = len(data)
+    if n < 4:
+        return 0.0
+    pos = 0
+    has_id3 = False
+    if data[:3] == b'ID3' and n >= 10:
+        has_id3 = True
+        size = ((data[6] & 0x7F) << 21) | ((data[7] & 0x7F) << 14) | ((data[8] & 0x7F) << 7) | (data[9] & 0x7F)
+        pos = 10 + size
+        if data[5] & 0x10:  # optional 10-byte footer
+            pos += 10
+    total = 0.0
+    audio_frames = 0
+    saw_frame = False
+    while pos + 4 <= n:
+        if data[pos] == 0xFF and (data[pos + 1] & 0xE0) == 0xE0:
+            header = data[pos:pos + 4]
+            length = _mp3_frame_length(header)
+            seconds = _mp3_frame_seconds(header) if length else None
+            if length and seconds is not None and pos + length <= n:
+                frame = data[pos:pos + length]
+                is_meta = (not saw_frame) and (b'Xing' in frame or b'Info' in frame or b'VBRI' in frame)
+                saw_frame = True
+                if not is_meta:
+                    total += seconds
+                    audio_frames += 1
+                pos += length
+                continue
+        if saw_frame and data[pos:pos + 3] == b'TAG' and n - pos == 128:
+            break
+        if not saw_frame and not has_id3:
+            return None
+        break
+    if audio_frames > 0:
+        return total
+    if has_id3 or saw_frame:
+        return 0.0
+    return None
+
+
 def _audio_seconds(path: str) -> float | None:
-    """Length of an audio file in seconds, or None when ffprobe cannot read it."""
+    """Length of an audio file in seconds, or None when it cannot be read."""
+    fast = _mp3_duration_seconds(Path(path))
+    if fast is not None:
+        return fast if fast > 0.0 else None
     try:
         from .main import find_media_tool
         ffprobe = find_media_tool('ffprobe')
@@ -536,6 +594,21 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
     profile = character_profile or {}
 
     async def one_by_one(candidates: list[str]) -> list[dict]:
+        if candidates[:1] == ['edge'] and len(lines) > 1:
+            gate = asyncio.Semaphore(4)
+
+            async def _one(line: str, out_path: str, analysis: dict) -> dict:
+                async with gate:
+                    return await _synthesize_with(
+                        candidates, line, out_path, language_name=language_name, lang_code=lang_code,
+                        voice_pref=voice_pref, model_pref=model_pref, speed=speed, profile=profile,
+                        analysis=analysis, allow_fallback=allow_fallback, on_rate_limited=on_rate_limited,
+                    )
+
+            return list(await asyncio.gather(*(
+                _one(line, out_path, analysis)
+                for line, out_path, analysis in zip(lines, out_paths, analyses)
+            )))
         return [
             await _synthesize_with(
                 candidates, line, out_path, language_name=language_name, lang_code=lang_code,
@@ -582,13 +655,15 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
             return {'provider': 'edge', 'voice': voice, 'model': None, 'path': out_path, 'cached': cached,
                     'attempts': [], 'trimmed': True, 'trim_version': TRIM_VERSION, 'clip_seconds': seconds}
 
-        if spoken is not None and all(_has_audio(Path(out_path)) for out_path in out_paths):
-            results = []
-            lengths: list[float | None] = []
-            for out_path in out_paths:
-                seconds = await run_in_threadpool(_trim_and_measure, out_path)
-                lengths.append(seconds)
-                results.append(line_result(out_path, seconds, False))
+        all_audible = (
+            spoken is not None
+            and await run_in_threadpool(lambda: all(_has_audio(Path(out_path)) for out_path in out_paths))
+        )
+        if all_audible:
+            lengths = list(await asyncio.gather(*(
+                run_in_threadpool(_trim_and_measure, out_path) for out_path in out_paths
+            )))
+            results = [line_result(out_path, seconds, False) for out_path, seconds in zip(out_paths, lengths)]
             await run_in_threadpool(
                 _edge_remember_run, stem, [Path(out_path) for out_path in out_paths], lengths,
             )
@@ -655,7 +730,13 @@ def strip_audio_silence(path: str) -> None:
 
 
 def _has_audio(path: Path) -> bool:
-    """True when ffprobe reads a positive duration from the file."""
+    """True when the file contains audible audio frames (fast MP3/frame check, ffprobe fallback)."""
+    mp3_sec = _mp3_duration_seconds(path)
+    if mp3_sec is not None:
+        return mp3_sec > 0.0
+    checked = _frames_without_ffprobe(path)
+    if checked is not None:
+        return checked
     try:
         from .main import find_media_tool
         ffprobe = find_media_tool('ffprobe')
