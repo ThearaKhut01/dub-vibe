@@ -4546,14 +4546,14 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         if due_soon or now - emitted_at >= 2.0:
             await announce()
 
-    # Adaptive AIMD concurrency gate: starts at 5 for Smart Edge (ramps up to 8
-    # while healthy; immediately drops to 1 on any rate-limit pause). Scales with
-    # EDGE_TTS_PROXIES when multiple proxy endpoints are configured.
+    # Adaptive AIMD concurrency gate: single-IP Smart Edge runs 2->3 concurrent
+    # batches (avoids Microsoft's 1006 burst close on large Khmer batches) and
+    # scales linearly when EDGE_TTS_PROXIES provides multiple egress IPs.
     _proxy_count = max(1, edge_proxies.count()) if use_smart_edge else 1
     _gate_cond = asyncio.Condition()
     _gate_active = 0
-    _gate_limit = min(5 * _proxy_count, 32) if use_smart_edge else TTS_CONCURRENCY
-    _gate_max = min(8 * _proxy_count, 48) if use_smart_edge else TTS_CONCURRENCY
+    _gate_limit = (2 if _proxy_count == 1 else min(4 * _proxy_count, 32)) if use_smart_edge else TTS_CONCURRENCY
+    _gate_max = (3 if _proxy_count == 1 else min(6 * _proxy_count, 48)) if use_smart_edge else TTS_CONCURRENCY
     _gate_clean = 0
     _gate_failed = False
 

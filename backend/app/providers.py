@@ -2393,18 +2393,25 @@ class _PersistentEdgeWSSClient:
     reconnects with a fresh Sec-MS-GEC token and resends only unfinished turns.
     """
 
-    def __init__(self, proxy: str | None = None) -> None:
+    def __init__(self, proxy: str | None = None, *, word_boundary: bool = False) -> None:
         self.proxy = proxy
+        self.word_boundary = word_boundary
         self._session: Any = None
         self._ws: Any = None
         self._reader_task: asyncio.Task[None] | None = None
         self._connect_lock: asyncio.Lock | None = None
+        self._turn_lock: asyncio.Lock | None = None
         self._pending: dict[str, _PendingEdgeTurn] = {}
 
     def _lock(self) -> asyncio.Lock:
         if self._connect_lock is None:
             self._connect_lock = asyncio.Lock()
         return self._connect_lock
+
+    def _serialize_lock(self) -> asyncio.Lock:
+        if self._turn_lock is None:
+            self._turn_lock = asyncio.Lock()
+        return self._turn_lock
 
     def _is_connected(self) -> bool:
         return (
@@ -2436,12 +2443,13 @@ class _PersistentEdgeWSSClient:
             headers['Cookie'] = f'muid={secrets.token_hex(16).upper()};'
 
             ws = await self._session.ws_connect(url, headers=headers, proxy=self.proxy, heartbeat=30.0)
+            wb_flag = 'true' if self.word_boundary else 'false'
             speech_config = (
                 f'X-Timestamp:{_edge_timestamp()}\r\n'
                 'Content-Type:application/json; charset=utf-8\r\n'
                 'Path:speech.config\r\n\r\n'
                 '{"context":{"synthesis":{"audio":{"metadataoptions":'
-                '{"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"true"},'
+                f'{{"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"{wb_flag}"}},'
                 '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n'
             )
             await ws.send_str(speech_config)
@@ -2564,26 +2572,31 @@ class _PersistentEdgeWSSClient:
         self, text: str, voice: str, *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%',
         timeout: float = EDGE_REQUEST_TIMEOUT,
     ) -> tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]]:
-        """Send one SSML turn on the persistent socket, returning (audio, sentence_events, word_events)."""
-        last_error: Exception | None = None
-        for attempt in range(_EDGE_WSS_MAX_RETRIES + 1):
-            try:
-                return await self._send_turn_once(
-                    text, voice, rate=rate, pitch=pitch, volume=volume, timeout=timeout,
-                )
-            except (NoAudioReceived, asyncio.TimeoutError, TimeoutError):
-                raise
-            except Exception as err:  # noqa: BLE001
-                last_error = err
-                reason = _edge_error_reason(err)
-                if reason not in ('rate_limited', 'unreachable'):
+        """Send one SSML turn on the persistent socket, returning (audio, sentence_events, word_events).
+
+        Serialized per socket so concurrent large multi-line batches never trigger
+        Microsoft's per-socket burst close (code 1006).
+        """
+        async with self._serialize_lock():
+            last_error: Exception | None = None
+            for attempt in range(_EDGE_WSS_MAX_RETRIES + 1):
+                try:
+                    return await self._send_turn_once(
+                        text, voice, rate=rate, pitch=pitch, volume=volume, timeout=timeout,
+                    )
+                except (NoAudioReceived, asyncio.TimeoutError, TimeoutError):
                     raise
-                await self._drop_socket()
-                if attempt >= _EDGE_WSS_MAX_RETRIES:
-                    raise
-                await asyncio.sleep(_EDGE_WSS_BACKOFF[attempt])
-        assert last_error is not None
-        raise last_error
+                except Exception as err:  # noqa: BLE001
+                    last_error = err
+                    reason = _edge_error_reason(err)
+                    if reason not in ('rate_limited', 'unreachable'):
+                        raise
+                    await self._drop_socket()
+                    if attempt >= _EDGE_WSS_MAX_RETRIES:
+                        raise
+                    await asyncio.sleep(_EDGE_WSS_BACKOFF[attempt])
+            assert last_error is not None
+            raise last_error
 
     async def synthesize_turn(
         self, text: str, voice: str, *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%',
@@ -2670,21 +2683,22 @@ class _PersistentEdgeWSSClient:
 
 
 _EDGE_WSS_CLIENTS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[str | None, _PersistentEdgeWSSClient]
+    asyncio.AbstractEventLoop, dict[tuple[str | None, bool], _PersistentEdgeWSSClient]
 ] = weakref.WeakKeyDictionary()
 
 
-def _edge_wss_client(proxy: str | None = None) -> _PersistentEdgeWSSClient:
-    """Return the persistent multi-turn WSS client for (running event loop, proxy)."""
+def _edge_wss_client(proxy: str | None = None, *, word_boundary: bool = False) -> _PersistentEdgeWSSClient:
+    """Return the persistent multi-turn WSS client for (running event loop, proxy, word_boundary)."""
     loop = asyncio.get_running_loop()
-    per_proxy = _EDGE_WSS_CLIENTS.get(loop)
-    if per_proxy is None:
-        per_proxy = {}
-        _EDGE_WSS_CLIENTS[loop] = per_proxy
-    client = per_proxy.get(proxy)
+    per_key = _EDGE_WSS_CLIENTS.get(loop)
+    if per_key is None:
+        per_key = {}
+        _EDGE_WSS_CLIENTS[loop] = per_key
+    key = (proxy, bool(word_boundary))
+    client = per_key.get(key)
     if client is None:
-        client = _PersistentEdgeWSSClient(proxy=proxy)
-        per_proxy[proxy] = client
+        client = _PersistentEdgeWSSClient(proxy=proxy, word_boundary=bool(word_boundary))
+        per_key[key] = client
     return client
 
 
@@ -3406,7 +3420,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
 
     async def synthesize(self, text: str, voice: str, output_path: str, language: str,
                          *, rate: str = '+0%', pitch: str = '+0Hz',
-                         normalize_loudness: bool = True,
+                         normalize_loudness: bool = False,
                          target_lufs: float = EDGE_DEFAULT_TARGET_LUFS,
                          max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
                          on_rate_limited: Callable[[float], None] | None = None) -> dict:
@@ -3490,7 +3504,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
                                language: str, *,
                                rate: str = '+0%',
                                pitch: str = '+0Hz',
-                               normalize_loudness: bool = True,
+                               normalize_loudness: bool = False,
                                target_lufs: float = EDGE_DEFAULT_TARGET_LUFS,
                                max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
                                on_rate_limited: Callable[[float], None] | None = None) -> list[dict] | None:
@@ -3649,7 +3663,8 @@ class EdgeTTSProvider(TextToSpeechProvider):
                 unique_data.append((raw, events, _mp3_bytes_duration_seconds(raw)))
         else:
             proxy = edge_proxies.next()
-            client = _edge_wss_client(proxy)
+            want_word_boundaries = not selected_voice.lower().startswith('km-')
+            client = _edge_wss_client(proxy, word_boundary=want_word_boundaries)
             sem = asyncio.Semaphore(EDGE_MAX_CHUNK_CONCURRENCY)
 
             async def _run_unique(u_text: str) -> tuple[bytes, list[tuple[int, int, str]], float]:
