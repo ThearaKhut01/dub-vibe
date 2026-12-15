@@ -4375,6 +4375,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     if use_smart_edge and not merge:
         groups = segment_tts.smart_edge_groups(
             segments, voice_of,
+            language=lang_code,
             can_merge=lambda index: _text_speakable(
                 segments[index]['translation'], payload.target_language, voice_of(index)),
         )

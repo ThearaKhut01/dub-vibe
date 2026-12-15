@@ -2301,6 +2301,14 @@ _XML_CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 class _EdgeWSSClosedError(ConnectionError):
     """Raised when the persistent Edge WebSocket closes while turns are in flight."""
 
+    def __init__(self, message: str, *, close_code: int | None = None) -> None:
+        super().__init__(message)
+        self.close_code = close_code
+
+
+class _EdgeBatchShrinkError(RuntimeError):
+    """Raised after repeated 1006 closes on a large batch so synthesize_lines halves it."""
+
 
 class NoAudioReceived(RuntimeError):
     """Raised when Edge finishes a turn (turn.end) without sending any audio frames."""
@@ -2460,7 +2468,7 @@ class _PersistentEdgeWSSClient:
     async def _reader_loop(self, ws: Any) -> None:
         import aiohttp
 
-        close_error: Exception = _EdgeWSSClosedError('Edge WebSocket closed before turn.end')
+        close_error: Exception = _EdgeWSSClosedError('Edge WebSocket closed before turn.end', close_code=1006)
         try:
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
@@ -2515,15 +2523,16 @@ class _PersistentEdgeWSSClient:
                                 list(turn.word_events),
                             ))
                 elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
-                    close_error = _EdgeWSSClosedError(f'Edge WebSocket closed (code={ws.close_code})')
+                    code = ws.close_code if ws.close_code is not None else 1006
+                    close_error = _EdgeWSSClosedError(f'Edge WebSocket closed (code={code})', close_code=code)
                     break
                 elif msg.type == aiohttp.WSMsgType.ERROR:
-                    close_error = _EdgeWSSClosedError(f'Edge WebSocket error: {ws.exception()}')
+                    close_error = _EdgeWSSClosedError(f'Edge WebSocket error: {ws.exception()}', close_code=1006)
                     break
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
-            close_error = _EdgeWSSClosedError(f'Edge WebSocket reader failed: {err}')
+            close_error = _EdgeWSSClosedError(f'Edge WebSocket reader failed: {err}', close_code=1006)
         finally:
             if self._ws is ws:
                 self._ws = None
@@ -2574,29 +2583,19 @@ class _PersistentEdgeWSSClient:
     ) -> tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]]:
         """Send one SSML turn on the persistent socket, returning (audio, sentence_events, word_events).
 
-        Serialized per socket so concurrent large multi-line batches never trigger
-        Microsoft's per-socket burst close (code 1006).
+        Serialized per socket with NO inner retry loop — drops the socket on failure
+        and lets EdgeTTSProvider._request own the single retry + cooldown loop.
         """
         async with self._serialize_lock():
-            last_error: Exception | None = None
-            for attempt in range(_EDGE_WSS_MAX_RETRIES + 1):
-                try:
-                    return await self._send_turn_once(
-                        text, voice, rate=rate, pitch=pitch, volume=volume, timeout=timeout,
-                    )
-                except (NoAudioReceived, asyncio.TimeoutError, TimeoutError):
-                    raise
-                except Exception as err:  # noqa: BLE001
-                    last_error = err
-                    reason = _edge_error_reason(err)
-                    if reason not in ('rate_limited', 'unreachable'):
-                        raise
-                    await self._drop_socket()
-                    if attempt >= _EDGE_WSS_MAX_RETRIES:
-                        raise
-                    await asyncio.sleep(_EDGE_WSS_BACKOFF[attempt])
-            assert last_error is not None
-            raise last_error
+            try:
+                return await self._send_turn_once(
+                    text, voice, rate=rate, pitch=pitch, volume=volume, timeout=timeout,
+                )
+            except (NoAudioReceived, asyncio.TimeoutError, TimeoutError):
+                raise
+            except Exception:
+                await self._drop_socket()
+                raise
 
     async def synthesize_turn(
         self, text: str, voice: str, *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%',
@@ -3341,26 +3340,23 @@ class EdgeTTSProvider(TextToSpeechProvider):
                        rate: str = '+0%',
                        pitch: str = '+0Hz',
                        max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
+                       shrink_on_1006: bool = False,
                        on_rate_limited: Callable[[float], None] | None = None) -> list[tuple[int, int, str]]:
-        """Speak `text` into `output`. Returns the word timings when asked for.
+        """Speak `text` into `output`. Single retry loop (max 5 attempts, 2/4/8/16s +/-20% jitter).
 
-        A rate limit, a dropped connection or a stalled socket is retried on the
-        shared cooldown — every worker waits out the same pause — and raises
-        SpeechRateLimitedError once the retries are used up. Any other failure is
-        raised as it is, for the caller to judge.
-
-        When ``EDGE_TTS_PROXIES`` configures multiple proxies, each attempt
-        rotates to the next proxy and a rate limit retries on the next proxy
-        immediately without pausing every worker until the pool is exhausted.
-
-        `on_rate_limited`, when given, hears the length of every pause that starts
-        and 0.0 after a request finally goes through.
+        On repeated WebSocket close 1006, applies a global cooldown before retrying
+        (and raises `_EdgeBatchShrinkError` after 2 closes when `shrink_on_1006=True`
+        so `synthesize_lines` halves the batch instead of burning remaining attempts).
         """
         use_mock = _using_mock_edge_tts()
         if use_mock:
             import edge_tts
 
-        for retry in range(EDGE_TRANSIENT_RETRIES + 1):
+        max_attempts = EDGE_TRANSIENT_RETRIES + 1
+        close_1006_hits = 0
+        started = time.monotonic()
+
+        for retry in range(max_attempts):
             proxy_count = edge_proxies.count()
             proxy = edge_proxies.next()
             if proxy and proxy_count > 1:
@@ -3401,6 +3397,14 @@ class EdgeTTSProvider(TextToSpeechProvider):
                 reason = _edge_error_reason(error)
                 if reason is None:
                     raise
+                close_code = getattr(error, 'close_code', None)
+                elapsed = time.monotonic() - started
+                logger.warning(
+                    '[edge_tts] attempt %d/%d failed after %.2fs | voice=%s | chars=%d | close_code=%s | reason=%s',
+                    retry + 1, max_attempts, elapsed, voice, len(text), close_code, reason,
+                )
+                if isinstance(error, _EdgeWSSClosedError) and (close_code in (1006, None)):
+                    close_1006_hits += 1
                 if retry >= EDGE_TRANSIENT_RETRIES:
                     raise SpeechRateLimitedError(
                         f"Microsoft's Edge TTS service is not accepting requests from this "
@@ -3413,9 +3417,15 @@ class EdgeTTSProvider(TextToSpeechProvider):
                     edge_proxies.mark_cooldown(proxy, EDGE_TRANSIENT_BACKOFF[retry])
                     if not edge_proxies.all_cooling() or retry < proxy_count - 1:
                         continue
-                delay = edge_cooldown.extend(EDGE_TRANSIENT_BACKOFF[retry])
+                base_backoff = EDGE_TRANSIENT_BACKOFF[retry]
+                jittered = base_backoff if use_mock else round(base_backoff * random.uniform(0.8, 1.2), 2)
+                delay = edge_cooldown.extend(jittered)
                 if on_rate_limited is not None:
                     on_rate_limited(delay)
+                if shrink_on_1006 and close_1006_hits >= 2:
+                    raise _EdgeBatchShrinkError(
+                        f'Repeated close 1006 on {len(text)}-char batch for {voice}; shrinking batch.'
+                    ) from error
         return []
 
     async def synthesize(self, text: str, voice: str, output_path: str, language: str,
@@ -3565,11 +3575,13 @@ class EdgeTTSProvider(TextToSpeechProvider):
 
                 unique_pieces = list(await asyncio.gather(*(_speak_unique(u) for u in unique_lines)))
         else:
+            can_shrink = len(unique_lines) >= 4 and sum(len(l) for l in unique_lines) >= 300
             whole = first.with_name(f'{first.stem}.group{first.suffix}')
             try:
                 words = await self._request(
                     '\n'.join(unique_lines), selected_voice, whole,
-                    word_boundaries=True, rate=rate, pitch=pitch, on_rate_limited=on_rate_limited,
+                    word_boundaries=True, rate=rate, pitch=pitch,
+                    shrink_on_1006=can_shrink, on_rate_limited=on_rate_limited,
                 )
                 if not words:
                     # This voice reports no word timings; asking again would cost a wasted request every time.
@@ -3584,6 +3596,31 @@ class EdgeTTSProvider(TextToSpeechProvider):
                     return None
                 _unaligned_streak.pop(selected_voice, None)
                 unique_pieces = _cut_mp3(whole.read_bytes(), cuts)
+            except _EdgeBatchShrinkError:
+                mid = max(2, len(unique_lines) // 2)
+                logger.warning(
+                    '[edge_tts] Adaptive shrink: splitting %d-line batch (%d chars) into %d + %d',
+                    len(unique_lines), sum(len(l) for l in unique_lines), mid, len(unique_lines) - mid,
+                )
+                left_outs = [str(first.with_name(f'{first.stem}.shL{i}{first.suffix}')) for i in range(mid)]
+                right_outs = [str(first.with_name(f'{first.stem}.shR{i}{first.suffix}')) for i in range(len(unique_lines) - mid)]
+                try:
+                    left_res = await self.synthesize_lines(
+                        unique_lines[:mid], selected_voice, left_outs, language,
+                        rate=rate, pitch=pitch, normalize_loudness=False,
+                        max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                    )
+                    right_res = await self.synthesize_lines(
+                        unique_lines[mid:], selected_voice, right_outs, language,
+                        rate=rate, pitch=pitch, normalize_loudness=False,
+                        max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                    )
+                    if left_res is None or right_res is None:
+                        return None
+                    unique_pieces = [Path(p).read_bytes() for p in left_outs + right_outs]
+                finally:
+                    for p in left_outs + right_outs:
+                        Path(p).unlink(missing_ok=True)
             finally:
                 whole.unlink(missing_ok=True)
 

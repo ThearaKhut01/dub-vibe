@@ -671,6 +671,8 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
         for out_path in out_paths:
             Path(out_path).unlink(missing_ok=True)
         # The lines could not be cut apart, or one of them came back silent.
+        from .providers import logger as _prov_logger
+        _prov_logger.warning('[edge_tts] Batch of %d lines fell back to 1-by-1 synthesis', len(lines))
 
     return await one_by_one(candidates)
 

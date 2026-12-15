@@ -313,18 +313,16 @@ def test_persistent_wss_reconnects_and_resends_only_unfinished_items(monkeypatch
     assert len(results) == 3
 
 
-def test_persistent_wss_retries_429_with_1_2_4_backoff(monkeypatch):
-    waits: list[float] = []
-
-    async def record_sleep(seconds: float) -> None:
-        waits.append(seconds)
-
-    monkeypatch.setattr(providers.asyncio, 'sleep', record_sleep)
+def test_persistent_wss_raises_immediately_without_nested_retry(monkeypatch):
+    """_PersistentEdgeWSSClient must NOT run an inner retry loop; EdgeTTSProvider._request owns retries."""
+    connect_attempts = 0
 
     class FakeSession:
         closed = False
 
         async def ws_connect(self, url, **kwargs):
+            nonlocal connect_attempts
+            connect_attempts += 1
             raise client_exceptions.WSServerHandshakeError(None, (), status=429, message='Too Many Requests')
 
         async def close(self):
@@ -341,7 +339,21 @@ def test_persistent_wss_retries_429_with_1_2_4_backoff(monkeypatch):
     with pytest.raises(client_exceptions.WSServerHandshakeError):
         asyncio.run(run())
 
-    assert waits == [1.0, 2.0, 4.0]
+    assert connect_attempts == 1
+
+
+def test_khmer_smart_edge_groups_enforces_8_lines_and_utf8_byte_cap():
+    khmer_line = 'សួស្តីអ្នកទាំងអស់គ្នា ថ្ងៃនេះយើងនិយាយអំពីភាពយន្តថ្មី។'  # ~52 chars, ~154 UTF-8 bytes
+    segments = [
+        {'id': f's{i}', 'start': float(i), 'end': float(i) + 1.0, 'speaker': 'S1', 'translation': khmer_line}
+        for i in range(20)
+    ]
+    groups = segment_tts.smart_edge_groups(segments, lambda _: 'km-KH-PisethNeural', language='km')
+    assert all(len(g) <= segment_tts.SMART_EDGE_KHMER_MAX_LINES for g in groups)
+    for g in groups:
+        joined = '\n'.join(segments[i]['translation'] for i in g)
+        assert len(joined) <= segment_tts.SMART_EDGE_KHMER_MAX_CHARS
+        assert len(joined.encode('utf-8')) <= segment_tts.SMART_EDGE_KHMER_MAX_UTF8_BYTES
 
 
 def test_dedupe_collapses_duplicates_and_fans_out_in_order(monkeypatch, tmp_path, caplog):

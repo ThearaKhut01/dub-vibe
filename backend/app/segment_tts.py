@@ -74,26 +74,35 @@ def group_lines_for_tts(segments: list[dict[str, Any]], voice_of: Callable[[int]
 
 SMART_EDGE_MAX_LINES = 16
 SMART_EDGE_MAX_CHARS = 1200
+SMART_EDGE_KHMER_MAX_LINES = 8
+SMART_EDGE_KHMER_MAX_CHARS = 600
+SMART_EDGE_KHMER_MAX_UTF8_BYTES = 1800
+
+
+def _is_khmer_text(text: str) -> bool:
+    return any('\u1780' <= ch <= '\u17ff' for ch in text)
 
 
 def smart_edge_groups(
     segments: list[dict[str, Any]],
     voice_of: Callable[[int], str],
     *,
-    max_lines: int = SMART_EDGE_MAX_LINES,
-    max_chars: int = SMART_EDGE_MAX_CHARS,
+    max_lines: int | None = None,
+    max_chars: int | None = None,
+    max_utf8_bytes: int | None = None,
+    language: str = '',
     can_merge: Callable[[int], bool] | None = None,
 ) -> list[list[int]]:
-    """Batch up to `max_lines` / `max_chars` same-voice lines into one Edge TTS request.
+    """Batch same-voice lines into one Edge TTS request, bucketed by voice across the script.
 
-    Buckets by voice across the whole script (ignoring timeline adjacency and silence
-    gaps) because Edge's SentenceBoundary slicer cuts each line back into its own MP3
-    placed at its exact original timestamp. In alternating multi-speaker dialogue this
-    keeps full batches instead of degrading to 1 line per request.
+    Uses tighter caps for Khmer (8 lines / 600 chars / 1800 UTF-8 bytes) to stay
+    well inside Microsoft Edge's single SSML frame limit for 3-byte Khmer script,
+    and 16 lines / 1200 chars for non-Khmer languages.
     """
+    lang_is_khmer = str(language or '').strip().lower() in ('km', 'khmer')
     groups: list[list[int]] = []
-    # Maps voice -> (group_index, char_count) for the currently open batch of that voice.
-    open_by_voice: dict[str, tuple[int, int]] = {}
+    # Maps voice -> (group_index, char_count, utf8_bytes) for the currently open batch.
+    open_by_voice: dict[str, tuple[int, int, int]] = {}
     for index, segment in enumerate(segments):
         text = str(segment.get('translation') or '').strip()
         mergeable = (can_merge is None or can_merge(index)) and bool(text)
@@ -102,17 +111,29 @@ def smart_edge_groups(
             open_by_voice.clear()
             continue
         voice = voice_of(index)
+        is_khmer = lang_is_khmer or voice.lower().startswith('km-') or _is_khmer_text(text)
+        eff_lines = max_lines if max_lines is not None else (
+            SMART_EDGE_KHMER_MAX_LINES if is_khmer else SMART_EDGE_MAX_LINES
+        )
+        eff_chars = max_chars if max_chars is not None else (
+            SMART_EDGE_KHMER_MAX_CHARS if is_khmer else SMART_EDGE_MAX_CHARS
+        )
+        eff_bytes = max_utf8_bytes if max_utf8_bytes is not None else (
+            SMART_EDGE_KHMER_MAX_UTF8_BYTES if is_khmer else 0
+        )
+        text_bytes = len(text.encode('utf-8'))
         active = open_by_voice.get(voice)
         if active is not None:
-            group_idx, chars = active
+            group_idx, chars, nbytes = active
             bucket = groups[group_idx]
-            if len(bucket) < max_lines and chars + 1 + len(text) <= max_chars:
+            within_bytes = (eff_bytes <= 0) or (nbytes + 1 + text_bytes <= eff_bytes)
+            if len(bucket) < eff_lines and chars + 1 + len(text) <= eff_chars and within_bytes:
                 bucket.append(index)
-                open_by_voice[voice] = (group_idx, chars + 1 + len(text))
+                open_by_voice[voice] = (group_idx, chars + 1 + len(text), nbytes + 1 + text_bytes)
                 continue
         new_idx = len(groups)
         groups.append([index])
-        open_by_voice[voice] = (new_idx, len(text))
+        open_by_voice[voice] = (new_idx, len(text), text_bytes)
     return groups
 
 
