@@ -343,3 +343,132 @@ def test_persistent_wss_retries_429_with_1_2_4_backoff(monkeypatch):
 
     assert waits == [1.0, 2.0, 4.0]
 
+
+def test_dedupe_collapses_duplicates_and_fans_out_in_order(monkeypatch, tmp_path, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger='backend.app.providers')
+    unique, index_map, hits = providers._dedupe_edge_lines(
+        ['Hello.', '  World.  ', 'Hello.', 'Again.', 'World.'],
+        'en-US-GuyNeural', '+0%', '+0Hz',
+    )
+    assert unique == ['Hello.', '  World.  ', 'Again.']
+    assert index_map == [0, 1, 0, 2, 1]
+    assert hits == 2
+    assert any('collapsed 2 duplicate' in rec.message for rec in caplog.records)
+
+    # End-to-end dedupe inside synthesize_lines with all-duplicate input: synthesized ONCE.
+    calls: list[str] = []
+
+    class Communicate:
+        def __init__(self, text: str, voice: str, **kwargs) -> None:
+            calls.append(text)
+
+        async def save(self, path: str) -> None:
+            Path(path).write_bytes(_frame() * 20)
+
+    monkeypatch.setitem(sys.modules, 'edge_tts', types.SimpleNamespace(Communicate=Communicate))
+    monkeypatch.setattr(providers.asyncio, 'sleep', _no_sleep)
+    monkeypatch.setattr(providers, '_audio_has_sound', lambda _p: True)
+
+    outs = [str(tmp_path / f'{i}.mp3') for i in range(3)]
+    res = asyncio.run(providers.EdgeTTSProvider().synthesize_lines(
+        ['Same line.', '  Same line.  ', 'Same line.'],
+        'en-US-GuyNeural', outs, 'English',
+    ))
+    assert calls == ['Same line.'], 'identical lines must be synthesized only once'
+    assert len(res) == 3
+    assert [r['output'] for r in res] == outs
+    assert all(Path(p).read_bytes() == _frame() * 20 for p in outs)
+
+
+def test_sentence_splitter_edge_cases():
+    # Short text stays as a single chunk.
+    assert providers._split_sentences('Short line. Second sentence.', max_chars=200) == [
+        'Short line. Second sentence.'
+    ]
+    # Long text splits on ., !, ?, ..., keeping punctuation & quotes, skipping decimals & abbreviations.
+    long_text = (
+        'Dr. Smith measured 3.14 meters in the lab, e.g. near the wall. '
+        'Wait... did you see that?! '
+        'She shouted "Stop!" and ran away… '
+        'Then everything went quiet for a very long moment indeed.'
+    )
+    parts = providers._split_sentences(long_text, max_chars=80)
+    assert parts == [
+        'Dr. Smith measured 3.14 meters in the lab, e.g. near the wall.',
+        'Wait...',
+        'did you see that?!',
+        'She shouted "Stop!"',
+        'and ran away…',
+        'Then everything went quiet for a very long moment indeed.',
+    ]
+
+    # SentenceBoundary metadata is preferred over regex splitting when present.
+    events = [(0, 10_000_000, 'First part.'), (10_000_000, 10_000_000, 'Second part.')]
+    assert providers._split_by_boundary_events('ignored text', events) == ['First part.', 'Second part.']
+
+
+def _parse_srt(srt_text: str) -> list[tuple[int, int, int, str]]:
+    """Strict SRT parser returning [(index, start_ms, end_ms, text), ...]."""
+    import re
+
+    ts_re = re.compile(r'^(\d{2}):(\d{2}):(\d{2}),(\d{3}) --> (\d{2}):(\d{2}):(\d{2}),(\d{3})$')
+    cues: list[tuple[int, int, int, str]] = []
+    for block in [b.strip() for b in srt_text.strip().split('\n\n') if b.strip()]:
+        lines = block.splitlines()
+        assert len(lines) >= 3, f'malformed SRT block: {block!r}'
+        idx = int(lines[0])
+        m = ts_re.match(lines[1])
+        assert m is not None, f'invalid SRT timestamp: {lines[1]!r}'
+        h1, m1, s1, ms1, h2, m2, s2, ms2 = (int(g) for g in m.groups())
+        start_ms = ((h1 * 60 + m1) * 60 + s1) * 1000 + ms1
+        end_ms = ((h2 * 60 + m2) * 60 + s2) * 1000 + ms2
+        cues.append((idx, start_ms, end_ms, '\n'.join(lines[2:])))
+    return cues
+
+
+def test_srt_builder_and_fallback_parse_back_valid():
+    # Line 1 has real WordBoundary events; Line 2 has no boundaries (falls back to even word distribution).
+    srt = providers._build_srt([
+        ('Hello world', [(1_000_000, 3_000_000, 'Hello'), (4_500_000, 4_000_000, 'world')], 1.0),
+        ('One two three', [], 1.5),
+    ])
+    cues = _parse_srt(srt)
+    assert [c[0] for c in cues] == [1, 2, 3, 4, 5]
+    assert [c[3] for c in cues] == ['Hello', 'world', 'One', 'two', 'three']
+    # Verify monotonic timestamps and valid intervals.
+    prev_end = 0
+    for _, start_ms, end_ms, _ in cues:
+        assert end_ms > start_ms
+        assert start_ms >= prev_end
+        prev_end = end_ms
+    # Line 2 starts at >= 1000 ms and ends at ~2500 ms.
+    assert cues[2][1] >= 1000
+    assert cues[-1][2] == 2500
+
+
+def test_loudness_pcm_rms_gain_math_on_known_signal():
+    import math
+    import numpy as np
+
+    sr = 24000
+    t = np.arange(sr) / sr
+    # Sine wave with RMS at -26 dBFS (peak amplitude = sqrt(2) * 10^(-26/20) * 32768).
+    target_rms_lin = 10.0 ** (-26.0 / 20.0)
+    amp = target_rms_lin * math.sqrt(2.0) * 32768.0
+    pcm = np.round(amp * np.sin(2.0 * math.pi * 440.0 * t)).astype(np.int16).tobytes()
+
+    norm_pcm, applied_db = providers._normalize_pcm_rms(pcm, sample_width=2, target_lufs=-16.0)
+    assert applied_db == pytest.approx(10.0, abs=0.1)
+
+    out_samples = np.frombuffer(norm_pcm, dtype=np.int16).astype(np.float64)
+    out_rms_db = 20.0 * math.log10(float(np.sqrt(np.mean(out_samples * out_samples))) / 32768.0)
+    assert out_rms_db == pytest.approx(-16.0, abs=0.1)
+
+    # Silence returns unchanged with 0.0 dB gain.
+    silence = (b'\x00\x00' * 1000)
+    out_sil, sil_db = providers._normalize_pcm_rms(silence, sample_width=2, target_lufs=-16.0)
+    assert out_sil == silence and sil_db == 0.0
+
+

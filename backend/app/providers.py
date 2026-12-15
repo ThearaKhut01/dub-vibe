@@ -5,10 +5,12 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import random
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -2371,12 +2373,15 @@ def _parse_edge_headers(raw: str) -> dict[str, str]:
 
 
 class _PendingEdgeTurn:
-    __slots__ = ('future', 'audio', 'events')
+    __slots__ = ('future', 'audio', 'sentence_events', 'word_events')
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self.future: asyncio.Future[tuple[bytes, list[tuple[int, int, str]]]] = loop.create_future()
+        self.future: asyncio.Future[
+            tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]]
+        ] = loop.create_future()
         self.audio = bytearray()
-        self.events: list[tuple[int, int, str]] = []
+        self.sentence_events: list[tuple[int, int, str]] = []
+        self.word_events: list[tuple[int, int, str]] = []
 
 
 class _PersistentEdgeWSSClient:
@@ -2436,7 +2441,7 @@ class _PersistentEdgeWSSClient:
                 'Content-Type:application/json; charset=utf-8\r\n'
                 'Path:speech.config\r\n\r\n'
                 '{"context":{"synthesis":{"audio":{"metadataoptions":'
-                '{"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"false"},'
+                '{"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"true"},'
                 '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n'
             )
             await ws.send_str(speech_config)
@@ -2482,17 +2487,25 @@ class _PersistentEdgeWSSClient:
                                     if mtype in ('SentenceBoundary', 'WordBoundary'):
                                         mdata = item.get('Data') or {}
                                         text_obj = mdata.get('text') or {}
-                                        turn.events.append((
+                                        entry = (
                                             int(mdata.get('Offset', 0)),
                                             int(mdata.get('Duration', 0)),
                                             str(text_obj.get('Text', '')),
-                                        ))
+                                        )
+                                        if mtype == 'SentenceBoundary':
+                                            turn.sentence_events.append(entry)
+                                        else:
+                                            turn.word_events.append(entry)
                             except (ValueError, TypeError, KeyError):
                                 pass
                     elif path == 'turn.end':
                         turn = self._pending.pop(req_id, None)
                         if turn is not None and not turn.future.done():
-                            turn.future.set_result((bytes(turn.audio), list(turn.events)))
+                            turn.future.set_result((
+                                bytes(turn.audio),
+                                list(turn.sentence_events),
+                                list(turn.word_events),
+                            ))
                 elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
                     close_error = _EdgeWSSClosedError(f'Edge WebSocket closed (code={ws.close_code})')
                     break
@@ -2520,7 +2533,7 @@ class _PersistentEdgeWSSClient:
     async def _send_turn_once(
         self, text: str, voice: str, *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%',
         timeout: float = EDGE_REQUEST_TIMEOUT, ws: Any = None,
-    ) -> tuple[bytes, list[tuple[int, int, str]]]:
+    ) -> tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]]:
         if ws is None:
             ws = await self._ensure_connected()
         elif getattr(ws, 'closed', True):
@@ -2539,19 +2552,19 @@ class _PersistentEdgeWSSClient:
         )
         try:
             await ws.send_str(frame)
-            audio, events = await asyncio.wait_for(turn.future, timeout=timeout)
+            audio, sent_events, word_events = await asyncio.wait_for(turn.future, timeout=timeout)
         except BaseException:
             self._pending.pop(req_id, None)
             raise
         if not audio:
             raise NoAudioReceived('No audio was received. Please verify that your parameters are correct.')
-        return audio, events
+        return audio, sent_events, word_events
 
-    async def synthesize_turn(
+    async def synthesize_turn_with_boundaries(
         self, text: str, voice: str, *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%',
         timeout: float = EDGE_REQUEST_TIMEOUT,
-    ) -> tuple[bytes, list[tuple[int, int, str]]]:
-        """Send one SSML turn on the persistent socket; reconnect on mid-turn drop (1s, 2s, 4s)."""
+    ) -> tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]]:
+        """Send one SSML turn on the persistent socket, returning (audio, sentence_events, word_events)."""
         last_error: Exception | None = None
         for attempt in range(_EDGE_WSS_MAX_RETRIES + 1):
             try:
@@ -2571,6 +2584,16 @@ class _PersistentEdgeWSSClient:
                 await asyncio.sleep(_EDGE_WSS_BACKOFF[attempt])
         assert last_error is not None
         raise last_error
+
+    async def synthesize_turn(
+        self, text: str, voice: str, *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%',
+        timeout: float = EDGE_REQUEST_TIMEOUT,
+    ) -> tuple[bytes, list[tuple[int, int, str]]]:
+        """Send one SSML turn on the persistent socket; reconnect on mid-turn drop (1s, 2s, 4s)."""
+        audio, sent_events, word_events = await self.synthesize_turn_with_boundaries(
+            text, voice, rate=rate, pitch=pitch, volume=volume, timeout=timeout,
+        )
+        return audio, (sent_events or word_events)
 
     async def synthesize_batch(
         self, items: list[tuple[str, str]], *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%',
@@ -2605,7 +2628,8 @@ class _PersistentEdgeWSSClient:
                             raise outcome
                         retryable_error = outcome
                     else:
-                        results[idx] = outcome
+                        audio, sent_events, word_events = outcome
+                        results[idx] = (audio, sent_events or word_events)
                 if retryable_error is None:
                     break
                 await self._drop_socket()
@@ -2896,6 +2920,334 @@ def edge_voice_options(language: str) -> list[dict[str, str]]:
     return options
 
 
+EDGE_SENTENCE_CHUNK_CHARS = 200
+EDGE_MAX_CHUNK_CONCURRENCY = 4
+EDGE_DEFAULT_TARGET_LUFS = -16.0
+
+_COMMON_ABBREVS = frozenset({
+    'mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'st', 'vs', 'etc', 'e.g', 'i.e',
+})
+_SENTENCE_BOUNDARY_RE = re.compile(
+    r'(\.\.\.|…|[.!?។。！？]+)(["\'”’)\]]*)(?=\s+|$)'
+)
+_LOUDNORM_JSON_RE = re.compile(r'\{[^{}]*"input_i"[^{}]*\}', re.DOTALL)
+
+
+def _dedupe_edge_lines(
+    lines: list[str], voice: str, rate: str = '+0%', pitch: str = '+0Hz',
+) -> tuple[list[str], list[int], int]:
+    """Collapse identical (text.strip(), voice, rate, pitch) lines.
+
+    Returns (unique_lines, index_map, duplicate_hits) where index_map[orig_i]
+    gives the index in unique_lines for original line orig_i.
+    """
+    seen: dict[tuple[str, str, str, str], int] = {}
+    unique: list[str] = []
+    index_map: list[int] = []
+    for line in lines:
+        key = (line.strip(), voice, rate, pitch)
+        existing = seen.get(key)
+        if existing is None:
+            existing = len(unique)
+            seen[key] = existing
+            unique.append(line)
+        index_map.append(existing)
+    dup_hits = len(lines) - len(unique)
+    if dup_hits > 0:
+        logger.debug(
+            'Edge TTS dedupe: collapsed %d duplicate line(s) (%d unique of %d)',
+            dup_hits, len(unique), len(lines),
+        )
+    return unique, index_map, dup_hits
+
+
+def _split_sentences(text: str, max_chars: int = EDGE_SENTENCE_CHUNK_CHARS) -> list[str]:
+    """Split text longer than `max_chars` on sentence boundaries, keeping punctuation.
+
+    Does not split decimals (3.14) or common abbreviations (Dr., Mr., e.g.).
+    Returns [text.strip()] when already within `max_chars` or when no boundary exists.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return []
+    if len(stripped) <= max_chars:
+        return [stripped]
+    parts: list[str] = []
+    start = 0
+    for match in _SENTENCE_BOUNDARY_RE.finditer(stripped):
+        punct = match.group(1)
+        end = match.end()
+        if punct == '.':
+            # Skip decimals like "3.14"
+            if match.start() > 0 and end < len(stripped) and stripped[match.start() - 1].isdigit() and stripped[end].isdigit():
+                continue
+            # Skip common abbreviations like "Dr." or "e.g."
+            before = stripped[start:match.start()]
+            last_word = before.rsplit(None, 1)[-1].lstrip('"\'([') if before.strip() else ''
+            if last_word.lower() in _COMMON_ABBREVS:
+                continue
+        piece = stripped[start:end].strip()
+        if piece:
+            parts.append(piece)
+        start = end
+    tail = stripped[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts or [stripped]
+
+
+def _split_by_boundary_events(text: str, events: list[tuple[int, int, str]]) -> list[str]:
+    """Prefer SentenceBoundary metadata segments when already available, else regex split."""
+    extracted = [str(seg_text).strip() for _, _, seg_text in events if str(seg_text).strip()]
+    return extracted if extracted else _split_sentences(text)
+
+
+def _mp3_bytes_duration_seconds(data: bytes) -> float:
+    """Compute playing time in seconds of an MPEG frame byte stream."""
+    n = len(data)
+    pos = 0
+    if data[:3] == b'ID3' and n >= 10:
+        size = ((data[6] & 0x7F) << 21) | ((data[7] & 0x7F) << 14) | ((data[8] & 0x7F) << 7) | (data[9] & 0x7F)
+        pos = 10 + size + (10 if data[5] & 0x10 else 0)
+    total = 0.0
+    while pos + 4 <= n:
+        if data[pos] == 0xFF and (data[pos + 1] & 0xE0) == 0xE0:
+            header = data[pos:pos + 4]
+            length = _mp3_frame_length(header)
+            seconds = _mp3_frame_seconds(header) if length else None
+            if length and seconds is not None and pos + length <= n:
+                total += seconds
+                pos += length
+                continue
+        break
+    return total
+
+
+async def _synthesize_chunked_turn(
+    client: _PersistentEdgeWSSClient,
+    text: str,
+    voice: str,
+    *,
+    rate: str = '+0%',
+    pitch: str = '+0Hz',
+    max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
+    timeout: float = EDGE_BATCH_TIMEOUT,
+) -> tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]]:
+    """Synthesize a line, splitting long lines (> max_chunk_chars) into pipelined sentence turns.
+
+    Up to EDGE_MAX_CHUNK_CONCURRENCY (4) sentence turns run in flight on the same
+    persistent WebSocket. Concatenates MP3 chunks in sentence order and offsets
+    boundary events by cumulative chunk duration so timestamps stay monotonic.
+    """
+    chunks = _split_sentences(text, max_chars=max_chunk_chars)
+    if len(chunks) <= 1:
+        return await client.synthesize_turn_with_boundaries(
+            text, voice, rate=rate, pitch=pitch, timeout=timeout,
+        )
+    sem = asyncio.Semaphore(EDGE_MAX_CHUNK_CONCURRENCY)
+
+    async def _run_chunk(chunk_text: str) -> tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]]:
+        async with sem:
+            return await client.synthesize_turn_with_boundaries(
+                chunk_text, voice, rate=rate, pitch=pitch, timeout=timeout,
+            )
+
+    chunk_results = await asyncio.gather(*(_run_chunk(c) for c in chunks))
+    combined_audio = bytearray()
+    combined_sentences: list[tuple[int, int, str]] = []
+    combined_words: list[tuple[int, int, str]] = []
+    offset_ticks = 0
+    for audio_bytes, sent_events, word_events in chunk_results:
+        combined_audio.extend(audio_bytes)
+        for off, dur, txt in sent_events:
+            combined_sentences.append((off + offset_ticks, dur, txt))
+        for off, dur, txt in word_events:
+            combined_words.append((off + offset_ticks, dur, txt))
+        offset_ticks += int(round(_mp3_bytes_duration_seconds(audio_bytes) * _TICKS_PER_SECOND))
+    return bytes(combined_audio), combined_sentences, combined_words
+
+
+def _normalize_pcm_rms(
+    pcm: bytes, sample_width: int = 2, *, target_lufs: float = EDGE_DEFAULT_TARGET_LUFS,
+    peak_ceiling_db: float = -1.0,
+) -> tuple[bytes, float]:
+    """Adjust int16 PCM loudness toward `target_lufs` using RMS gain with peak limiting.
+
+    Returns (normalized_pcm_bytes, applied_gain_db). Silent buffers return unchanged.
+    """
+    if not pcm or sample_width != 2:
+        return pcm, 0.0
+    import numpy as np
+
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float64)
+    if samples.size == 0:
+        return pcm, 0.0
+    full_scale = 32768.0
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    peak = float(np.max(np.abs(samples)))
+    if rms <= 0.0 or peak <= 0.0:
+        return pcm, 0.0
+    rms_db = 20.0 * math.log10(rms / full_scale)
+    peak_db = 20.0 * math.log10(peak / full_scale)
+    desired_gain_db = target_lufs - rms_db
+    max_safe_gain_db = peak_ceiling_db - peak_db
+    applied_gain_db = min(desired_gain_db, max_safe_gain_db)
+    linear = 10.0 ** (applied_gain_db / 20.0)
+    scaled = np.clip(np.round(samples * linear), -32768, 32767).astype(np.int16)
+    return scaled.tobytes(), applied_gain_db
+
+
+def _find_edge_ffmpeg() -> str | None:
+    found = shutil.which('ffmpeg') or shutil.which('ffmpeg.exe')
+    if found:
+        return found
+    try:
+        bundled = get_app_root() / 'tools' / 'ffmpeg' / 'bin' / ('ffmpeg.exe' if sys.platform == 'win32' else 'ffmpeg')
+        if bundled.is_file():
+            return str(bundled)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _normalize_mp3_loudness(
+    path: Path, *, target_lufs: float = EDGE_DEFAULT_TARGET_LUFS, ffmpeg: str | None = None,
+) -> bool:
+    """Normalize an MP3 clip to `target_lufs` (default -16 LUFS).
+
+    Uses two-pass ffmpeg `loudnorm` when available; falls back to PyAV decode +
+    `_normalize_pcm_rms` + re-encode. Skips silently if neither tool is available.
+    """
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    ffmpeg_bin = ffmpeg or _find_edge_ffmpeg()
+    if ffmpeg_bin:
+        try:
+            pass1 = subprocess.run(
+                [
+                    ffmpeg_bin, '-hide_banner', '-i', str(path),
+                    '-af', f'loudnorm=I={target_lufs}:TP=-1.5:LRA=11:print_format=json',
+                    '-f', 'null', '-',
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            match = _LOUDNORM_JSON_RE.search(pass1.stderr or '')
+            if match:
+                stats = json.loads(match.group(0))
+                input_i = str(stats.get('input_i', ''))
+                if input_i and input_i.lower() not in ('-inf', 'inf', 'nan'):
+                    temp = path.with_name(f'{path.stem}.norm{path.suffix}')
+                    af = (
+                        f"loudnorm=I={target_lufs}:TP=-1.5:LRA=11:"
+                        f"measured_I={stats['input_i']}:measured_TP={stats['input_tp']}:"
+                        f"measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}:"
+                        f"offset={stats['target_offset']}:linear=true"
+                    )
+                    pass2 = subprocess.run(
+                        [
+                            ffmpeg_bin, '-y', '-hide_banner', '-i', str(path),
+                            '-af', af, '-ar', '24000', '-b:a', '48k',
+                            '-write_xing', '0', '-id3v2_version', '0', str(temp),
+                        ],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    if pass2.returncode == 0 and temp.is_file() and temp.stat().st_size > 0:
+                        os.replace(temp, path)
+                        return True
+                    temp.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001 - fall back to PyAV or skip silently
+            pass
+    # Pure-Python / PyAV fallback when ffmpeg is absent.
+    try:
+        import av
+        import numpy as np
+
+        with av.open(str(path), mode='r') as inp:
+            stream = inp.streams.audio[0]
+            rate = stream.rate or 24000
+            chunks: list[np.ndarray] = []
+            resampler = av.AudioResampler(format='s16', layout='mono', rate=rate)
+            for frame in inp.decode(stream):
+                for rframe in resampler.resample(frame):
+                    chunks.append(rframe.to_ndarray().reshape(-1))
+        if not chunks:
+            return False
+        pcm = np.concatenate(chunks).astype(np.int16).tobytes()
+        norm_pcm, _ = _normalize_pcm_rms(pcm, sample_width=2, target_lufs=target_lufs)
+        arr = np.frombuffer(norm_pcm, dtype=np.int16).reshape(1, -1)
+        temp = path.with_name(f'{path.stem}.norm{path.suffix}')
+        with av.open(str(temp), mode='w', format='mp3') as out:
+            ostream = out.add_stream('mp3', rate=rate)
+            ostream.bit_rate = 48000
+            aframe = av.AudioFrame.from_ndarray(arr, format='s16', layout='mono')
+            aframe.sample_rate = rate
+            for pkt in ostream.encode(aframe):
+                out.mux(pkt)
+            for pkt in ostream.encode(None):
+                out.mux(pkt)
+        if temp.is_file() and temp.stat().st_size > 0:
+            os.replace(temp, path)
+            return True
+        temp.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _format_srt_timestamp(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000.0)))
+    hours, rem = divmod(ms_total, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1_000)
+    return f'{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}'
+
+
+def _build_srt(line_entries: list[tuple[str, list[tuple[int, int, str]], float]]) -> str:
+    """Build valid SRT text from per-line (text, boundary_events, duration_seconds).
+
+    When a line has no boundary events, distributes its duration evenly across
+    its whitespace-separated words. Timestamps are monotonically non-decreasing.
+    """
+    blocks: list[str] = []
+    cue_index = 1
+    cursor = 0.0
+    last_end = 0.0
+    for text, events, duration in line_entries:
+        dur = max(0.0, float(duration))
+        cues: list[tuple[float, float, str]] = []
+        if events:
+            for off, ev_dur, token in events:
+                label = str(token).strip()
+                if not label:
+                    continue
+                start = cursor + max(0.0, off / _TICKS_PER_SECOND)
+                end = start + max(0.001, ev_dur / _TICKS_PER_SECOND)
+                cues.append((start, end, label))
+        if not cues:
+            words = text.split()
+            if words:
+                step = (dur if dur > 0.0 else 0.25 * len(words)) / len(words)
+                for idx, word in enumerate(words):
+                    start = cursor + idx * step
+                    end = start + max(0.001, step)
+                    cues.append((start, end, word))
+        for start, end, label in cues:
+            if start < last_end:
+                start = last_end
+            if end <= start:
+                end = start + 0.001
+            blocks.append(
+                f'{cue_index}\n'
+                f'{_format_srt_timestamp(start)} --> {_format_srt_timestamp(end)}\n'
+                f'{label}'
+            )
+            cue_index += 1
+            last_end = end
+        line_end = max(last_end, cursor + dur)
+        cursor = line_end
+    return '\n\n'.join(blocks) + ('\n' if blocks else '')
+
+
 class EdgeTTSProvider(TextToSpeechProvider):
     @staticmethod
     def _unspeakable(text: str, language: str) -> UnspeakableTextError:
@@ -2972,6 +3324,9 @@ class EdgeTTSProvider(TextToSpeechProvider):
 
     async def _request(self, text: str, voice: str, output: Path, *,
                        word_boundaries: bool = False,
+                       rate: str = '+0%',
+                       pitch: str = '+0Hz',
+                       max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
                        on_rate_limited: Callable[[float], None] | None = None) -> list[tuple[int, int, str]]:
         """Speak `text` into `output`. Returns the word timings when asked for.
 
@@ -3006,9 +3361,13 @@ class EdgeTTSProvider(TextToSpeechProvider):
                 if word_boundaries:
                     return await asyncio.wait_for(self._stream(text, voice, output, proxy=proxy), EDGE_BATCH_TIMEOUT)
                 if not use_mock:
-                    audio_bytes, _ = await asyncio.wait_for(
-                        _edge_wss_client(proxy).synthesize_turn(text, voice, timeout=EDGE_REQUEST_TIMEOUT),
-                        EDGE_REQUEST_TIMEOUT,
+                    audio_bytes, _, _ = await asyncio.wait_for(
+                        _synthesize_chunked_turn(
+                            _edge_wss_client(proxy), text, voice,
+                            rate=rate, pitch=pitch, max_chunk_chars=max_chunk_chars,
+                            timeout=EDGE_BATCH_TIMEOUT if len(text) > max_chunk_chars else EDGE_REQUEST_TIMEOUT,
+                        ),
+                        EDGE_BATCH_TIMEOUT if len(text) > max_chunk_chars else EDGE_REQUEST_TIMEOUT,
                     )
                     output.write_bytes(audio_bytes)
                 else:
@@ -3046,7 +3405,11 @@ class EdgeTTSProvider(TextToSpeechProvider):
         return []
 
     async def synthesize(self, text: str, voice: str, output_path: str, language: str,
-                         *, on_rate_limited: Callable[[float], None] | None = None) -> dict:
+                         *, rate: str = '+0%', pitch: str = '+0Hz',
+                         normalize_loudness: bool = True,
+                         target_lufs: float = EDGE_DEFAULT_TARGET_LUFS,
+                         max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
+                         on_rate_limited: Callable[[float], None] | None = None) -> dict:
         if not _text_speakable(text, language, voice):
             # The service deterministically answers NoAudioReceived for text with
             # nothing speakable in it (a leftover untranslated line, punctuation
@@ -3061,7 +3424,10 @@ class EdgeTTSProvider(TextToSpeechProvider):
         last_error: Exception | None = None
         for attempt in range(3):
             try:
-                await self._request(text, selected_voice, output, on_rate_limited=on_rate_limited)
+                await self._request(
+                    text, selected_voice, output, rate=rate, pitch=pitch,
+                    max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                )
                 break
             except (UnspeakableTextError, SpeechRateLimitedError):
                 # Not a reason to try the same request again, and never a reason
@@ -3085,7 +3451,10 @@ class EdgeTTSProvider(TextToSpeechProvider):
                 if alternate:
                     tried.append(alternate)
                     try:
-                        await self._request(text, alternate, output, on_rate_limited=on_rate_limited)
+                        await self._request(
+                            text, alternate, output, rate=rate, pitch=pitch,
+                            max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                        )
                         selected_voice = alternate
                         last_error = None
                     except SpeechRateLimitedError:
@@ -3107,6 +3476,8 @@ class EdgeTTSProvider(TextToSpeechProvider):
             raise SpeechUnavailableError(
                 f'Edge TTS produced no audible audio for {language} ({selected_voice}).'
             )
+        if normalize_loudness and not _using_mock_edge_tts():
+            await asyncio.to_thread(_normalize_mp3_loudness, output, target_lufs=target_lufs)
         return {
             'provider': 'Edge TTS',
             'voice': selected_voice,
@@ -3117,13 +3488,18 @@ class EdgeTTSProvider(TextToSpeechProvider):
 
     async def synthesize_lines(self, lines: list[str], voice: str, output_paths: list[str],
                                language: str, *,
+                               rate: str = '+0%',
+                               pitch: str = '+0Hz',
+                               normalize_loudness: bool = True,
+                               target_lufs: float = EDGE_DEFAULT_TARGET_LUFS,
+                               max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
                                on_rate_limited: Callable[[float], None] | None = None) -> list[dict] | None:
-        """Speak consecutive lines in ONE request and cut the audio back into one clip per line.
+        """Speak lines efficiently and write one clip per line, deduplicating identical lines.
 
-        A run of lines costs a fraction of the requests of speaking them one by
-        one, and the speech flows across the line breaks the way it was written.
-        The service reports when each word starts, so the cut between two lines is
-        made in the pause the speaker really left.
+        Deduplicates on (text.strip(), voice, rate, pitch) before dispatching and
+        fans the resulting audio back out in original order. Long lines (> max_chunk_chars)
+        are split on sentence boundaries and pipelined concurrently on the persistent socket.
+        Short batches use a single joined request cut on boundary timings.
 
         Returns one result per line (the shape `synthesize` returns), or None when
         the lines cannot be cut apart reliably — the caller then speaks them one
@@ -3139,30 +3515,85 @@ class EdgeTTSProvider(TextToSpeechProvider):
         if selected_voice in _VOICES_WITHOUT_WORD_TIMINGS:
             return None
 
+        unique_lines, index_map, _ = _dedupe_edge_lines(lines, selected_voice, rate, pitch)
         first = Path(output_paths[0])
         first.parent.mkdir(parents=True, exist_ok=True)
-        whole = first.with_name(f'{first.stem}.group{first.suffix}')
-        try:
-            words = await self._request('\n'.join(lines), selected_voice, whole,
-                                        word_boundaries=True, on_rate_limited=on_rate_limited)
-            if not words:
-                # This voice reports no word timings; asking again would cost a wasted request every time.
-                _VOICES_WITHOUT_WORD_TIMINGS.add(selected_voice)
-                return None
-            cuts = _line_split_seconds(words, lines)
-            if cuts is None:
-                # Text-specific, so it may pass — but a voice that keeps failing is stopped being asked.
-                streak = _unaligned_streak[selected_voice] = _unaligned_streak.get(selected_voice, 0) + 1
-                if streak >= _UNALIGNED_STREAK_LIMIT:
+        use_mock = _using_mock_edge_tts()
+        has_long_line = any(len(line.strip()) > max_chunk_chars for line in unique_lines)
+
+        unique_pieces: list[bytes] | None = None
+        if len(unique_lines) == 1 or (has_long_line and not use_mock):
+            # Single unique line (all duplicates) or long lines needing sentence chunking:
+            # synthesize each unique line via pipelined persistent WSS turns.
+            if use_mock:
+                tmp_clip = first.with_name(f'{first.stem}.uniq0{first.suffix}')
+                try:
+                    await self._request(
+                        unique_lines[0], selected_voice, tmp_clip,
+                        rate=rate, pitch=pitch, on_rate_limited=on_rate_limited,
+                    )
+                    unique_pieces = [tmp_clip.read_bytes()]
+                finally:
+                    tmp_clip.unlink(missing_ok=True)
+            else:
+                proxy = edge_proxies.next()
+                client = _edge_wss_client(proxy)
+                sem = asyncio.Semaphore(EDGE_MAX_CHUNK_CONCURRENCY)
+
+                async def _speak_unique(u_text: str) -> bytes:
+                    async with sem:
+                        audio_bytes, _, _ = await _synthesize_chunked_turn(
+                            client, u_text, selected_voice,
+                            rate=rate, pitch=pitch, max_chunk_chars=max_chunk_chars,
+                            timeout=EDGE_BATCH_TIMEOUT,
+                        )
+                        return audio_bytes
+
+                unique_pieces = list(await asyncio.gather(*(_speak_unique(u) for u in unique_lines)))
+        else:
+            whole = first.with_name(f'{first.stem}.group{first.suffix}')
+            try:
+                words = await self._request(
+                    '\n'.join(unique_lines), selected_voice, whole,
+                    word_boundaries=True, rate=rate, pitch=pitch, on_rate_limited=on_rate_limited,
+                )
+                if not words:
+                    # This voice reports no word timings; asking again would cost a wasted request every time.
                     _VOICES_WITHOUT_WORD_TIMINGS.add(selected_voice)
-                return None
-            _unaligned_streak.pop(selected_voice, None)
-            pieces = _cut_mp3(whole.read_bytes(), cuts)
-        finally:
-            whole.unlink(missing_ok=True)
-        if pieces is None or len(pieces) != len(lines):
+                    return None
+                cuts = _line_split_seconds(words, unique_lines)
+                if cuts is None:
+                    # Text-specific, so it may pass — but a voice that keeps failing is stopped being asked.
+                    streak = _unaligned_streak[selected_voice] = _unaligned_streak.get(selected_voice, 0) + 1
+                    if streak >= _UNALIGNED_STREAK_LIMIT:
+                        _VOICES_WITHOUT_WORD_TIMINGS.add(selected_voice)
+                    return None
+                _unaligned_streak.pop(selected_voice, None)
+                unique_pieces = _cut_mp3(whole.read_bytes(), cuts)
+            finally:
+                whole.unlink(missing_ok=True)
+
+        if unique_pieces is None or len(unique_pieces) != len(unique_lines):
             return None
-        for piece, output_path in zip(pieces, output_paths):
+
+        # Normalize each unique clip once before fanning out to duplicates.
+        if normalize_loudness and not use_mock:
+            async def _norm_piece(idx: int, raw: bytes) -> bytes:
+                tmp_norm = first.with_name(f'{first.stem}.unorm{idx}{first.suffix}')
+                try:
+                    tmp_norm.write_bytes(raw)
+                    await asyncio.to_thread(_normalize_mp3_loudness, tmp_norm, target_lufs=target_lufs)
+                    return tmp_norm.read_bytes()
+                finally:
+                    tmp_norm.unlink(missing_ok=True)
+
+            unique_pieces = list(await asyncio.gather(*(
+                _norm_piece(i, piece) for i, piece in enumerate(unique_pieces)
+            )))
+
+        for orig_idx, output_path in enumerate(output_paths):
+            piece = unique_pieces[index_map[orig_idx]]
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
             Path(output_path).write_bytes(piece)
             if not _audio_has_sound(output_path):
                 for path in output_paths:
@@ -3172,6 +3603,107 @@ class EdgeTTSProvider(TextToSpeechProvider):
             {'provider': 'Edge TTS', 'voice': selected_voice, 'text': line, 'output': output_path, 'status': 'ok'}
             for line, output_path in zip(lines, output_paths)
         ]
+
+    async def synthesize_lines_with_subtitles(
+        self, lines: list[str], voice: str, output_paths: list[str], language: str, *,
+        rate: str = '+0%',
+        pitch: str = '+0Hz',
+        normalize_loudness: bool = True,
+        target_lufs: float = EDGE_DEFAULT_TARGET_LUFS,
+        max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
+        on_rate_limited: Callable[[float], None] | None = None,
+    ) -> tuple[list[dict], str]:
+        """Synthesize one or more lines and return (clips, srt_text) built from boundary events.
+
+        Deduplicates identical lines, splits long lines (> max_chunk_chars) into
+        pipelined sentence turns on the persistent WSS client, normalizes loudness
+        when enabled, and builds a valid SRT from WordBoundary/SentenceBoundary
+        events (falling back to even word distribution when boundaries are absent).
+        """
+        if len(lines) != len(output_paths) or not lines:
+            raise ValueError('synthesize_lines_with_subtitles needs at least one line and matching output_paths')
+        for line in lines:
+            if not _text_speakable(line, language, voice):
+                raise self._unspeakable(line, language)
+        selected_voice = self._select_voice(voice, language)
+        self._require_voice_for(voice, language)
+
+        unique_lines, index_map, _ = _dedupe_edge_lines(lines, selected_voice, rate, pitch)
+        first = Path(output_paths[0])
+        first.parent.mkdir(parents=True, exist_ok=True)
+        use_mock = _using_mock_edge_tts()
+
+        # Per unique line: (audio_bytes, best_boundary_events, duration_seconds)
+        unique_data: list[tuple[bytes, list[tuple[int, int, str]], float]] = []
+        if use_mock:
+            for idx, u_text in enumerate(unique_lines):
+                tmp_clip = first.with_name(f'{first.stem}.sub{idx}{first.suffix}')
+                try:
+                    events = await self._request(
+                        u_text, selected_voice, tmp_clip,
+                        word_boundaries=True, rate=rate, pitch=pitch, on_rate_limited=on_rate_limited,
+                    )
+                    raw = tmp_clip.read_bytes()
+                finally:
+                    tmp_clip.unlink(missing_ok=True)
+                unique_data.append((raw, events, _mp3_bytes_duration_seconds(raw)))
+        else:
+            proxy = edge_proxies.next()
+            client = _edge_wss_client(proxy)
+            sem = asyncio.Semaphore(EDGE_MAX_CHUNK_CONCURRENCY)
+
+            async def _run_unique(u_text: str) -> tuple[bytes, list[tuple[int, int, str]], float]:
+                async with sem:
+                    audio_bytes, sent_events, word_events = await _synthesize_chunked_turn(
+                        client, u_text, selected_voice,
+                        rate=rate, pitch=pitch, max_chunk_chars=max_chunk_chars,
+                        timeout=EDGE_BATCH_TIMEOUT,
+                    )
+                    events = word_events or sent_events
+                    return audio_bytes, events, _mp3_bytes_duration_seconds(audio_bytes)
+
+            unique_data = list(await asyncio.gather(*(_run_unique(u) for u in unique_lines)))
+
+        if normalize_loudness and not use_mock:
+            async def _norm_entry(
+                idx: int, entry: tuple[bytes, list[tuple[int, int, str]], float],
+            ) -> tuple[bytes, list[tuple[int, int, str]], float]:
+                raw, events, _ = entry
+                tmp_norm = first.with_name(f'{first.stem}.snorm{idx}{first.suffix}')
+                try:
+                    tmp_norm.write_bytes(raw)
+                    await asyncio.to_thread(_normalize_mp3_loudness, tmp_norm, target_lufs=target_lufs)
+                    norm_bytes = tmp_norm.read_bytes()
+                finally:
+                    tmp_norm.unlink(missing_ok=True)
+                return norm_bytes, events, _mp3_bytes_duration_seconds(norm_bytes)
+
+            unique_data = list(await asyncio.gather(*(
+                _norm_entry(i, entry) for i, entry in enumerate(unique_data)
+            )))
+
+        clips: list[dict] = []
+        srt_entries: list[tuple[str, list[tuple[int, int, str]], float]] = []
+        for orig_idx, (line, output_path) in enumerate(zip(lines, output_paths)):
+            raw, events, dur = unique_data[index_map[orig_idx]]
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(output_path).write_bytes(raw)
+            if not _audio_has_sound(output_path):
+                for p in output_paths:
+                    Path(p).unlink(missing_ok=True)
+                raise SpeechUnavailableError(
+                    f'Edge TTS produced no audible audio for {language} ({selected_voice}).'
+                )
+            clips.append({
+                'provider': 'Edge TTS',
+                'voice': selected_voice,
+                'text': line,
+                'output': output_path,
+                'status': 'ok',
+            })
+            srt_entries.append((line, events, dur))
+
+        return clips, _build_srt(srt_entries)
 
 
 def reset_edge_request_state() -> None:
