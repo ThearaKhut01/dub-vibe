@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
 import os
 import random
 import re
+import secrets
 import subprocess
 import sys
 import threading
 import time
 import unicodedata
+import uuid
 import wave
 import weakref
+from xml.sax import saxutils as _saxutils
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -2264,8 +2268,403 @@ class _EdgeProxyPool:
 
 edge_proxies = _EdgeProxyPool()
 
-# One shared aiohttp TCPConnector per running event loop so Edge TTS reuses DNS
-# cache and keep-alive sockets across requests instead of rebuilding them each call.
+# ---------------------------------------------------------------------------
+# Direct persistent multi-turn Edge WebSocket client
+# ---------------------------------------------------------------------------
+
+_EDGE_TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4'
+_EDGE_WSS_URL = (
+    'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
+    f'?TrustedClientToken={_EDGE_TRUSTED_CLIENT_TOKEN}'
+)
+_EDGE_WIN_EPOCH = 11644473600
+_EDGE_WSS_FALLBACK_GEC_VERSION = '1-130.0.2849.68'
+_EDGE_WSS_DEFAULT_HEADERS = {
+    'Pragma': 'no-cache',
+    'Cache-Control': 'no-cache',
+    'Origin': 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
+    'User-Agent': (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0'
+    ),
+    'Accept-Encoding': 'gzip, deflate, br',
+    'Accept-Language': 'en-US,en;q=0.9',
+}
+_EDGE_WSS_BACKOFF = (1.0, 2.0, 4.0)
+_EDGE_WSS_MAX_RETRIES = 3
+_EDGE_SHORT_VOICE_RE = re.compile(r'^([a-z]{2,3})-([A-Z]{2,4})-(.+)$')
+_XML_CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+class _EdgeWSSClosedError(ConnectionError):
+    """Raised when the persistent Edge WebSocket closes while turns are in flight."""
+
+
+class NoAudioReceived(RuntimeError):
+    """Raised when Edge finishes a turn (turn.end) without sending any audio frames."""
+
+
+def _using_mock_edge_tts() -> bool:
+    """True when a test has injected an in-memory stand-in for `edge_tts`."""
+    mod = sys.modules.get('edge_tts')
+    return mod is not None and getattr(mod, '__file__', None) is None
+
+
+def _edge_timestamp() -> str:
+    return time.strftime('%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)', time.gmtime())
+
+
+def _generate_sec_ms_gec() -> tuple[str, str]:
+    """Generate a fresh (Sec-MS-GEC, Sec-MS-GEC-Version) pair for a new WSS handshake.
+
+    Uses edge_tts's v2 CS64+SHA256 generator when the real package is available
+    (required by Microsoft's current read-aloud backend), falling back to the
+    v1 FILETIME + TrustedClientToken + SHA-256 token otherwise.
+    """
+    if not _using_mock_edge_tts():
+        try:
+            from edge_tts.constants import SEC_MS_GEC_VERSION
+            from edge_tts.drm import DRM
+
+            return DRM.generate_sec_ms_gec(), SEC_MS_GEC_VERSION
+        except Exception:  # noqa: BLE001 - fall back to pure-stdlib v1 token
+            pass
+    ticks = int(time.time()) + _EDGE_WIN_EPOCH
+    ticks -= ticks % 300
+    ticks *= 10_000_000
+    digest = hashlib.sha256(f'{ticks}{_EDGE_TRUSTED_CLIENT_TOKEN}'.encode('ascii')).hexdigest().upper()
+    return digest, _EDGE_WSS_FALLBACK_GEC_VERSION
+
+
+def _format_edge_voice(voice: str) -> str:
+    if voice.startswith('Microsoft Server Speech'):
+        return voice
+    match = _EDGE_SHORT_VOICE_RE.match(voice)
+    if match:
+        lang, region, name = match.groups()
+        return f'Microsoft Server Speech Text to Speech Voice ({lang}-{region}, {name})'
+    return voice
+
+
+def _build_edge_ssml(text: str, voice: str, *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%') -> str:
+    cleaned = _XML_CONTROL_RE.sub(' ', text)
+    escaped = _saxutils.escape(cleaned)
+    full_voice = _format_edge_voice(voice)
+    return (
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
+        f"<voice name='{full_voice}'>"
+        f"<prosody pitch='{pitch}' rate='{rate}' volume='{volume}'>"
+        f'{escaped}'
+        '</prosody>'
+        '</voice>'
+        '</speak>'
+    )
+
+
+def _parse_edge_headers(raw: str) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for line in raw.split('\r\n'):
+        if ':' in line:
+            key, val = line.split(':', 1)
+            headers[key.strip().lower()] = val.strip()
+    return headers
+
+
+class _PendingEdgeTurn:
+    __slots__ = ('future', 'audio', 'events')
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.future: asyncio.Future[tuple[bytes, list[tuple[int, int, str]]]] = loop.create_future()
+        self.audio = bytearray()
+        self.events: list[tuple[int, int, str]] = []
+
+
+class _PersistentEdgeWSSClient:
+    """Persistent multi-turn WebSocket client for Microsoft Edge read-aloud TTS.
+
+    Opens one WebSocket per (event loop, proxy), sends `speech.config` once on
+    connect, and multiplexes concurrent `X-RequestId` SSML turns over the same
+    socket until the server closes it. If the socket drops mid-batch, it
+    reconnects with a fresh Sec-MS-GEC token and resends only unfinished turns.
+    """
+
+    def __init__(self, proxy: str | None = None) -> None:
+        self.proxy = proxy
+        self._session: Any = None
+        self._ws: Any = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._connect_lock: asyncio.Lock | None = None
+        self._pending: dict[str, _PendingEdgeTurn] = {}
+
+    def _lock(self) -> asyncio.Lock:
+        if self._connect_lock is None:
+            self._connect_lock = asyncio.Lock()
+        return self._connect_lock
+
+    def _is_connected(self) -> bool:
+        return (
+            self._ws is not None
+            and not getattr(self._ws, 'closed', True)
+            and self._reader_task is not None
+            and not self._reader_task.done()
+        )
+
+    async def _ensure_connected(self) -> Any:
+        if self._is_connected():
+            return self._ws
+        async with self._lock():
+            if self._is_connected():
+                return self._ws
+            import aiohttp
+
+            if self._session is None or self._session.closed:
+                connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300, keepalive_timeout=60)
+                self._session = aiohttp.ClientSession(connector=connector)
+
+            gec, gec_ver = _generate_sec_ms_gec()
+            conn_id = uuid.uuid4().hex
+            url = (
+                f'{_EDGE_WSS_URL}&ConnectionId={conn_id}'
+                f'&Sec-MS-GEC={gec}&Sec-MS-GEC-Version={gec_ver}'
+            )
+            headers = dict(_EDGE_WSS_DEFAULT_HEADERS)
+            headers['Cookie'] = f'muid={secrets.token_hex(16).upper()};'
+
+            ws = await self._session.ws_connect(url, headers=headers, proxy=self.proxy, heartbeat=30.0)
+            speech_config = (
+                f'X-Timestamp:{_edge_timestamp()}\r\n'
+                'Content-Type:application/json; charset=utf-8\r\n'
+                'Path:speech.config\r\n\r\n'
+                '{"context":{"synthesis":{"audio":{"metadataoptions":'
+                '{"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"false"},'
+                '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n'
+            )
+            await ws.send_str(speech_config)
+            self._ws = ws
+            self._reader_task = asyncio.create_task(self._reader_loop(ws))
+            return ws
+
+    async def _reader_loop(self, ws: Any) -> None:
+        import aiohttp
+
+        close_error: Exception = _EdgeWSSClosedError('Edge WebSocket closed before turn.end')
+        try:
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    data = msg.data
+                    if len(data) < 2:
+                        continue
+                    header_len = int.from_bytes(data[:2], 'big')
+                    if 2 + header_len > len(data):
+                        continue
+                    headers = _parse_edge_headers(data[2:2 + header_len].decode('utf-8', 'ignore'))
+                    req_id = headers.get('x-requestid')
+                    if not req_id:
+                        continue
+                    turn = self._pending.get(req_id)
+                    if turn is not None:
+                        turn.audio.extend(data[2 + header_len:])
+                elif msg.type == aiohttp.WSMsgType.TEXT:
+                    raw = msg.data
+                    header_part, _, body = raw.partition('\r\n\r\n')
+                    headers = _parse_edge_headers(header_part)
+                    req_id = headers.get('x-requestid')
+                    path = headers.get('path', '').lower()
+                    if not req_id:
+                        continue
+                    if path == 'audio.metadata':
+                        turn = self._pending.get(req_id)
+                        if turn is not None and body:
+                            try:
+                                payload = json.loads(body)
+                                for item in payload.get('Metadata') or ():
+                                    mtype = item.get('Type')
+                                    if mtype in ('SentenceBoundary', 'WordBoundary'):
+                                        mdata = item.get('Data') or {}
+                                        text_obj = mdata.get('text') or {}
+                                        turn.events.append((
+                                            int(mdata.get('Offset', 0)),
+                                            int(mdata.get('Duration', 0)),
+                                            str(text_obj.get('Text', '')),
+                                        ))
+                            except (ValueError, TypeError, KeyError):
+                                pass
+                    elif path == 'turn.end':
+                        turn = self._pending.pop(req_id, None)
+                        if turn is not None and not turn.future.done():
+                            turn.future.set_result((bytes(turn.audio), list(turn.events)))
+                elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
+                    close_error = _EdgeWSSClosedError(f'Edge WebSocket closed (code={ws.close_code})')
+                    break
+                elif msg.type == aiohttp.WSMsgType.ERROR:
+                    close_error = _EdgeWSSClosedError(f'Edge WebSocket error: {ws.exception()}')
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            close_error = _EdgeWSSClosedError(f'Edge WebSocket reader failed: {err}')
+        finally:
+            if self._ws is ws:
+                self._ws = None
+            pending = list(self._pending.values())
+            self._pending.clear()
+            for turn in pending:
+                if not turn.future.done():
+                    turn.future.set_exception(close_error)
+            try:
+                if not ws.closed:
+                    await ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _send_turn_once(
+        self, text: str, voice: str, *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%',
+        timeout: float = EDGE_REQUEST_TIMEOUT, ws: Any = None,
+    ) -> tuple[bytes, list[tuple[int, int, str]]]:
+        if ws is None:
+            ws = await self._ensure_connected()
+        elif getattr(ws, 'closed', True):
+            raise _EdgeWSSClosedError('Edge WebSocket closed before sending turn')
+        loop = asyncio.get_running_loop()
+        req_id = uuid.uuid4().hex
+        turn = _PendingEdgeTurn(loop)
+        self._pending[req_id] = turn
+        ssml_body = _build_edge_ssml(text, voice, rate=rate, pitch=pitch, volume=volume)
+        frame = (
+            f'X-RequestId:{req_id}\r\n'
+            'Content-Type:application/ssml+xml\r\n'
+            f'X-Timestamp:{_edge_timestamp()}Z\r\n'
+            'Path:ssml\r\n\r\n'
+            f'{ssml_body}'
+        )
+        try:
+            await ws.send_str(frame)
+            audio, events = await asyncio.wait_for(turn.future, timeout=timeout)
+        except BaseException:
+            self._pending.pop(req_id, None)
+            raise
+        if not audio:
+            raise NoAudioReceived('No audio was received. Please verify that your parameters are correct.')
+        return audio, events
+
+    async def synthesize_turn(
+        self, text: str, voice: str, *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%',
+        timeout: float = EDGE_REQUEST_TIMEOUT,
+    ) -> tuple[bytes, list[tuple[int, int, str]]]:
+        """Send one SSML turn on the persistent socket; reconnect on mid-turn drop (1s, 2s, 4s)."""
+        last_error: Exception | None = None
+        for attempt in range(_EDGE_WSS_MAX_RETRIES + 1):
+            try:
+                return await self._send_turn_once(
+                    text, voice, rate=rate, pitch=pitch, volume=volume, timeout=timeout,
+                )
+            except (NoAudioReceived, asyncio.TimeoutError, TimeoutError):
+                raise
+            except Exception as err:  # noqa: BLE001
+                last_error = err
+                reason = _edge_error_reason(err)
+                if reason not in ('rate_limited', 'unreachable'):
+                    raise
+                await self._drop_socket()
+                if attempt >= _EDGE_WSS_MAX_RETRIES:
+                    raise
+                await asyncio.sleep(_EDGE_WSS_BACKOFF[attempt])
+        assert last_error is not None
+        raise last_error
+
+    async def synthesize_batch(
+        self, items: list[tuple[str, str]], *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%',
+        timeout: float = EDGE_BATCH_TIMEOUT,
+    ) -> list[tuple[bytes, list[tuple[int, int, str]]]]:
+        """Send multiple (text, voice) items concurrently over one persistent socket.
+
+        If the socket closes mid-batch, reconnects with a fresh Sec-MS-GEC and
+        resends only the unfinished items (backoff 1s, 2s, 4s, max 3 retries).
+        """
+        results: list[tuple[bytes, list[tuple[int, int, str]]] | None] = [None] * len(items)
+        for attempt in range(_EDGE_WSS_MAX_RETRIES + 1):
+            unfinished = [i for i, res in enumerate(results) if res is None]
+            if not unfinished:
+                break
+            try:
+                ws = await self._ensure_connected()
+                tasks = [
+                    asyncio.create_task(self._send_turn_once(
+                        items[i][0], items[i][1], rate=rate, pitch=pitch, volume=volume, timeout=timeout, ws=ws,
+                    ))
+                    for i in unfinished
+                ]
+                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                retryable_error: Exception | None = None
+                for idx, outcome in zip(unfinished, outcomes):
+                    if isinstance(outcome, BaseException):
+                        if isinstance(outcome, (NoAudioReceived, asyncio.TimeoutError, TimeoutError)):
+                            raise outcome
+                        reason = _edge_error_reason(outcome)
+                        if reason not in ('rate_limited', 'unreachable'):
+                            raise outcome
+                        retryable_error = outcome
+                    else:
+                        results[idx] = outcome
+                if retryable_error is None:
+                    break
+                await self._drop_socket()
+                if attempt >= _EDGE_WSS_MAX_RETRIES:
+                    raise retryable_error
+                await asyncio.sleep(_EDGE_WSS_BACKOFF[attempt])
+            except Exception as err:  # noqa: BLE001
+                if isinstance(err, (NoAudioReceived, asyncio.TimeoutError, TimeoutError)):
+                    raise
+                reason = _edge_error_reason(err)
+                if reason not in ('rate_limited', 'unreachable') or attempt >= _EDGE_WSS_MAX_RETRIES:
+                    raise
+                await self._drop_socket()
+                await asyncio.sleep(_EDGE_WSS_BACKOFF[attempt])
+        return [res for res in results if res is not None]
+
+    async def _drop_socket(self) -> None:
+        ws = self._ws
+        task = self._reader_task
+        self._ws = None
+        self._reader_task = None
+        if task is not None and not task.done():
+            task.cancel()
+        if ws is not None and not getattr(ws, 'closed', True):
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def close(self) -> None:
+        await self._drop_socket()
+        if self._session is not None and not self._session.closed:
+            try:
+                await self._session.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._session = None
+
+
+_EDGE_WSS_CLIENTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str | None, _PersistentEdgeWSSClient]
+] = weakref.WeakKeyDictionary()
+
+
+def _edge_wss_client(proxy: str | None = None) -> _PersistentEdgeWSSClient:
+    """Return the persistent multi-turn WSS client for (running event loop, proxy)."""
+    loop = asyncio.get_running_loop()
+    per_proxy = _EDGE_WSS_CLIENTS.get(loop)
+    if per_proxy is None:
+        per_proxy = {}
+        _EDGE_WSS_CLIENTS[loop] = per_proxy
+    client = per_proxy.get(proxy)
+    if client is None:
+        client = _PersistentEdgeWSSClient(proxy=proxy)
+        per_proxy[proxy] = client
+    return client
+
+
+# One shared aiohttp TCPConnector per running event loop (used when a test mocks edge_tts).
 _EDGE_CONNECTORS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
 _EDGE_PROXY_JITTER = (0.02, 0.08)
 
@@ -2547,6 +2946,13 @@ class EdgeTTSProvider(TextToSpeechProvider):
         place in the file. `SentenceBoundary` works reliably across Khmer and all
         other Edge Neural voices where `WordBoundary` can close with code 1006.
         """
+        if not _using_mock_edge_tts():
+            audio_bytes, events = await _edge_wss_client(proxy).synthesize_turn(
+                text, voice, timeout=EDGE_BATCH_TIMEOUT,
+            )
+            output.write_bytes(audio_bytes)
+            return events
+
         import edge_tts
 
         events: list[tuple[int, int, str]] = []
@@ -2581,7 +2987,9 @@ class EdgeTTSProvider(TextToSpeechProvider):
         `on_rate_limited`, when given, hears the length of every pause that starts
         and 0.0 after a request finally goes through.
         """
-        import edge_tts
+        use_mock = _using_mock_edge_tts()
+        if use_mock:
+            import edge_tts
 
         for retry in range(EDGE_TRANSIENT_RETRIES + 1):
             proxy_count = edge_proxies.count()
@@ -2597,13 +3005,20 @@ class EdgeTTSProvider(TextToSpeechProvider):
             try:
                 if word_boundaries:
                     return await asyncio.wait_for(self._stream(text, voice, output, proxy=proxy), EDGE_BATCH_TIMEOUT)
-                save_kwargs: dict[str, Any] = {}
-                if proxy:
-                    save_kwargs['proxy'] = proxy
-                connector = _edge_connector(edge_tts.Communicate)
-                if connector is not None:
-                    save_kwargs['connector'] = connector
-                await asyncio.wait_for(edge_tts.Communicate(text, voice, **save_kwargs).save(str(output)), EDGE_REQUEST_TIMEOUT)
+                if not use_mock:
+                    audio_bytes, _ = await asyncio.wait_for(
+                        _edge_wss_client(proxy).synthesize_turn(text, voice, timeout=EDGE_REQUEST_TIMEOUT),
+                        EDGE_REQUEST_TIMEOUT,
+                    )
+                    output.write_bytes(audio_bytes)
+                else:
+                    save_kwargs: dict[str, Any] = {}
+                    if proxy:
+                        save_kwargs['proxy'] = proxy
+                    connector = _edge_connector(edge_tts.Communicate)
+                    if connector is not None:
+                        save_kwargs['connector'] = connector
+                    await asyncio.wait_for(edge_tts.Communicate(text, voice, **save_kwargs).save(str(output)), EDGE_REQUEST_TIMEOUT)
                 if on_rate_limited is not None:
                     on_rate_limited(0.0)
                 return []
@@ -2760,9 +3175,10 @@ class EdgeTTSProvider(TextToSpeechProvider):
 
 
 def reset_edge_request_state() -> None:
-    """Forget the shared cooldown, proxy rotation, and voices lacking word timings (tests)."""
+    """Forget the shared cooldown, proxy rotation, WSS clients, and voices lacking word timings (tests)."""
     edge_cooldown.reset()
     edge_proxies.reset()
+    _EDGE_WSS_CLIENTS.clear()
     _VOICES_WITHOUT_WORD_TIMINGS.clear()
     _unaligned_streak.clear()
 

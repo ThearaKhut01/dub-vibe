@@ -177,3 +177,169 @@ def test_mp3_duration_and_has_audio_skip_ffprobe(monkeypatch, tmp_path):
     empty.write_bytes(xing)
     assert tts_service._has_audio(empty) is False
     assert tts_service._audio_seconds(str(empty)) is None
+
+
+class _FakeWSMsg:
+    def __init__(self, msg_type, data):
+        self.type = msg_type
+        self.data = data
+
+
+class _FakeEdgeWS:
+    """In-memory Edge WebSocket that routes X-RequestId turns and can drop mid-batch."""
+
+    def __init__(self, *, drop_after: int | None = None) -> None:
+        self.sent: list[str] = []
+        self.closed = False
+        self.close_code = None
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._drop_after = drop_after
+        self._turns_seen = 0
+
+    async def send_str(self, data: str) -> None:
+        self.sent.append(data)
+        if 'Path:speech.config' in data:
+            return
+        if 'Path:ssml' in data:
+            self._turns_seen += 1
+            header_part = data.partition('\r\n\r\n')[0]
+            headers = providers._parse_edge_headers(header_part)
+            req_id = headers['x-requestid']
+            if self._drop_after is not None and self._turns_seen > self._drop_after:
+                self.closed = True
+                self.close_code = 1006
+                await self._queue.put(_FakeWSMsg(aiohttp.WSMsgType.CLOSE, None))
+                return
+            # Send binary audio frame (2-byte header len + headers + mp3 payload)
+            bin_hdr = f'X-RequestId:{req_id}\r\nContent-Type:audio/mpeg\r\nPath:audio\r\n'.encode('utf-8')
+            payload = len(bin_hdr).to_bytes(2, 'big') + bin_hdr + (_frame() * 5)
+            await self._queue.put(_FakeWSMsg(aiohttp.WSMsgType.BINARY, payload))
+            # Send SentenceBoundary metadata
+            meta = (
+                f'X-RequestId:{req_id}\r\nContent-Type:application/json; charset=utf-8\r\n'
+                'Path:audio.metadata\r\n\r\n'
+                '{"Metadata":[{"Type":"SentenceBoundary","Data":{"Offset":1000000,"Duration":2000000,"text":{"Text":"hi"}}}]}'
+            )
+            await self._queue.put(_FakeWSMsg(aiohttp.WSMsgType.TEXT, meta))
+            # Send turn.end
+            await self._queue.put(_FakeWSMsg(aiohttp.WSMsgType.TEXT, f'X-RequestId:{req_id}\r\nPath:turn.end\r\n\r\n'))
+
+    async def close(self) -> None:
+        self.closed = True
+        await self._queue.put(_FakeWSMsg(aiohttp.WSMsgType.CLOSED, None))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        msg = await self._queue.get()
+        if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+            raise StopAsyncIteration
+        return msg
+
+
+def test_persistent_wss_reuses_one_socket_across_concurrent_batch():
+    sockets: list[_FakeEdgeWS] = []
+    connect_urls: list[str] = []
+
+    class FakeSession:
+        closed = False
+
+        async def ws_connect(self, url, **kwargs):
+            connect_urls.append(url)
+            ws = _FakeEdgeWS()
+            sockets.append(ws)
+            return ws
+
+        async def close(self):
+            self.closed = True
+
+    async def run():
+        client = providers._PersistentEdgeWSSClient()
+        client._session = FakeSession()
+        results = await client.synthesize_batch([
+            ('Line one.', 'en-US-GuyNeural'),
+            ('Line two.', 'en-US-GuyNeural'),
+            ('Line three.', 'en-US-GuyNeural'),
+        ])
+        await client.close()
+        return results
+
+    results = asyncio.run(run())
+    assert len(sockets) == 1, 'all 3 turns must share ONE WebSocket'
+    assert len(connect_urls) == 1 and 'Sec-MS-GEC=' in connect_urls[0]
+    assert sum(1 for s in sockets[0].sent if 'Path:speech.config' in s) == 1
+    assert sum(1 for s in sockets[0].sent if 'Path:ssml' in s) == 3
+    assert len(results) == 3
+    assert all(audio == _frame() * 5 and events == [(1000000, 2000000, 'hi')] for audio, events in results)
+
+
+def test_persistent_wss_reconnects_and_resends_only_unfinished_items(monkeypatch):
+    monkeypatch.setattr(providers.asyncio, 'sleep', _no_sleep)
+    sockets: list[_FakeEdgeWS] = []
+    gecs: list[str] = []
+    gec_counter = iter(['GEC_1', 'GEC_2'])
+    monkeypatch.setattr(providers, '_generate_sec_ms_gec', lambda: (next(gec_counter), '2-143.0.3650.75'))
+
+    class FakeSession:
+        closed = False
+
+        async def ws_connect(self, url, **kwargs):
+            gecs.append(url)
+            # First socket drops after turn 1; second socket completes the remaining turns.
+            ws = _FakeEdgeWS(drop_after=1 if len(sockets) == 0 else None)
+            sockets.append(ws)
+            return ws
+
+        async def close(self):
+            self.closed = True
+
+    async def run():
+        client = providers._PersistentEdgeWSSClient()
+        client._session = FakeSession()
+        results = await client.synthesize_batch([
+            ('First.', 'en-US-GuyNeural'),
+            ('Second.', 'en-US-GuyNeural'),
+            ('Third.', 'en-US-GuyNeural'),
+        ])
+        await client.close()
+        return results
+
+    results = asyncio.run(run())
+    assert len(sockets) == 2
+    assert 'Sec-MS-GEC=GEC_1' in gecs[0] and 'Sec-MS-GEC=GEC_2' in gecs[1]
+    # Second socket only resends the 2 unfinished items, not the already-completed first one.
+    assert sum(1 for s in sockets[1].sent if 'Path:ssml' in s) == 2
+    assert len(results) == 3
+
+
+def test_persistent_wss_retries_429_with_1_2_4_backoff(monkeypatch):
+    waits: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(providers.asyncio, 'sleep', record_sleep)
+
+    class FakeSession:
+        closed = False
+
+        async def ws_connect(self, url, **kwargs):
+            raise client_exceptions.WSServerHandshakeError(None, (), status=429, message='Too Many Requests')
+
+        async def close(self):
+            self.closed = True
+
+    async def run():
+        client = providers._PersistentEdgeWSSClient()
+        client._session = FakeSession()
+        try:
+            await client.synthesize_turn('hello', 'en-US-GuyNeural')
+        finally:
+            await client.close()
+
+    with pytest.raises(client_exceptions.WSServerHandshakeError):
+        asyncio.run(run())
+
+    assert waits == [1.0, 2.0, 4.0]
+
