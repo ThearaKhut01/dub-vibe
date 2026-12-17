@@ -198,6 +198,7 @@ $arguments = @(
   "--exclude-module", "httpx",
   "--hidden-import", "backend.app.local_picker",
   "--hidden-import", "backend.app.account_router",
+  "--hidden-import", "backend.app.edge_egress",
   "--hidden-import", "tkinter",
   "--hidden-import", "tkinter.filedialog",
   "--collect-all", "faster_whisper",
