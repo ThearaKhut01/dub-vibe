@@ -62,6 +62,8 @@ class ProcessingRequest(BaseModel):
     burn_subtitles: bool = False
     preserve_original_audio: bool = True
     original_audio_volume: float = Field(default=0.25, ge=0.0, le=1.0)
+    # Gain applied to the dubbed voice bus after per-phrase dynamic leveling.
+    dub_voice_volume: float = Field(default=1.0, ge=0.1, le=3.0)
     # Movie-style ducking: original audio stays at full volume in gaps and dips
     # to original_audio_volume only while dubbed speech is playing.
     auto_duck: bool = True

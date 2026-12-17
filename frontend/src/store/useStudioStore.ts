@@ -156,6 +156,7 @@ interface StudioState {
     burnSubtitles: boolean;
     preserveOriginalAudio: boolean;
     originalAudioVolume: number;
+    dubVoiceVolume?: number;
     exportMode: 'single' | 'parts' | 'both';
     exportFolder: string | null;
     deliverToFolder: boolean;
@@ -1794,6 +1795,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         burn_subtitles: options.burnSubtitles,
         preserve_original_audio: options.preserveOriginalAudio,
         original_audio_volume: options.originalAudioVolume,
+        dub_voice_volume: options.dubVoiceVolume ?? 1.0,
         export_mode: options.exportMode,
         export_folder: options.exportFolder,
         output_name: options.outputName ?? null,

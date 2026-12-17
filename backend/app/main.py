@@ -3117,6 +3117,25 @@ def _duck_ratio(level: float) -> float:
     return min(50.0, max(1.5, 30.5 / max(30.5 - target_db, 0.5)))
 
 
+def _append_dub_voice_bus(
+    filters: list[str],
+    source_labels: list[str],
+    dub_volume: float,
+    out_label: str,
+) -> None:
+    """Mix dub voice tracks, level speech phrases so quiet TTS drives ducking cleanly, and apply dub gain."""
+    raw_label = f'{out_label}_raw'
+    filters.append(
+        f"{''.join(source_labels)}amix=inputs={len(source_labels)}:duration=longest:normalize=0[{raw_label}]"
+    )
+    # dynaudnorm brings quiet TTS phrases up to clear speech level while keeping silent gaps at 0.
+    gain_chain = 'dynaudnorm=f=150:g=15:p=0.85:m=8.0'
+    clamped = max(0.1, min(3.0, float(dub_volume)))
+    if abs(clamped - 1.0) > 0.001:
+        gain_chain = f'{gain_chain},volume={clamped:.3f}'
+    filters.append(f'[{raw_label}]{gain_chain}[{out_label}]')
+
+
 def _probe_duration(ffprobe: str, media_path: str) -> float:
     probe = subprocess.run(
         [ffprobe, '-v', 'error', '-show_entries', 'format=duration', '-of', 'json', str(media_path)],
@@ -5444,9 +5463,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                     # adelay chains, so they mix in at t=0 without extra delay.
                     command.extend(['-i', str(group_path)])
                     group_labels.append(f'[{group_offset + group_index}:a]')
-                filter_parts.append(
-                    f"{''.join(group_labels)}amix=inputs={len(group_labels)}:duration=longest:normalize=0[voicesmix]"
-                )
+                _append_dub_voice_bus(filter_parts, group_labels, payload.dub_voice_volume, 'voicesmix')
                 # 0% original audio = dub voice only: drop the original track
                 # from the mix entirely instead of "ducking it to zero".
                 use_ducking = (
@@ -5707,12 +5724,10 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                                     f'[{first_bed}:a][{first_bed + 1}:a]amix=inputs=2:duration=longest:normalize=0[pbedbus]'
                                 )
                             part_original_input = '[pbedbus]'
+                        _append_dub_voice_bus(part_filters, voice_labels, payload.dub_voice_volume, 'pvoicesmix')
                         if part_use_ducking:
                             # Same movie-style ducking as the combined export: only
                             # the moments with dub voice dip the bed layers.
-                            part_filters.append(
-                                f"{''.join(voice_labels)}amix=inputs={len(voice_labels)}:duration=longest:normalize=0[pvoicesmix]"
-                            )
                             part_filters.append(f'[pvoicesmix]apad=whole_dur={chunk_duration:.3f}[pvoicespad]')
                             if part_bed_active and payload.original_audio_volume <= 0.02:
                                 # Deepest duck: chain a second compressor pass.
@@ -5736,7 +5751,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                             if part_use_original:
                                 part_filters.append(f'{part_original_input}volume={payload.original_audio_volume:.3f}[osrc]')
                                 mix_labels.append('[osrc]')
-                            mix_labels.extend(voice_labels)
+                            mix_labels.append('[pvoicesmix]')
                         part_filters.append(
                             f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0,"
                             'loudnorm=I=-16:TP=-1.5:LRA=11,'

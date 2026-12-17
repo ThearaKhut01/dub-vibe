@@ -253,11 +253,14 @@ function App() {
     const saved = Number(localStorage.getItem('dubvibe-original-volume') ?? '0.25');
     return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.25;
   });
-  // Separated SFX/music bed has its own default (70%) so muting an unseparated
-  // video to 0% never accidentally crushes separated SFX/music after extraction.
+  // Separated SFX/music bed defaults to 25% so loud background tracks never bury the dub voice.
   const [separatedBedVolume, setSeparatedBedVolume] = useState(() => {
-    const saved = Number(localStorage.getItem('dubvibe-separated-volume') ?? '0.7');
-    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.7;
+    const saved = Number(localStorage.getItem('dubvibe-separated-volume') ?? '0.25');
+    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.25;
+  });
+  const [dubVoiceVolume, setDubVoiceVolume] = useState(() => {
+    const saved = Number(localStorage.getItem('dubvibe-dub-voice-volume') ?? '1.2');
+    return Number.isFinite(saved) && saved >= 0.5 && saved <= 2.5 ? saved : 1.2;
   });
   const [playingStem, setPlayingStem] = useState<'bed' | 'voices' | 'music' | 'sfx' | null>(null);
   const [stemVersion, setStemVersion] = useState(0);
@@ -1341,6 +1344,7 @@ function App() {
               burnSubtitles: burnSubtitles && subtitleSync,
               preserveOriginalAudio,
               originalAudioVolume: effectiveMixVol,
+              dubVoiceVolume,
               exportMode: 'single',
               exportFolder: batchPickedFolder ? null : (batchOutputFolder.trim() || null),
               deliverToFolder: !batchPickedFolder,
@@ -1518,6 +1522,7 @@ function App() {
         burnSubtitles: burnSubtitles && subtitleSync,
         preserveOriginalAudio,
         originalAudioVolume: effectiveOriginalVolume,
+        dubVoiceVolume,
         exportMode: (exportMode as 'single' | 'parts' | 'both'),
         exportFolder: pickedFolder ? null : (exportFolderInput.trim() || defaultExportFolder || null),
         deliverToFolder: !pickedFolder,
@@ -3723,6 +3728,23 @@ function App() {
                 )}
               </div>
               <div className="border-t border-white/10 pt-3">
+                <label className="block text-xs text-slate-400">
+                  Dub voice level: {Math.round(dubVoiceVolume * 100)}%
+                  <input
+                    type="range"
+                    min="0.5"
+                    max="2.5"
+                    step="0.1"
+                    value={dubVoiceVolume}
+                    onChange={(event) => {
+                      const volume = Number(event.target.value);
+                      setDubVoiceVolume(volume);
+                      localStorage.setItem('dubvibe-dub-voice-volume', String(volume));
+                      setExportFiles(null);
+                    }}
+                    className="mt-1.5 mb-3 block w-full accent-sky-500"
+                  />
+                </label>
                 <label className="flex items-center gap-2 text-sm text-slate-200">
                   <input
                     type="checkbox"
