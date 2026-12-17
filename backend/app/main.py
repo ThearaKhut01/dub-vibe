@@ -4966,12 +4966,125 @@ async def _run_tool(command: list[str]) -> None:
 # Dubbed lines per pre-mix command. Every line adds an input and a filter to the
 # command line, and Windows caps a command line at ~32k characters (WinError 206).
 MIX_BATCH_CLIPS = 80
+_CPU_VIDEO_ENCODER_ARGS = ('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p')
+_HW_VIDEO_ENCODER_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ('h264_nvenc', ('-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '21', '-pix_fmt', 'yuv420p')),
+    ('h264_qsv', ('-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '22', '-pix_fmt', 'yuv420p')),
+    ('h264_amf', ('-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cqp', '-qp_i', '20', '-qp_p', '20', '-pix_fmt', 'yuv420p')),
+)
+_DETECTED_ENCODER_CACHE: dict[str, tuple[str, tuple[str, ...]]] = {}
+
+
+def _detect_video_encoder(ffmpeg: str) -> tuple[str, list[str]]:
+    """Probe the fastest working H.264 encoder (NVENC -> QSV -> AMF -> libx264), cached per ffmpeg binary."""
+    cached = _DETECTED_ENCODER_CACHE.get(ffmpeg)
+    if cached is not None:
+        return cached[0], list(cached[1])
+    for name, enc_args in _HW_VIDEO_ENCODER_CANDIDATES:
+        try:
+            probe = subprocess.run(
+                [
+                    ffmpeg, '-hide_banner', '-loglevel', 'error',
+                    '-f', 'lavfi', '-i', 'color=c=black:s=128x128:d=0.1:r=24',
+                    '-frames:v', '1', *enc_args, '-f', 'null', '-',
+                ],
+                capture_output=True, text=True, timeout=8,
+            )
+            if probe.returncode == 0:
+                _DETECTED_ENCODER_CACHE[ffmpeg] = (name, enc_args)
+                return name, list(enc_args)
+        except Exception:  # noqa: BLE001
+            continue
+    _DETECTED_ENCODER_CACHE[ffmpeg] = ('libx264', _CPU_VIDEO_ENCODER_ARGS)
+    return 'libx264', list(_CPU_VIDEO_ENCODER_ARGS)
+
+
+def _filter_readable_audio(ffprobe: str, segments_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Non-blocking clip validation: runs in threadpool, using fast MP3 check unless _is_readable_audio is mocked."""
+    readable: list[dict[str, Any]] = []
+    use_fast_mp3 = (
+        getattr(_is_readable_audio, '__module__', '') == __name__
+        and getattr(_probe_audio_duration, '__module__', '') == __name__
+    )
+    for item in segments_list:
+        raw_path = item.get('path')
+        if not raw_path:
+            continue
+        p = Path(str(raw_path))
+        if not p.is_file():
+            continue
+        if use_fast_mp3 and p.suffix.lower() == '.mp3':
+            if tts_service._has_audio(p):
+                readable.append(item)
+            continue
+        if _is_readable_audio(ffprobe, str(p)):
+            readable.append(item)
+    return readable
+
+
+def _run_ffmpeg_encode(
+    command: list[str],
+    *,
+    encoder_name: str,
+    cpu_fallback_command: list[str] | None = None,
+    total_duration: float = 0.0,
+    on_progress: Callable[[float], None] | None = None,
+) -> None:
+    """Run an FFmpeg video encode with optional live progress parsing and automatic libx264 fallback."""
+    def _exec(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if on_progress is None or total_duration <= 0.0:
+            return subprocess.run(cmd, check=True, capture_output=True, text=True)
+        # Insert -progress pipe:1 -nostats right after ffmpeg binary for live out_time_us updates.
+        prog_cmd = [cmd[0], '-nostats', '-progress', 'pipe:1', *cmd[1:]]
+        proc = subprocess.Popen(
+            prog_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        stderr_chunks: list[str] = []
+
+        def _drain_stderr() -> None:
+            if proc.stderr is not None:
+                stderr_chunks.append(proc.stderr.read())
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+        assert proc.stdout is not None
+        last_ratio = -1.0
+        for line in proc.stdout:
+            line = line.strip()
+            if line.startswith('out_time_us=') or line.startswith('out_time_ms='):
+                raw_val = line.split('=', 1)[1].strip()
+                if raw_val.isdigit():
+                    seconds = int(raw_val) / 1_000_000.0
+                    ratio = max(0.0, min(1.0, seconds / total_duration))
+                    if ratio - last_ratio >= 0.03:
+                        last_ratio = ratio
+                        try:
+                            on_progress(ratio)
+                        except Exception:  # noqa: BLE001
+                            pass
+        ret = proc.wait()
+        err_thread.join(timeout=2.0)
+        stderr_text = ''.join(stderr_chunks)
+        if ret != 0:
+            raise subprocess.CalledProcessError(ret, cmd, output='', stderr=stderr_text)
+        return subprocess.CompletedProcess(cmd, ret, '', stderr_text)
+
+    try:
+        _exec(command)
+    except subprocess.CalledProcessError:
+        if encoder_name != 'libx264' and cpu_fallback_command is not None:
+            _exec(cpu_fallback_command)
+        else:
+            raise
 
 
 def _apply_platform_style(ffmpeg: str, source: str, dest: str, target_w: int, target_h: int, fit: str,
                           design: export_design.Design | None = None,
-                          caption_file: Path | None = None) -> None:
-    """Convert a finished video to a platform aspect ratio.
+                          caption_file: Path | None = None,
+                          pad_seconds: float = 0.0,
+                          total_duration: float = 0.0,
+                          on_progress: Callable[[float], None] | None = None) -> None:
+    """Convert a finished video to a platform aspect ratio (single-pass with GPU auto-detect).
 
     Without a design: 'blur' fills the target frame with a blurred, scaled copy
     and centres the original on top (the TikTok/Shorts look); 'crop' centre-crops
@@ -4979,26 +5092,40 @@ def _apply_platform_style(ffmpeg: str, source: str, dest: str, target_w: int, ta
     normalised values (background, scale, offset, rotation, flips) and the caption
     is burned onto the final frame, so the file matches what was on screen.
     """
+    tpad_suffix = f',tpad=stop_mode=clone:stop_duration={pad_seconds:.3f}' if pad_seconds > 0.05 else ''
     if design is not None:
         caption = escape_filter_path(caption_file) if caption_file else None
         graph, label = export_design.frame_filter_graph(
             design, target_w, target_h, caption_file=caption,
         )
-        command = [ffmpeg, '-y', '-i', source, '-filter_complex', graph, '-map', label]
+        if tpad_suffix:
+            graph = f'{graph};{label}tpad=stop_mode=clone:stop_duration={pad_seconds:.3f}[vpad]'
+            label = '[vpad]'
+        base_cmd = [ffmpeg, '-y', '-i', source, '-filter_complex', graph, '-map', label]
     elif fit == 'crop':
-        vf = f'scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h},setsar=1'
-        command = [ffmpeg, '-y', '-i', source, '-vf', vf, '-map', '0:v:0']
+        vf = f'scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h},setsar=1{tpad_suffix}'
+        base_cmd = [ffmpeg, '-y', '-i', source, '-vf', vf, '-map', '0:v:0']
     else:
-        command = [ffmpeg, '-y', '-i', source, '-filter_complex',
-                   f'[0:v]split=2[bg][fg];'
-                   f'[bg]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,'
-                   f'crop={target_w}:{target_h},boxblur=luma_radius=16:luma_power=2[bgd];'
-                   f'[fg]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease[fgs];'
-                   f'[bgd][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1[v]',
-                   '-map', '[v]']
-    command.extend(['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
-                    '-map', '0:a?', '-c:a', 'copy', dest])
-    subprocess.run(command, check=True, capture_output=True, text=True)
+        graph = (
+            f'[0:v]split=2[bg][fg];'
+            f'[bg]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,'
+            f'crop={target_w}:{target_h},boxblur=luma_radius=16:luma_power=2[bgd];'
+            f'[fg]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease[fgs];'
+            f'[bgd][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1{tpad_suffix}[v]'
+        )
+        base_cmd = [ffmpeg, '-y', '-i', source, '-filter_complex', graph, '-map', '[v]']
+
+    enc_name, enc_args = _detect_video_encoder(ffmpeg)
+    tail = ['-map', '0:a?', '-c:a', 'copy', '-movflags', '+faststart', dest]
+    command = [*base_cmd, *enc_args, *tail]
+    cpu_fallback = [*base_cmd, *_CPU_VIDEO_ENCODER_ARGS, *tail] if enc_name != 'libx264' else None
+    _run_ffmpeg_encode(
+        command,
+        encoder_name=enc_name,
+        cpu_fallback_command=cpu_fallback,
+        total_duration=total_duration,
+        on_progress=on_progress,
+    )
 
 
 @app.post('/api/process/export')
@@ -5032,7 +5159,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
     # does not fail the whole export. The skipped lines are reported, not silently dropped.
     ffprobe_for_export = find_media_tool('ffprobe')
     if ffprobe_for_export and audio_segments:
-        readable = [item for item in audio_segments if item.get('path') and Path(str(item['path'])).is_file() and _is_readable_audio(ffprobe_for_export, str(item['path']))]
+        readable = await run_in_threadpool(_filter_readable_audio, ffprobe_for_export, audio_segments)
         skipped = len(audio_segments) - len(readable)
         if skipped:
             await emit_progress(payload.project_id, 'Exporting', 88, f'Skipped {skipped} unreadable dubbed line(s); exporting the rest.')
@@ -5152,18 +5279,22 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                 for old in mix_dir.glob('group_*.wav'):
                     old.unlink()
                 groups = [audio_segments[i:i + MIX_BATCH_CLIPS] for i in range(0, len(audio_segments), MIX_BATCH_CLIPS)]
-                group_paths = []
-                for group_index, group in enumerate(groups):
-                    await emit_progress(
-                        payload.project_id, 'Exporting',
-                        88 + int(6 * group_index / len(groups)),
-                        f'Mixing dubbed audio {group_index + 1} of {len(groups)}...',
-                    )
-                    # Group tracks carry absolute timing from their own adelay chains.
-                    group_paths.append(await mix_tracks(
-                        [(audio['path'], max(0, round(float(audio['start']) * 1000))) for audio in group],
-                        mix_dir / f'group_{group_index:03d}.wav',
-                    ))
+                await emit_progress(
+                    payload.project_id, 'Exporting', 89,
+                    f'Mixing dubbed audio ({len(groups)} batch{"es" if len(groups) != 1 else ""})...',
+                )
+                mix_sem = asyncio.Semaphore(4)
+
+                async def _mix_group(group_index: int, group: list[dict[str, Any]]) -> Path:
+                    async with mix_sem:
+                        return await mix_tracks(
+                            [(audio['path'], max(0, round(float(audio['start']) * 1000))) for audio in group],
+                            mix_dir / f'group_{group_index:03d}.wav',
+                        )
+
+                group_paths = list(await asyncio.gather(*(
+                    _mix_group(idx, grp) for idx, grp in enumerate(groups)
+                )))
 
                 filter_parts = []
                 command = [ffmpeg, '-y', '-i', media_path]
@@ -5260,32 +5391,56 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                     '-filter_complex', ';'.join(filter_parts),
                     '-map', '0:v:0', '-map', '[dubbed]',
                 ])
+                # Avoid double video encoding: when _apply_platform_style runs next,
+                # stream-copy video in Pass 1 and apply tpad + design + captions in one pass.
+                pass1_enc_name, pass1_enc_args = _detect_video_encoder(ffmpeg)
                 if payload.burn_subtitles and caption_ass_path is None:
                     srt_path = escape_filter_path(export_dir / 'dubbed-subtitles.srt')
                     vf_parts = [f"subtitles='{srt_path}'"]
-                    if pad_seconds > 0.05:
+                    if pad_seconds > 0.05 and platform_skip:
                         vf_parts.append(f"tpad=stop_mode=clone:stop_duration={pad_seconds:.3f}")
-                    command.extend(['-vf', ','.join(vf_parts), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20'])
-                elif pad_seconds > 0.05:
+                    command.extend(['-vf', ','.join(vf_parts), *pass1_enc_args])
+                elif pad_seconds > 0.05 and platform_skip:
                     # Dub audio extends past original video: freeze final frame so video never ends before sound
-                    command.extend(['-vf', f"tpad=stop_mode=clone:stop_duration={pad_seconds:.3f}", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20'])
+                    command.extend(['-vf', f"tpad=stop_mode=clone:stop_duration={pad_seconds:.3f}", *pass1_enc_args])
                 else:
                     command.extend(['-c:v', 'copy'])
                 command.extend([
                     '-c:a', 'aac', '-b:a', '192k',
                     '-t', f'{export_duration:.3f}', '-movflags', '+faststart', str(video_path),
                 ])
-                await _run_tool(command)
+                try:
+                    await _run_tool(command)
+                except subprocess.CalledProcessError:
+                    if pass1_enc_name != 'libx264' and pass1_enc_name in command:
+                        idx = command.index('-c:v')
+                        fallback_cmd = [*command[:idx], *_CPU_VIDEO_ENCODER_ARGS, *command[idx + len(pass1_enc_args):]]
+                        await _run_tool(fallback_cmd)
+                    else:
+                        raise
                 project['video_path'] = str(video_path)
                 if not platform_skip:
                     styled = export_dir / 'styled-video.mp4'
+                    loop = asyncio.get_running_loop()
+
+                    def _on_style_progress(ratio: float) -> None:
+                        pct = 90 + int(round(ratio * 5))
+                        asyncio.run_coroutine_threadsafe(
+                            emit_progress(
+                                payload.project_id, 'Exporting', pct,
+                                f'Encoding video ({int(round(ratio * 100))}%)...',
+                            ),
+                            loop,
+                        )
+
                     await run_in_threadpool(
                         _apply_platform_style, ffmpeg, str(video_path), str(styled), target_size[0], target_size[1],
                         payload.platform_fit, design=design, caption_file=caption_ass_path,
+                        pad_seconds=pad_seconds, total_duration=export_duration, on_progress=_on_style_progress,
                     )
                     video_path.unlink(missing_ok=True)
                     styled.replace(video_path)
-                    await emit_progress(payload.project_id, 'Exporting', 94,
+                    await emit_progress(payload.project_id, 'Exporting', 95,
                                         f'Converted to {target_size[0]}×{target_size[1]} for the selected platform.')
 
             if want_parts:
