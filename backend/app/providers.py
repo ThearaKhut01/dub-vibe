@@ -2450,7 +2450,23 @@ class _PersistentEdgeWSSClient:
             headers = dict(_EDGE_WSS_DEFAULT_HEADERS)
             headers['Cookie'] = f'muid={secrets.token_hex(16).upper()};'
 
-            ws = await self._session.ws_connect(url, headers=headers, proxy=self.proxy, heartbeat=30.0)
+            try:
+                ws = await self._session.ws_connect(url, headers=headers, proxy=self.proxy, heartbeat=30.0)
+            except Exception as err:
+                # HTTP 403 on Edge WSS is often caused by local clock skew against
+                # Microsoft's Date header; adjust DRM clock skew so the next attempt heals.
+                if getattr(err, 'status', None) == 403 and not _using_mock_edge_tts():
+                    try:
+                        from edge_tts.drm import DRM
+
+                        DRM.handle_client_response_error(err)
+                        logger.warning(
+                            '[edge_tts] HTTP 403 clock-skew adjusted (skew=%.1fs); will retry.',
+                            DRM.clock_skew_seconds,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
             wb_flag = 'true' if self.word_boundary else 'false'
             speech_config = (
                 f'X-Timestamp:{_edge_timestamp()}\r\n'

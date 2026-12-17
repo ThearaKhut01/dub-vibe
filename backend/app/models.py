@@ -127,6 +127,9 @@ class ProcessingRequest(BaseModel):
     # another voice engine. Off by default — switching engines halfway through a
     # video changes the sound of every later line without the user asking for it.
     allow_tts_fallback: bool = False
+    # Dub: when Edge TTS hits HTTP 403/429 or drops repeatedly, keep waiting with
+    # progressive countdown pauses and auto-resume until all lines finish (or Cancel).
+    smart_wait_on_rate_limit: bool = True
     # Timeline editing: update a segment's text/translation/timing, or split it.
     # Video cutting: cut_mode 'remove' deletes [start, end] from the video,
     # 'keep' keeps only [start, end]. Segments/dubs shift to match.

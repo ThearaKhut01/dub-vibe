@@ -246,7 +246,7 @@ def test_a_rate_limit_stops_the_dub_and_saves_what_is_done(dub, monkeypatch):
     dub.delay = 0.005    # real requests await the network; the fake must yield too
 
     with pytest.raises(HTTPException) as caught:
-        _run('limited')
+        _run('limited', smart_wait_on_rate_limit=False)
 
     assert caught.value.status_code == 502
     assert 'line(s) are saved' in caught.value.detail and 'same voice' in caught.value.detail
@@ -255,6 +255,30 @@ def test_a_rate_limit_stops_the_dub_and_saves_what_is_done(dub, monkeypatch):
     kept = main.projects['limited']['audio_segments']
     assert 9 <= len(kept) <= 11 and f'{len(kept)} of 200' in caught.value.detail
     assert main.projects['limited']['status'] == 'Ready'
+
+
+def test_smart_wait_pauses_and_auto_resumes_until_all_lines_done(dub, monkeypatch):
+    monkeypatch.setattr(segment_tts, 'smart_edge_groups', _unbatched)
+    monkeypatch.setattr(main, 'TTS_SMART_WAIT_SCHEDULE', (0.02, 0.03))
+    monkeypatch.setattr(main, 'TTS_SMART_WAIT_TICK_SECONDS', 0.01)
+    frames: list[tuple[str, dict]] = []
+
+    async def record(project_id, stage, progress, message, engine=None, **fields) -> None:
+        frames.append((message, fields))
+
+    monkeypatch.setattr(main, 'emit_progress', record)
+    _install('smart-wait', _spread(6))
+
+    async def transient_403(_kwargs, number: int) -> None:
+        if number in (2, 3):
+            raise SpeechRateLimitedError('HTTP 403, request refused. Pause for a minute.')
+
+    dub.on_request = transient_403
+    result = _run('smart-wait')['result']
+
+    assert len(result['segments']) == 6, 'smart waiting must finish every line instead of failing'
+    assert any('smart waiting' in msg and 'HTTP 403' in msg for msg, _ in frames)
+    assert any('recovered' in msg for msg, _ in frames)
 
 
 def test_progress_carries_line_counts_and_shows_a_pause_and_its_end(dub, monkeypatch):

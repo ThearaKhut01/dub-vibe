@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import random
 import re
 import threading
 import uuid
@@ -119,6 +120,8 @@ chunk_engine = SmartChunkEngine()
 # each one is a voice-engine request — and the project file, one large JSON
 # document for a long film, is only rewritten every so often while they run.
 TTS_CONCURRENCY = 3
+TTS_SMART_WAIT_SCHEDULE = (15.0, 30.0, 45.0, 60.0, 90.0)
+TTS_SMART_WAIT_TICK_SECONDS = 1.0
 TTS_SAVE_EVERY_LINES = 50
 TTS_SAVE_MIN_INTERVAL = 5.0
 TTS_PROGRESS_EVERY_LINES = 5
@@ -4764,8 +4767,44 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         job['entries'], job['lengths'], job['cached'] = entries, lengths, from_cache
         await finished(job)
 
+    _smart_wait_lock = asyncio.Lock()
+    _smart_wait_until = 0.0
+    _smart_wait_cycle = 0
+
+    async def _smart_wait_pause(reason_text: str) -> bool:
+        """Coordinated progressive smart-wait with live 1s countdown; returns False if cancelled."""
+        nonlocal rate_limited, _gate_limit, _gate_clean, _smart_wait_until, _smart_wait_cycle
+        async with _smart_wait_lock:
+            now = time.monotonic()
+            if _smart_wait_until <= now:
+                idx = min(_smart_wait_cycle, len(TTS_SMART_WAIT_SCHEDULE) - 1)
+                _smart_wait_cycle += 1
+                base_wait = TTS_SMART_WAIT_SCHEDULE[idx]
+                wait_s = max(1.0, base_wait * random.uniform(0.85, 1.15)) if base_wait >= 5.0 else base_wait
+                _smart_wait_until = now + wait_s
+                rate_limited = True
+                _gate_limit = 1
+                _gate_clean = 0
+                await persist(force=True)
+            cycle_num = _smart_wait_cycle
+            while True:
+                if should_cancel():
+                    return False
+                rem = _smart_wait_until - time.monotonic()
+                if rem <= 0:
+                    break
+                await announce(
+                    f'Edge TTS paused ({reason_text}) — smart waiting {int(math.ceil(rem))}s '
+                    f'before auto-resuming (cycle {cycle_num})...'
+                )
+                await asyncio.sleep(min(TTS_SMART_WAIT_TICK_SECONDS, rem))
+            if should_cancel():
+                return False
+            await announce(f'Resuming Edge TTS automatically (attempt {cycle_num + 1})...')
+            return True
+
     async def run_job(job: dict[str, Any]) -> None:
-        nonlocal _gate_active, _gate_limit, _gate_clean, _gate_failed
+        nonlocal _gate_active, _gate_limit, _gate_clean, _gate_failed, _smart_wait_cycle, rate_limited
         async with _gate_cond:
             while _gate_active >= _gate_limit and not _gate_failed:
                 await _gate_cond.wait()
@@ -4773,13 +4812,26 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                 return
             _gate_active += 1
         try:
-            if not should_cancel() and not _gate_failed:
-                await speak(job)
-                if use_smart_edge and not rate_limited:
-                    _gate_clean += 1
-                    if _gate_clean >= 3 and _gate_limit < _gate_max:
-                        _gate_limit += 1
-                        _gate_clean = 0
+            while not should_cancel() and not _gate_failed:
+                try:
+                    await speak(job)
+                    if _smart_wait_cycle > 0 or rate_limited:
+                        _smart_wait_cycle = 0
+                        rate_limited = False
+                        await announce('Voice service recovered — continuing dub...')
+                    if use_smart_edge and not rate_limited:
+                        _gate_clean += 1
+                        if _gate_clean >= 3 and _gate_limit < _gate_max:
+                            _gate_limit += 1
+                            _gate_clean = 0
+                    break
+                except SpeechRateLimitedError as rl_err:
+                    if not payload.smart_wait_on_rate_limit or payload.allow_tts_fallback:
+                        raise
+                    short_reason = 'HTTP 403' if '403' in str(rl_err) else 'HTTP 429' if '429' in str(rl_err) else 'rate limit'
+                    keep_going = await _smart_wait_pause(short_reason)
+                    if not keep_going:
+                        return
         except BaseException:
             _gate_failed = True
             raise
