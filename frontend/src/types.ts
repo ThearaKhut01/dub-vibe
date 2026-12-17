@@ -293,3 +293,30 @@ export interface ChromeProfilesSnapshot {
   chrome_running: boolean;
   errors: string[];
 }
+
+export interface StorageCleanupCategory {
+  id: string;
+  label: string;
+  description: string;
+  size_bytes: number;
+  size_mb: number;
+  file_count: number;
+  default_selected: boolean;
+}
+
+export interface StorageCleanupSummary {
+  categories: StorageCleanupCategory[];
+  total_bytes: number;
+  total_mb: number;
+  total_files: number;
+}
+
+export interface StorageCleanupResult {
+  status: string;
+  cleaned_categories: string[];
+  freed_bytes: number;
+  freed_mb: number;
+  removed_files: number;
+  skipped_files: number;
+  summary: StorageCleanupSummary;
+}

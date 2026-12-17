@@ -1313,6 +1313,46 @@ async def translation_cache_clear() -> dict[str, Any]:
     return {'status': 'ok', 'removed': removed, **stats}
 
 
+def _active_project_ids() -> set[str]:
+    return {
+        pid
+        for pid, proj in projects.items()
+        if str(proj.get('status') or '') in {'Processing', 'Exporting'}
+    }
+
+
+@app.get('/api/storage/cleanup')
+async def storage_cleanup_summary() -> dict[str, Any]:
+    """Return sizes and file counts for safe-to-clean cache and temp categories."""
+    from . import storage_cleaner
+
+    return await run_in_threadpool(
+        storage_cleaner.get_cleanup_summary,
+        _active_project_ids(),
+    )
+
+
+@app.post('/api/storage/cleanup')
+async def storage_cleanup_run(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Safely clean the selected temp/cache categories (or safe defaults when omitted)."""
+    from . import storage_cleaner
+
+    categories = None
+    if isinstance(payload, dict) and 'categories' in payload and payload['categories'] is not None:
+        raw = payload['categories']
+        if not isinstance(raw, list):
+            raise HTTPException(status_code=400, detail='categories must be a list of category IDs.')
+        categories = [str(item) for item in raw]
+        invalid = [cid for cid in categories if cid not in storage_cleaner.VALID_CATEGORY_IDS]
+        if invalid:
+            raise HTTPException(status_code=400, detail=f'Unknown cleanup category: {", ".join(invalid)}')
+    return await run_in_threadpool(
+        storage_cleaner.clean_categories,
+        categories,
+        active_project_ids=_active_project_ids(),
+    )
+
+
 @app.get('/api/chrome/profiles')
 async def chrome_profile_list() -> dict[str, Any]:
     """Every Chrome profile on this PC, plus the saved selection."""

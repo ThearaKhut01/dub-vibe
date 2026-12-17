@@ -45,6 +45,7 @@ import { applyZoom, useZoomStore } from './store/useZoomStore';
 import { useDragResize } from './hooks/useDragResize';
 import ChromeProfilesPanel from './components/ChromeProfilesPanel';
 import ApiLiveView from './components/ApiLiveView';
+import StorageCleanerPanel from './components/StorageCleanerPanel';
 import { DesignBar } from './components/DesignBar';
 import { PreviewCanvas } from './components/PreviewCanvas';
 import { DubbingTrackEditor } from './components/DubbingTrackEditor';
@@ -5074,6 +5075,12 @@ function App() {
                   </p>
                 </div>
               </div>
+
+              <StorageCleanerPanel
+                onCleaned={() => {
+                  void useStudioStore.getState().refreshTranslationCache();
+                }}
+              />
 
               {(() => {
                 const storage = useStudioStore.getState().modelStorage;
