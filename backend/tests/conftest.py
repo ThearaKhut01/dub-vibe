@@ -78,11 +78,14 @@ def _no_real_voice_service(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_edge_request_state():
-    """No test inherits a cooldown or a voice marker from the test before it."""
-    from backend.app import providers
+def _fresh_edge_request_state(tmp_path, monkeypatch):
+    """No test inherits a cooldown, egress state, or a voice marker from the test before it."""
+    from backend.app import edge_egress, providers
 
     providers.reset_edge_request_state()
+    isolated_path = tmp_path / 'edge_egress_state.json'
+    isolated_pool = edge_egress.EdgeEgressPool(state_path=isolated_path)
+    monkeypatch.setattr(edge_egress, '_egress_pool', isolated_pool)
     yield
     providers.reset_edge_request_state()
 

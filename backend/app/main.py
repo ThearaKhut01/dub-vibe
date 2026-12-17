@@ -1263,6 +1263,14 @@ async def get_gemini_web_accounts() -> dict[str, Any]:
     return await run_in_threadpool(_gemini_web_pool_payload)
 
 
+@app.get('/api/edge/egress')
+async def get_edge_egress_status() -> dict[str, Any]:
+    """Return per-egress IP/proxy rotation status, cooldowns, and failure counts."""
+    from backend.app import edge_egress
+
+    return await run_in_threadpool(edge_egress.egress_pool().status)
+
+
 @app.post('/api/accounts/gemini-web/health-check')
 async def health_check_gemini_web_accounts() -> dict[str, Any]:
     """Run headless Gemini health checks across configured pool profiles and return updated pool."""
@@ -4774,6 +4782,9 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     async def _smart_wait_pause(reason_text: str) -> bool:
         """Coordinated progressive smart-wait with live 1s countdown; returns False if cancelled."""
         nonlocal rate_limited, _gate_limit, _gate_clean, _smart_wait_until, _smart_wait_cycle
+        from backend.app import edge_egress
+
+        pool = edge_egress.egress_pool()
         async with _smart_wait_lock:
             now = time.monotonic()
             if _smart_wait_until <= now:
@@ -4781,6 +4792,11 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                 _smart_wait_cycle += 1
                 base_wait = TTS_SMART_WAIT_SCHEDULE[idx]
                 wait_s = max(1.0, base_wait * random.uniform(0.85, 1.15)) if base_wait >= 5.0 else base_wait
+                if pool.has_proxies() and pool.refresh() == 0:
+                    soonest = pool.soonest_cooldown_remaining()
+                    if soonest > 0:
+                        wait_s = min(max(wait_s, min(soonest, 90.0)), 90.0)
+                    edge_egress.logger.warning('[edge_egress] all egresses cooling, waiting %.0fs', wait_s)
                 _smart_wait_until = now + wait_s
                 rate_limited = True
                 _gate_limit = 1
@@ -4800,6 +4816,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                 await asyncio.sleep(min(TTS_SMART_WAIT_TICK_SECONDS, rem))
             if should_cancel():
                 return False
+            pool.refresh()
             await announce(f'Resuming Edge TTS automatically (attempt {cycle_num + 1})...')
             return True
 
@@ -4815,7 +4832,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             while not should_cancel() and not _gate_failed:
                 try:
                     await speak(job)
-                    if _smart_wait_cycle > 0 or rate_limited:
+                    if _smart_wait_cycle > 0:
                         _smart_wait_cycle = 0
                         rate_limited = False
                         await announce('Voice service recovered — continuing dub...')

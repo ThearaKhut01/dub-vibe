@@ -2438,7 +2438,15 @@ class _PersistentEdgeWSSClient:
             import aiohttp
 
             if self._session is None or self._session.closed:
-                connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300, keepalive_timeout=60)
+                connector: Any = None
+                if self.proxy and self.proxy.lower().startswith(('socks5://', 'socks4://')):
+                    try:
+                        from aiohttp_socks import ProxyConnector  # type: ignore[import-not-found]
+                        connector = ProxyConnector.from_url(self.proxy)
+                    except ImportError:
+                        connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300, keepalive_timeout=60)
+                else:
+                    connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300, keepalive_timeout=60)
                 self._session = aiohttp.ClientSession(connector=connector)
 
             gec, gec_ver = _generate_sec_ms_gec()
@@ -2449,19 +2457,22 @@ class _PersistentEdgeWSSClient:
             )
             headers = dict(_EDGE_WSS_DEFAULT_HEADERS)
             headers['Cookie'] = f'muid={secrets.token_hex(16).upper()};'
+            ws_proxy = None if (self.proxy and self.proxy.lower().startswith(('socks5://', 'socks4://'))) else self.proxy
 
             try:
-                ws = await self._session.ws_connect(url, headers=headers, proxy=self.proxy, heartbeat=30.0)
+                ws = await self._session.ws_connect(url, headers=headers, proxy=ws_proxy, heartbeat=30.0)
             except Exception as err:
                 # HTTP 403 on Edge WSS is often caused by local clock skew against
-                # Microsoft's Date header; adjust DRM clock skew so the next attempt heals.
+                # Microsoft's Date header; adjust DRM clock skew so the next attempt heals
+                # without penalizing the egress.
                 if getattr(err, 'status', None) == 403 and not _using_mock_edge_tts():
                     try:
                         from edge_tts.drm import DRM
 
                         DRM.handle_client_response_error(err)
+                        setattr(err, '_clock_skew_healed', True)
                         logger.warning(
-                            '[edge_tts] HTTP 403 clock-skew adjusted (skew=%.1fs); will retry.',
+                            '[edge_tts] HTTP 403 clock-skew adjusted (skew=%.1fs); will retry without penalizing egress.',
                             DRM.clock_skew_seconds,
                         )
                     except Exception:  # noqa: BLE001
@@ -2715,6 +2726,24 @@ def _edge_wss_client(proxy: str | None = None, *, word_boundary: bool = False) -
         client = _PersistentEdgeWSSClient(proxy=proxy, word_boundary=bool(word_boundary))
         per_key[key] = client
     return client
+
+
+async def _drop_edge_wss_client(proxy: str | None) -> None:
+    """Close and remove any persistent WSS client bound to `proxy` on the current loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    per_key = _EDGE_WSS_CLIENTS.get(loop)
+    if not per_key:
+        return
+    for wb in (False, True):
+        client = per_key.pop((proxy, wb), None)
+        if client is not None:
+            try:
+                await client.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # One shared aiohttp TCPConnector per running event loop (used when a test mocks edge_tts).
@@ -3364,28 +3393,51 @@ class EdgeTTSProvider(TextToSpeechProvider):
         (and raises `_EdgeBatchShrinkError` after 2 closes when `shrink_on_1006=True`
         so `synthesize_lines` halves the batch instead of burning remaining attempts).
         """
+        from . import edge_egress
+
         use_mock = _using_mock_edge_tts()
         if use_mock:
             import edge_tts
 
+        pool = edge_egress.egress_pool()
+        using_egress_pool = pool.has_proxies()
         max_attempts = EDGE_TRANSIENT_RETRIES + 1
         close_1006_hits = 0
+        egress_1006_hits: dict[str, int] = {}
+        skew_healed_egresses: set[str] = set()
+        sticky_egress: edge_egress.EgressEntry | None = None
         started = time.monotonic()
 
         for retry in range(max_attempts):
-            proxy_count = edge_proxies.count()
-            proxy = edge_proxies.next()
-            if proxy and proxy_count > 1:
-                await edge_proxies.wait_for(proxy)
+            active_egress: edge_egress.EgressEntry | None = None
+            if using_egress_pool:
+                active_egress = sticky_egress or pool.acquire()
+                sticky_egress = None
+                if active_egress is None:
+                    wait_hint = pool.soonest_cooldown_remaining()
+                    logger.warning('[edge_tts] all egresses cooling, waiting %.0fs', wait_hint)
+                    raise SpeechRateLimitedError(
+                        f'All Edge TTS egresses are cooling down (next ready in {wait_hint:.0f} s). '
+                        'Smart waiting to resume with the same voice.'
+                    )
+                proxy = active_egress.proxy_url
+                egress_label = active_egress.label
                 await asyncio.sleep(random.uniform(*_EDGE_PROXY_JITTER))
             else:
+                proxy = None
+                egress_label = edge_egress.DIRECT_LABEL
                 await edge_cooldown.wait()
                 # Stagger the workers so they do not all arrive at the service at once.
                 await asyncio.sleep(random.uniform(*EDGE_REQUEST_JITTER))
             output.unlink(missing_ok=True)
             try:
                 if word_boundaries:
-                    return await asyncio.wait_for(self._stream(text, voice, output, proxy=proxy), EDGE_BATCH_TIMEOUT)
+                    events = await asyncio.wait_for(self._stream(text, voice, output, proxy=proxy), EDGE_BATCH_TIMEOUT)
+                    if using_egress_pool and active_egress is not None:
+                        pool.release(active_egress)
+                    if on_rate_limited is not None:
+                        on_rate_limited(0.0)
+                    return events
                 if not use_mock:
                     audio_bytes, _, _ = await asyncio.wait_for(
                         _synthesize_chunked_turn(
@@ -3404,6 +3456,8 @@ class EdgeTTSProvider(TextToSpeechProvider):
                     if connector is not None:
                         save_kwargs['connector'] = connector
                     await asyncio.wait_for(edge_tts.Communicate(text, voice, **save_kwargs).save(str(output)), EDGE_REQUEST_TIMEOUT)
+                if using_egress_pool and active_egress is not None:
+                    pool.release(active_egress)
                 if on_rate_limited is not None:
                     on_rate_limited(0.0)
                 return []
@@ -3414,13 +3468,80 @@ class EdgeTTSProvider(TextToSpeechProvider):
                 if reason is None:
                     raise
                 close_code = getattr(error, 'close_code', None)
+                http_status = getattr(error, 'status', None)
                 elapsed = time.monotonic() - started
-                logger.warning(
-                    '[edge_tts] attempt %d/%d failed after %.2fs | voice=%s | chars=%d | close_code=%s | reason=%s',
-                    retry + 1, max_attempts, elapsed, voice, len(text), close_code, reason,
-                )
+                cooldown_applied = 0.0
+
+                # Clock-skew 403 self-heal: retry once on the same egress without penalizing it.
+                if http_status == 403 and getattr(error, '_clock_skew_healed', False) and egress_label not in skew_healed_egresses:
+                    skew_healed_egresses.add(egress_label)
+                    sticky_egress = active_egress
+                    logger.warning(
+                        '[edge_tts] egress=%s attempt %d/%d HTTP 403 clock-skew healed after %.2fs; retrying same egress',
+                        egress_label, retry + 1, max_attempts, elapsed,
+                    )
+                    if retry < EDGE_TRANSIENT_RETRIES:
+                        continue
+
                 if isinstance(error, _EdgeWSSClosedError) and (close_code in (1006, None)):
                     close_1006_hits += 1
+                    egress_1006_hits[egress_label] = egress_1006_hits.get(egress_label, 0) + 1
+
+                if using_egress_pool and active_egress is not None:
+                    should_rotate = False
+                    if http_status == 403:
+                        if egress_label in skew_healed_egresses:
+                            _, cooldown_applied = pool.mark_failed(active_egress, '403_after_skew', hard_block=True)
+                        else:
+                            _, cooldown_applied = pool.mark_failed(active_egress, '403')
+                        should_rotate = True
+                    elif http_status == 429 or reason == 'rate_limited':
+                        _, cooldown_applied = pool.mark_failed(active_egress, '429')
+                        should_rotate = True
+                    elif egress_1006_hits.get(egress_label, 0) >= 2:
+                        _, cooldown_applied = pool.mark_failed(active_egress, '1006_repeat')
+                        should_rotate = True
+                    elif reason in ('unreachable', 'stalled'):
+                        # First 1006/transient drop on this egress: retry once before rotating.
+                        sticky_egress = active_egress
+
+                    if should_rotate:
+                        if proxy:
+                            edge_proxies.mark_cooldown(proxy, cooldown_applied)
+                        await _drop_edge_wss_client(proxy)
+
+                    logger.warning(
+                        '[edge_tts] egress=%s attempt %d/%d failed after %.2fs | voice=%s | chars=%d | status=%s | close_code=%s | reason=%s | cooldown=%.0fs',
+                        egress_label, retry + 1, max_attempts, elapsed, voice, len(text),
+                        http_status, close_code, reason, cooldown_applied,
+                    )
+                    if retry >= EDGE_TRANSIENT_RETRIES:
+                        raise SpeechRateLimitedError(
+                            f"Microsoft's Edge TTS service is not accepting requests from this "
+                            f'connection right now ({_edge_error_description(error, reason)}). Waited '
+                            f'{sum(EDGE_TRANSIENT_BACKOFF):.0f} s over {EDGE_TRANSIENT_RETRIES} retries. '
+                            'Pause for a minute and press Dub again to resume with the same voice.'
+                        ) from error
+                    if should_rotate:
+                        if pool.refresh() == 0:
+                            wait_hint = pool.soonest_cooldown_remaining()
+                            logger.warning('[edge_tts] all egresses cooling, waiting %.0fs', wait_hint)
+                            raise SpeechRateLimitedError(
+                                f'All Edge TTS egresses are cooling down (next ready in {wait_hint:.0f} s). '
+                                'Smart waiting to resume with the same voice.'
+                            ) from error
+                        continue
+                    # First transient error on same egress: brief backoff then retry.
+                    base_backoff = EDGE_TRANSIENT_BACKOFF[retry]
+                    jittered = base_backoff if use_mock else round(base_backoff * random.uniform(0.8, 1.2), 2)
+                    await asyncio.sleep(jittered)
+                    continue
+
+                logger.warning(
+                    '[edge_tts] egress=%s attempt %d/%d failed after %.2fs | voice=%s | chars=%d | status=%s | close_code=%s | reason=%s',
+                    egress_label, retry + 1, max_attempts, elapsed, voice, len(text),
+                    http_status, close_code, reason,
+                )
                 if retry >= EDGE_TRANSIENT_RETRIES:
                     raise SpeechRateLimitedError(
                         f"Microsoft's Edge TTS service is not accepting requests from this "
@@ -3428,11 +3549,6 @@ class EdgeTTSProvider(TextToSpeechProvider):
                         f'{sum(EDGE_TRANSIENT_BACKOFF):.0f} s over {EDGE_TRANSIENT_RETRIES} retries. '
                         'Pause for a minute and press Dub again to resume with the same voice.'
                     ) from error
-                # Rotate immediately to the next healthy IP when multiple proxies are configured.
-                if reason == 'rate_limited' and proxy and proxy_count > 1:
-                    edge_proxies.mark_cooldown(proxy, EDGE_TRANSIENT_BACKOFF[retry])
-                    if not edge_proxies.all_cooling() or retry < proxy_count - 1:
-                        continue
                 base_backoff = EDGE_TRANSIENT_BACKOFF[retry]
                 jittered = base_backoff if use_mock else round(base_backoff * random.uniform(0.8, 1.2), 2)
                 delay = edge_cooldown.extend(jittered)
@@ -3775,12 +3891,18 @@ class EdgeTTSProvider(TextToSpeechProvider):
 
 
 def reset_edge_request_state() -> None:
-    """Forget the shared cooldown, proxy rotation, WSS clients, and voices lacking word timings (tests)."""
+    """Forget the shared cooldown, proxy rotation, egress pool, WSS clients, and voices lacking word timings (tests)."""
     edge_cooldown.reset()
     edge_proxies.reset()
     _EDGE_WSS_CLIENTS.clear()
     _VOICES_WITHOUT_WORD_TIMINGS.clear()
     _unaligned_streak.clear()
+    try:
+        from . import edge_egress
+
+        edge_egress.reset_egress_pool(clear_disk=False)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ---------------------------------------------------------------------------
