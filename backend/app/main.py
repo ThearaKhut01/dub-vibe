@@ -167,6 +167,14 @@ model_manager.migrate_legacy_models()
 # GPU Acceleration Pack (if downloaded): register its DLL folder so
 # ctranslate2 can load cuBLAS/cuDNN when running Whisper on the GPU.
 cuda_pack.activate_dll_search_path()
+# VoxCPM2 ONNX GPU Runtime (if downloaded): route `onnxruntime` to its CUDA
+# build before anything imports onnxruntime.
+try:
+    from . import onnx_gpu_pack
+
+    onnx_gpu_pack.activate()
+except Exception:  # noqa: BLE001 - GPU runtime is optional
+    pass
 
 
 def find_media_tool(name: str) -> str | None:
@@ -741,6 +749,35 @@ async def delete_voxcpm_gpu() -> dict[str, str]:
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': cuda_torch_pack.PACK_ID}
+
+
+@app.get('/api/models/voxcpm-onnx-gpu')
+async def voxcpm_onnx_gpu_status() -> dict[str, Any]:
+    from . import onnx_gpu_pack
+
+    return onnx_gpu_pack.pack_status()
+
+
+@app.post('/api/models/voxcpm-onnx-gpu/download')
+async def download_voxcpm_onnx_gpu() -> dict[str, Any]:
+    from . import onnx_gpu_pack
+
+    try:
+        job = onnx_gpu_pack.start_download()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'pack': onnx_gpu_pack.PACK_ID, 'job': job}
+
+
+@app.delete('/api/models/voxcpm-onnx-gpu')
+async def delete_voxcpm_onnx_gpu() -> dict[str, str]:
+    from . import onnx_gpu_pack
+
+    try:
+        onnx_gpu_pack.delete_pack()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'deleted': onnx_gpu_pack.PACK_ID}
 
 
 @app.post('/api/models/voxcpm/unload')

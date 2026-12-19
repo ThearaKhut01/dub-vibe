@@ -50,7 +50,7 @@ import { DesignBar } from './components/DesignBar';
 import { PreviewCanvas } from './components/PreviewCanvas';
 import { DubbingTrackEditor } from './components/DubbingTrackEditor';
 import { TimelineEditor } from './components/TimelineEditor';
-import { VoxCpmGpuRuntimeCard, VoxCpmStudioModal } from './components/VoxCpmStudioPanel';
+import { VoxCpmGpuRuntimeCard, VoxCpmOnnxGpuRuntimeCard, VoxCpmStudioModal } from './components/VoxCpmStudioPanel';
 import {
   MultiVideoModal,
   extractDroppedVideos,
@@ -5074,6 +5074,11 @@ function App() {
                       </div>
                       <p className="mt-1 text-xs leading-relaxed text-slate-500">
                         Khmer Voice Clone · 1.9 GB
+                        {voxcpmOnnxModel.hardware
+                          ? voxcpmOnnxModel.hardware.device === 'cuda'
+                            ? ` · GPU: ${voxcpmOnnxModel.hardware.gpu || 'CUDA'}`
+                            : ' · CPU mode (NVIDIA CUDA optional below)'
+                          : ''}
                         {voxcpmOnnxModel.installed
                           ? ` · ${voxcpmOnnxModel.size_mb?.toFixed(0)} MB on disk · offline English & Khmer TTS with voice cloning (Apache-2.0).`
                           : ' · lightweight int4/fp16 ONNX Runtime build, offline English & Khmer TTS with voice cloning (Apache-2.0).'}
@@ -5122,6 +5127,8 @@ function App() {
                   )}
                 </div>
               )}
+
+              <VoxCpmOnnxGpuRuntimeCard onNotice={setNotice} />
 
 
               <div className="mt-4 rounded-xl border border-white/10 bg-slate-900/80 p-3">

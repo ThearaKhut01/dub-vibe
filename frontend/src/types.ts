@@ -119,6 +119,13 @@ export interface WhisperModelInfo {
   backend_reason?: string | null;
   cuda_backend_installed?: boolean;
   runtime_problem?: string | null;
+  // Set only by the VoxCPM2 ONNX status: active device and hardware note.
+  hardware?: {
+    device: string;
+    gpu?: string | null;
+    vram_gb?: number | null;
+    note?: string | null;
+  };
 }
 
 export interface HardwareInfo {

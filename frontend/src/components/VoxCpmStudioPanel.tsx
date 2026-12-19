@@ -883,18 +883,30 @@ interface VoxCpmGpuPackStatus {
   gpu: { name: string; vram_gb: number } | null;
 }
 
-export function VoxCpmGpuRuntimeCard({ onNotice }: { onNotice?: (message: string) => void }) {
+export function VoxCpmGpuRuntimeCard({
+  endpoint = '/api/models/voxcpm-gpu',
+  description = 'Enables 4-bit NF4 GPU acceleration for VoxCPM2 & Voice Clone inside the installed desktop app (~4× faster on 4 GB+ NVIDIA GPUs).',
+  restartMessage = 'CUDA PyTorch + 4-bit runtime is installed. Close and reopen DubVibe Studio to switch VoxCPM2 to GPU mode.',
+  removedMessage = 'VoxCPM GPU Runtime removed. Restart app to switch back to CPU PyTorch.',
+  onNotice,
+}: {
+  endpoint?: string;
+  description?: string;
+  restartMessage?: string;
+  removedMessage?: string;
+  onNotice?: (message: string) => void;
+}) {
   const [pack, setPack] = useState<VoxCpmGpuPackStatus | null>(null);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
-      const res = await fetch(`${apiBase}/api/models/voxcpm-gpu`);
+      const res = await fetch(`${apiBase}${endpoint}`);
       if (res.ok) setPack(await res.json());
     } catch {
       // Ignore transient offline error.
     }
-  }, []);
+  }, [endpoint]);
 
   useEffect(() => {
     void load();
@@ -914,10 +926,10 @@ export function VoxCpmGpuRuntimeCard({ onNotice }: { onNotice?: (message: string
   const startInstall = async () => {
     setBusy(true);
     try {
-      const res = await fetch(`${apiBase}/api/models/voxcpm-gpu/download`, { method: 'POST' });
+      const res = await fetch(`${apiBase}${endpoint}/download`, { method: 'POST' });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        onNotice?.(err.detail || 'Could not start VoxCPM GPU Runtime download.');
+        onNotice?.(err.detail || 'Could not start the GPU Runtime download.');
       }
       await load();
     } finally {
@@ -928,8 +940,8 @@ export function VoxCpmGpuRuntimeCard({ onNotice }: { onNotice?: (message: string
   const removePack = async () => {
     setBusy(true);
     try {
-      const res = await fetch(`${apiBase}/api/models/voxcpm-gpu`, { method: 'DELETE' });
-      if (res.ok) onNotice?.('VoxCPM GPU Runtime removed. Restart app to switch back to CPU PyTorch.');
+      const res = await fetch(`${apiBase}${endpoint}`, { method: 'DELETE' });
+      if (res.ok) onNotice?.(removedMessage);
       await load();
     } finally {
       setBusy(false);
@@ -955,9 +967,7 @@ export function VoxCpmGpuRuntimeCard({ onNotice }: { onNotice?: (message: string
               : 'No NVIDIA GPU detected on this machine'}
             {pack.installed && pack.size_mb ? ` · ${(pack.size_mb / 1024).toFixed(1)} GB installed` : ''}
           </p>
-          <p className="mt-0.5 text-[10px] text-slate-500">
-            Enables 4-bit NF4 GPU acceleration for VoxCPM2 &amp; Voice Clone inside the installed desktop app (~4× faster on 4 GB+ NVIDIA GPUs).
-          </p>
+          <p className="mt-0.5 text-[10px] text-slate-500">{description}</p>
         </div>
 
         <span
@@ -1001,7 +1011,7 @@ export function VoxCpmGpuRuntimeCard({ onNotice }: { onNotice?: (message: string
           </button>
         )}
 
-        {(pack.installed || hasPartial) && pack.status !== 'downloading' && pack.size_mb !== null && (
+        {(pack.installed || hasPartial) && pack.status !== 'downloading' && (
           <button
             type="button"
             onClick={() => void removePack()}
@@ -1034,7 +1044,7 @@ export function VoxCpmGpuRuntimeCard({ onNotice }: { onNotice?: (message: string
 
       {pack.restart_required && (
         <p className="mt-2 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[10px] text-sky-200">
-          CUDA PyTorch + 4-bit runtime is installed. Close and reopen DubVibe Studio to switch VoxCPM2 to GPU mode.
+          {restartMessage}
         </p>
       )}
 
@@ -1044,5 +1054,17 @@ export function VoxCpmGpuRuntimeCard({ onNotice }: { onNotice?: (message: string
         </p>
       )}
     </div>
+  );
+}
+
+export function VoxCpmOnnxGpuRuntimeCard({ onNotice }: { onNotice?: (message: string) => void }) {
+  return (
+    <VoxCpmGpuRuntimeCard
+      endpoint="/api/models/voxcpm-onnx-gpu"
+      description="Runs VoxCPM2 ONNX 4-bit Fast on an NVIDIA GPU via the ONNX Runtime CUDA provider (CPU stays the automatic fallback). ~1.4 GB download, ~2 GB VRAM."
+      restartMessage="ONNX Runtime CUDA is installed. Close and reopen DubVibe Studio to switch VoxCPM2 ONNX to GPU mode (CPU works in the meantime)."
+      removedMessage="VoxCPM2 ONNX GPU Runtime removed. Restart DubVibe Studio to finish cleanup and return to the CPU provider."
+      onNotice={onNotice}
+    />
   );
 }

@@ -194,3 +194,42 @@ def test_explicit_onnx_engine_refuses_unverified_language(tmp_path, monkeypatch)
         assert 'VoxCPM2 ONNX 4-bit Fast is enabled for' in response.json()['detail']
     finally:
         main.projects.pop(pid, None)
+
+
+@HTTP_TESTS
+def test_onnx_gpu_pack_status_endpoint(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend.app import main, onnx_gpu_pack
+
+    monkeypatch.setenv('DUBVIBE_MODELS_DIR', str(tmp_path))
+    res = TestClient(main.app).get('/api/models/voxcpm-onnx-gpu')
+    assert res.status_code == 200
+    body = res.json()
+    assert body['id'] == onnx_gpu_pack.PACK_ID
+    assert body['installed'] is False
+    assert body['active'] is False
+    assert body['status'] in ('available', 'unavailable')
+    assert body['total_mb'] > 0
+    assert (tmp_path / 'onnx-gpu').is_dir()
+
+
+def test_onnx_gpu_profile_follows_ort_major():
+    from backend.app import onnx_gpu_pack
+
+    cu13 = onnx_gpu_pack._cuda_profile('1.32.0')
+    assert cu13['cuda_major'] == '13'
+    assert 'cublas64_13.dll' in cu13['anchors']
+    assert ('nvidia-cublas', '13.') in cu13['packages']
+    cu12 = onnx_gpu_pack._cuda_profile('1.26.0')
+    assert cu12['cuda_major'] == '12'
+    assert 'cublas64_12.dll' in cu12['anchors']
+
+
+def test_onnx_hardware_report_exposes_device():
+    from backend.app import voxcpm_onnx
+
+    report = voxcpm_onnx.hardware_report()
+    assert report['device'] in ('cpu', 'cuda')
+    assert report['runtime'] == 'onnxruntime'
+    assert report['quantized_4bit'] is True

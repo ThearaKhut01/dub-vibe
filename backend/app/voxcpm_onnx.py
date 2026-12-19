@@ -218,6 +218,30 @@ def _runtime_available() -> bool:
     )
 
 
+def _ort_module():
+    """Import onnxruntime, activating the optional CUDA overlay first."""
+    try:
+        from . import onnx_gpu_pack
+
+        onnx_gpu_pack.activate()
+    except Exception:  # noqa: BLE001 - GPU runtime pack is optional
+        pass
+    try:
+        import onnxruntime as ort
+
+        return ort
+    except Exception:  # noqa: BLE001 - broken CUDA overlay falls back to bundled CPU ORT
+        try:
+            from . import onnx_gpu_pack
+
+            onnx_gpu_pack.deactivate()
+        except Exception:  # noqa: BLE001
+            pass
+        import onnxruntime as ort
+
+        return ort
+
+
 def is_installed() -> bool:
     if not _runtime_available():
         return False
@@ -436,8 +460,9 @@ class _OnnxEngine:
 
     def __init__(self, directory: Path):
         import numpy as np
-        import onnxruntime as ort
         from tokenizers import Tokenizer
+
+        ort = _ort_module()
 
         self._np = np
         self.directory = directory
@@ -897,10 +922,13 @@ def loaded() -> bool:
 
 
 def resolve_device() -> str:
+    if os.environ.get('DUBVIBE_ONNX_CUDA', '1') == '0':
+        return 'cpu'
+    if os.environ.get('DUBVIBE_ONNX_PROVIDER', '').strip().lower() in ('cpu', 'directml'):
+        return 'cpu'
     try:
-        import onnxruntime as ort
-
-        if 'CUDAExecutionProvider' in ort.get_available_providers() and os.environ.get('DUBVIBE_ONNX_CUDA', '1') != '0':
+        ort = _ort_module()
+        if 'CUDAExecutionProvider' in ort.get_available_providers():
             return 'cuda'
     except Exception:  # noqa: BLE001
         pass
@@ -922,6 +950,16 @@ def hardware_report() -> dict:
             vram_gb = round(torch.cuda.get_device_properties(0).total_memory / 2**30, 1)
     except Exception:  # noqa: BLE001
         pass
+    if gpu is None:
+        try:
+            from . import cuda_pack
+
+            info = cuda_pack.nvidia_gpu_info()
+            if info:
+                gpu = str(info.get('name'))
+                vram_gb = float(info.get('vram_gb') or 0.0) or None
+        except Exception:  # noqa: BLE001
+            pass
     note = None
     if device == 'cpu':
         note = 'ONNX Runtime 4-bit int4 weights on CPU (lightweight, no PyTorch model load needed).'

@@ -18,6 +18,15 @@ try:
 except Exception:
     pass
 
+# Activate optional on-demand CUDA ONNX Runtime overlay BEFORE `main` imports
+# anything that could import `onnxruntime`.
+try:
+    from backend.app.onnx_gpu_pack import activate as activate_onnx_gpu_pack
+
+    activate_onnx_gpu_pack()
+except Exception:
+    pass
+
 import uvicorn
 
 from backend.app.main import app
