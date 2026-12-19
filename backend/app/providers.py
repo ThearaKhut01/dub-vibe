@@ -2324,6 +2324,12 @@ def _edge_timestamp() -> str:
     return time.strftime('%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)', time.gmtime())
 
 
+def edge_fast_enabled() -> bool:
+    """True when Edge TTS should use the parallel fast engine (default)."""
+    raw = os.environ.get('DUBVIBE_EDGE_FAST', '1').strip().lower()
+    return raw not in ('0', 'false', 'off', 'no', 'legacy', 'slow')
+
+
 def _generate_sec_ms_gec() -> tuple[str, str]:
     """Generate a fresh (Sec-MS-GEC, Sec-MS-GEC-Version) pair for a new WSS handshake.
 
@@ -3081,6 +3087,127 @@ def _mp3_bytes_duration_seconds(data: bytes) -> float:
     return total
 
 
+_EDGE_FAST_TOTAL_TIMEOUT = EDGE_REQUEST_TIMEOUT * 4 + 5.0
+
+
+async def _fast_edge_turn(
+    text: str, voice: str, *, rate: str, pitch: str,
+    sentence_boundary: bool, word_boundary: bool,
+    on_rate_limited: Callable[[float], None] | None = None,
+) -> tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]]:
+    """One fast turn with engine retries and optional egress-pool rotation."""
+    from . import edge_egress, edge_fast
+
+    pool = edge_egress.egress_pool()
+    use_pool = pool.has_proxies()
+    rotations = (pool.count() + 1) if use_pool else 1
+    last_error: Exception | None = None
+    for _ in range(max(1, rotations)):
+        entry: edge_egress.EgressEntry | None = None
+        if use_pool:
+            entry = pool.acquire()
+            if entry is None:
+                wait_hint = pool.soonest_cooldown_remaining()
+                logger.warning('[edge_tts] all egresses cooling, waiting %.0fs', wait_hint)
+                raise SpeechRateLimitedError(
+                    f'All Edge TTS egresses are cooling down (next ready in {wait_hint:.0f} s). '
+                    'Smart waiting to resume with the same voice.'
+                )
+            proxy = entry.proxy_url
+        else:
+            proxy = None
+        try:
+            result = await edge_fast.synthesize_fast(
+                text, voice, rate=rate, pitch=pitch,
+                sentence_boundary=sentence_boundary, word_boundary=word_boundary,
+                timeout=EDGE_REQUEST_TIMEOUT, max_attempts=4, proxy=proxy,
+            )
+        except Exception as err:  # noqa: BLE001 - sorted into passing or final below
+            last_error = err
+            reason = _edge_error_reason(err)
+            status = getattr(err, 'status', None)
+            close_code = getattr(err, 'close_code', None)
+            if reason is None:
+                if use_pool and entry is not None:
+                    pool.release(entry)
+                raise
+            if use_pool and entry is not None:
+                if status == 403:
+                    pool.mark_failed(entry, '403_after_skew' if getattr(err, '_clock_skew_healed', False) else '403')
+                elif status == 429 or reason == 'rate_limited':
+                    pool.mark_failed(entry, '429')
+                elif isinstance(err, ConnectionError) or close_code == 1006:
+                    pool.mark_failed(entry, '1006_repeat')
+                if proxy:
+                    edge_proxies.mark_cooldown(proxy, 600.0 if status == 403 else 60.0)
+            logger.warning(
+                '[edge_tts] fast attempt failed | voice=%s | chars=%d | status=%s | close_code=%s | reason=%s',
+                voice, len(text), status, close_code, reason,
+            )
+            if not use_pool:
+                break
+            if pool.refresh() == 0:
+                wait_hint = pool.soonest_cooldown_remaining()
+                logger.warning('[edge_tts] all egresses cooling, waiting %.0fs', wait_hint)
+                raise SpeechRateLimitedError(
+                    f'All Edge TTS egresses are cooling down (next ready in {wait_hint:.0f} s). '
+                    'Smart waiting to resume with the same voice.'
+                ) from err
+            continue
+        if use_pool and entry is not None:
+            pool.release(entry)
+        if on_rate_limited is not None:
+            on_rate_limited(0.0)
+        return result['audio'], result['sentence_events'], result['word_events']
+    if on_rate_limited is not None:
+        on_rate_limited(15.0)
+    assert last_error is not None
+    raise SpeechRateLimitedError(
+        f"Microsoft's Edge TTS service is not accepting requests from this "
+        f'connection right now ({_edge_error_description(last_error, _edge_error_reason(last_error) or "unreachable")}). '
+        'Pause for a minute and press Dub again to resume with the same voice.'
+    ) from last_error
+
+
+async def _synthesize_chunked_turn_fast(
+    text: str, voice: str, *, rate: str, pitch: str,
+    sentence_boundary: bool = False, word_boundary: bool = False,
+    max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
+    on_rate_limited: Callable[[float], None] | None = None,
+) -> tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]]:
+    """Fast variant of `_synthesize_chunked_turn`: long lines split on sentences."""
+    chunks = _split_sentences(text, max_chars=max_chunk_chars)
+    if len(chunks) <= 1:
+        return await _fast_edge_turn(
+            text, voice, rate=rate, pitch=pitch,
+            sentence_boundary=sentence_boundary, word_boundary=word_boundary,
+            on_rate_limited=on_rate_limited,
+        )
+    sem = asyncio.Semaphore(EDGE_MAX_CHUNK_CONCURRENCY)
+
+    async def _run_chunk(chunk_text: str) -> tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]]:
+        async with sem:
+            return await _fast_edge_turn(
+                chunk_text, voice, rate=rate, pitch=pitch,
+                sentence_boundary=sentence_boundary, word_boundary=word_boundary,
+                on_rate_limited=on_rate_limited,
+            )
+
+    chunk_results = await asyncio.gather(*(_run_chunk(chunk) for chunk in chunks))
+    combined_audio = bytearray()
+    combined_sentences: list[tuple[int, int, str]] = []
+    combined_words: list[tuple[int, int, str]] = []
+    offset_ticks = 0
+    for audio_bytes, sent_events, word_events in chunk_results:
+        combined_audio.extend(audio_bytes)
+        for off, dur, txt in sent_events:
+            combined_sentences.append((off + offset_ticks, dur, txt))
+        for off, dur, txt in word_events:
+            combined_words.append((off + offset_ticks, dur, txt))
+        offset_ticks += int(round(_mp3_bytes_duration_seconds(audio_bytes) * _TICKS_PER_SECOND))
+    return bytes(combined_audio), combined_sentences, combined_words
+
+
 async def _synthesize_chunked_turn(
     client: _PersistentEdgeWSSClient,
     text: str,
@@ -3380,6 +3507,35 @@ class EdgeTTSProvider(TextToSpeechProvider):
                     events.append((int(chunk['offset']), int(chunk['duration']), str(chunk['text'])))
         return events
 
+    async def _request_fast(self, text: str, voice: str, output: Path, *,
+                            word_boundaries: bool = False,
+                            rate: str = '+0%',
+                            pitch: str = '+0Hz',
+                            max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
+                            on_rate_limited: Callable[[float], None] | None = None) -> list[tuple[int, int, str]]:
+        """Fast Edge path: one line (or its sentence chunks) on parallel direct turns."""
+        try:
+            audio_bytes, sent_events, word_events = await asyncio.wait_for(
+                _synthesize_chunked_turn_fast(
+                    text, voice, rate=rate, pitch=pitch,
+                    sentence_boundary=bool(word_boundaries),
+                    word_boundary=bool(word_boundaries),
+                    max_chunk_chars=max_chunk_chars,
+                    on_rate_limited=on_rate_limited,
+                ),
+                _EDGE_FAST_TOTAL_TIMEOUT,
+            )
+        except (SpeechRateLimitedError, UnspeakableTextError):
+            raise
+        except (asyncio.TimeoutError, TimeoutError) as error:
+            raise SpeechRateLimitedError(
+                'Edge TTS timed out on every attempt. Pause for a minute and press Dub again.'
+            ) from error
+        output.write_bytes(audio_bytes)
+        if word_boundaries:
+            return word_events or sent_events
+        return []
+
     async def _request(self, text: str, voice: str, output: Path, *,
                        word_boundaries: bool = False,
                        rate: str = '+0%',
@@ -3396,6 +3552,11 @@ class EdgeTTSProvider(TextToSpeechProvider):
         from . import edge_egress
 
         use_mock = _using_mock_edge_tts()
+        if not use_mock and edge_fast_enabled():
+            return await self._request_fast(
+                text, voice, output, word_boundaries=word_boundaries, rate=rate, pitch=pitch,
+                max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+            )
         if use_mock:
             import edge_tts
 
@@ -3653,9 +3814,10 @@ class EdgeTTSProvider(TextToSpeechProvider):
         """Speak lines efficiently and write one clip per line, deduplicating identical lines.
 
         Deduplicates on (text.strip(), voice, rate, pitch) before dispatching and
-        fans the resulting audio back out in original order. Long lines (> max_chunk_chars)
-        are split on sentence boundaries and pipelined concurrently on the persistent socket.
-        Short batches use a single joined request cut on boundary timings.
+        fans the resulting audio back out in original order. Fast Edge mode speaks
+        every unique line on its own parallel direct WebSocket turn (long lines
+        split on sentence boundaries) so no joined-request cut is needed.
+        Short legacy batches use a single joined request cut on boundary timings.
 
         Returns one result per line (the shape `synthesize` returns), or None when
         the lines cannot be cut apart reliably — the caller then speaks them one
@@ -3668,17 +3830,44 @@ class EdgeTTSProvider(TextToSpeechProvider):
                 raise self._unspeakable(line, language)
         selected_voice = self._select_voice(voice, language)
         self._require_voice_for(voice, language)
-        if selected_voice in _VOICES_WITHOUT_WORD_TIMINGS:
+        use_mock = _using_mock_edge_tts()
+        fast_active = not use_mock and edge_fast_enabled()
+        if not fast_active and selected_voice in _VOICES_WITHOUT_WORD_TIMINGS:
             return None
 
         unique_lines, index_map, _ = _dedupe_edge_lines(lines, selected_voice, rate, pitch)
         first = Path(output_paths[0])
         first.parent.mkdir(parents=True, exist_ok=True)
-        use_mock = _using_mock_edge_tts()
         has_long_line = any(len(line.strip()) > max_chunk_chars for line in unique_lines)
 
         unique_pieces: list[bytes] | None = None
-        if len(unique_lines) == 1 or (has_long_line and not use_mock):
+        if fast_active:
+            async def _speak_fast_unique(u_text: str) -> bytes:
+                audio_bytes, _, _ = await asyncio.wait_for(
+                    _synthesize_chunked_turn_fast(
+                        u_text, selected_voice, rate=rate, pitch=pitch,
+                        sentence_boundary=False, word_boundary=False,
+                        max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                    ),
+                    _EDGE_FAST_TOTAL_TIMEOUT,
+                )
+                return audio_bytes
+
+            try:
+                unique_pieces = list(await asyncio.gather(*(
+                    _speak_fast_unique(u) for u in unique_lines
+                )))
+            except (SpeechRateLimitedError, UnspeakableTextError):
+                raise
+            except Exception as error:  # noqa: BLE001 - no-audio verdict falls back to line-by-line
+                if _edge_refused_audio(error):
+                    return None
+                if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+                    raise SpeechRateLimitedError(
+                        'Edge TTS timed out on every attempt. Pause for a minute and press Dub again.'
+                    ) from error
+                raise
+        elif len(unique_lines) == 1 or (has_long_line and not use_mock):
             # Single unique line (all duplicates) or long lines needing sentence chunking:
             # synthesize each unique line via pipelined persistent WSS turns.
             if use_mock:
@@ -3815,6 +4004,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
         first = Path(output_paths[0])
         first.parent.mkdir(parents=True, exist_ok=True)
         use_mock = _using_mock_edge_tts()
+        fast_active = not use_mock and edge_fast_enabled()
 
         # Per unique line: (audio_bytes, best_boundary_events, duration_seconds)
         unique_data: list[tuple[bytes, list[tuple[int, int, str]], float]] = []
@@ -3830,6 +4020,22 @@ class EdgeTTSProvider(TextToSpeechProvider):
                 finally:
                     tmp_clip.unlink(missing_ok=True)
                 unique_data.append((raw, events, _mp3_bytes_duration_seconds(raw)))
+        elif fast_active:
+            want_word_boundaries = not selected_voice.lower().startswith('km-')
+
+            async def _run_unique_fast(u_text: str) -> tuple[bytes, list[tuple[int, int, str]], float]:
+                audio_bytes, sent_events, word_events = await asyncio.wait_for(
+                    _synthesize_chunked_turn_fast(
+                        u_text, selected_voice, rate=rate, pitch=pitch,
+                        sentence_boundary=True, word_boundary=want_word_boundaries,
+                        max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                    ),
+                    _EDGE_FAST_TOTAL_TIMEOUT,
+                )
+                events = word_events or sent_events
+                return audio_bytes, events, _mp3_bytes_duration_seconds(audio_bytes)
+
+            unique_data = list(await asyncio.gather(*(_run_unique_fast(u) for u in unique_lines)))
         else:
             proxy = edge_proxies.next()
             want_word_boundaries = not selected_voice.lower().startswith('km-')
@@ -3901,6 +4107,12 @@ def reset_edge_request_state() -> None:
         from . import edge_egress
 
         edge_egress.reset_egress_pool(clear_disk=False)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from . import edge_fast
+
+        edge_fast.reset_fast_edge_state()
     except Exception:  # noqa: BLE001
         pass
 

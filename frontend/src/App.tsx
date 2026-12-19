@@ -115,7 +115,7 @@ const VOICE_ENGINE_ORDER = ['gemini', 'openai', 'edge', 'voxcpm2'] as const;
 const VOICE_ENGINE_LABELS: Record<string, string> = {
   gemini: 'Google Gemini TTS',
   openai: 'OpenAI TTS',
-  edge: 'Edge TTS',
+  edge: 'Edge TTS (fast)',
   voxcpm2: 'VoxCPM2',
   voxcpm_clone: 'VoxCPM2 Voice Clone',
 };
@@ -3253,7 +3253,7 @@ function App() {
                   <option value="auto">Auto — best available</option>
                   <option value="gemini">Google Gemini TTS (premium)</option>
                   <option value="openai">OpenAI TTS</option>
-                  <option value="edge">Edge TTS (free)</option>
+                  <option value="edge">Edge TTS (free · Fast)</option>
                   <option value="voxcpm2" disabled={voxcpmUnavailable}>
                     {voiceCapabilities['voxcpm2']?.installed === false
                       ? 'VoxCPM2 (offline, EN/KM) — download in AI Models'

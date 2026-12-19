@@ -73,6 +73,7 @@ from backend.app.providers import (
     TRANSLATION_CONTEXT_LINES,
     _resolve_lang_code,
     _translation_script_ok,
+    edge_fast_enabled,
     edge_gender_voice,
     edge_proxies,
     edge_voice_options,
@@ -82,6 +83,7 @@ from backend.app.providers import (
     split_translation_batches,
     _text_snippet,
     _text_speakable,
+    _using_mock_edge_tts,
     SpeechRateLimitedError,
     UnspeakableTextError,
 )
@@ -1482,7 +1484,7 @@ async def tts_capabilities(model: str | None = None) -> dict[str, Any]:
             'languages': ['en', 'km', 'fr', 'es', 'zh', 'ja', 'ko', 'th', 'vi', 'de', 'pt', 'ru', 'ar', 'hi', 'id'],
             'khmer_supported': True,
             'key_configured': True,
-            'label': 'Edge TTS (free)',
+            'label': 'Edge TTS (free · Fast)',
         },
         'voxcpm2': {
             'voices': [],
@@ -4617,14 +4619,21 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         if due_soon or now - emitted_at >= 2.0:
             await announce()
 
-    # Adaptive AIMD concurrency gate: single-IP Smart Edge runs 2->3 concurrent
+    # Adaptive AIMD concurrency gate: legacy single-IP Edge runs 2->3 concurrent
     # batches (avoids Microsoft's 1006 burst close on large Khmer batches) and
-    # scales linearly when EDGE_TTS_PROXIES provides multiple egress IPs.
+    # scales linearly when EDGE_TTS_PROXIES provides multiple egress IPs. Fast
+    # Edge starts at 8 concurrent batches (14-slot parallel turn gate inside
+    # edge_fast) and scales the same way.
     _proxy_count = max(1, edge_proxies.count()) if use_smart_edge else 1
     _gate_cond = asyncio.Condition()
     _gate_active = 0
-    _gate_limit = (2 if _proxy_count == 1 else min(4 * _proxy_count, 32)) if use_smart_edge else TTS_CONCURRENCY
-    _gate_max = (3 if _proxy_count == 1 else min(6 * _proxy_count, 48)) if use_smart_edge else TTS_CONCURRENCY
+    _fast_edge_run = use_smart_edge and edge_fast_enabled() and not _using_mock_edge_tts()
+    if _fast_edge_run:
+        _gate_limit = 8 if _proxy_count == 1 else min(8 * _proxy_count, 32)
+        _gate_max = 14 if _proxy_count == 1 else min(14 * _proxy_count, 48)
+    else:
+        _gate_limit = (2 if _proxy_count == 1 else min(4 * _proxy_count, 32)) if use_smart_edge else TTS_CONCURRENCY
+        _gate_max = (3 if _proxy_count == 1 else min(6 * _proxy_count, 48)) if use_smart_edge else TTS_CONCURRENCY
     _gate_clean = 0
     _gate_failed = False
 
