@@ -61,7 +61,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from urllib.parse import quote
 
 from backend.app.chunking import SmartChunkEngine, format_timestamp, merge_split_sentences, split_subtitle_cues
-from backend.app import acting, api_events, api_keys, chrome_profiles, cuda_pack, export_design, gemini_web, model_manager, online_providers, speaker_diarization, translation_memory, tts_service, voxcpm_local
+from backend.app import acting, api_events, api_keys, chrome_profiles, cuda_pack, export_design, gemini_web, model_manager, online_providers, speaker_diarization, translation_memory, tts_service, voxcpm_local, voxcpm_onnx
 from backend.app import segment_tts
 from backend.app import ocr_subs
 from backend.app.models import ProjectRequest, ProjectSummary, ProviderSettings, ProcessingRequest, SegmentSplit, SegmentUpdate, WorkflowProgress
@@ -666,6 +666,52 @@ async def delete_voxcpm_model() -> dict[str, str]:
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': 'voxcpm2'}
+
+
+@app.get('/api/models/voxcpm-onnx')
+async def voxcpm_onnx_model_status() -> dict[str, Any]:
+    return model_manager.voxcpm_onnx_status()
+
+
+@app.post('/api/models/voxcpm-onnx/download')
+async def download_voxcpm_onnx_model() -> dict[str, Any]:
+    try:
+        job = model_manager.start_download_voxcpm_onnx()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'model': 'voxcpm_onnx', 'job': job}
+
+
+@app.delete('/api/models/voxcpm-onnx')
+async def delete_voxcpm_onnx_model() -> dict[str, str]:
+    try:
+        model_manager.delete_voxcpm_onnx()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'deleted': 'voxcpm_onnx'}
+
+
+@app.post('/api/models/voxcpm-onnx/unload')
+async def unload_voxcpm_onnx_model() -> dict[str, Any]:
+    await run_in_threadpool(voxcpm_onnx.unload)
+    return {'status': 'ok', 'model': model_manager.voxcpm_onnx_status()}
+
+
+@app.post('/api/models/voxcpm-onnx/settings')
+async def update_voxcpm_onnx_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    clear_cfg = 'cfg_value' in payload and payload.get('cfg_value') is None
+    voxcpm_onnx.update_settings(
+        inference_timesteps=payload.get('inference_timesteps'),
+        cfg_value=None if clear_cfg else payload.get('cfg_value'),
+        clear_cfg=clear_cfg,
+        voice_prompt=payload.get('voice_prompt'),
+        voice_lock=payload.get('voice_lock'),
+        auto_diarize=payload.get('auto_diarize'),
+        auto_unload=payload.get('auto_unload'),
+        cache_len=payload.get('cache_len'),
+        target_lufs=payload.get('target_lufs'),
+    )
+    return {'status': 'ok', 'model': model_manager.voxcpm_onnx_status()}
 
 
 @app.get('/api/models/voxcpm-gpu')
@@ -1506,6 +1552,26 @@ async def tts_capabilities(model: str | None = None) -> dict[str, Any]:
             'installed': model_manager.voxcpm_status()['installed'],
             'label': 'VoxCPM2 Voice Clone (English & Khmer, own voice)',
         },
+        'voxcpm_onnx': {
+            'voices': [],
+            'emotions': [],
+            'style_control': False,
+            'languages': sorted(voxcpm_onnx.VERIFIED_LANGUAGE_CODES),
+            'khmer_supported': True,
+            'key_configured': True,
+            'installed': model_manager.voxcpm_onnx_status()['installed'],
+            'label': voxcpm_onnx.NAME,
+        },
+        'voxcpm_onnx_clone': {
+            'voices': [],
+            'emotions': [],
+            'style_control': False,
+            'languages': sorted(voxcpm_onnx.VERIFIED_LANGUAGE_CODES),
+            'khmer_supported': True,
+            'key_configured': True,
+            'installed': model_manager.voxcpm_onnx_status()['installed'],
+            'label': 'VoxCPM2 ONNX Voice Clone (English & Khmer, own voice)',
+        },
         'emotions': online_providers.EMOTIONS,
     }
 
@@ -1808,9 +1874,10 @@ async def generate_segment_audio(project_id: str, segment_id: str, payload: dict
     # The user clicked Generate for this line: retry engines that were skipped.
     tts_service.reset_unavailable()
     try:
-        if provider == 'voxcpm_clone':
+        if provider in ('voxcpm_clone', 'voxcpm_onnx_clone'):
             from . import voxcpm_dub
 
+            clone_engine = 'onnx' if provider == 'voxcpm_onnx_clone' else 'local'
             char_name = str(segment.get('speaker') or 'Speaker 1')
             ffmpeg_bin = find_media_tool('ffmpeg')
             ref = voxcpm_dub.resolve_speaker_reference(project_id, char_name)
@@ -1826,7 +1893,9 @@ async def generate_segment_audio(project_id: str, segment_id: str, payload: dict
             out_wav = audio_dir / f'{segment_id}_{uuid.uuid4().hex[:6]}.wav'
             await run_in_threadpool(
                 voxcpm_dub.synthesize_clone_line, str(segment.get('translation') or ''), ref, out_wav,
+                engine=clone_engine,
             )
+            clone_engine_id = voxcpm_onnx.CLONE_ENGINE if clone_engine == 'onnx' else voxcpm_dub.CLONE_ENGINE
             entry = {
                 'id': segment['id'],
                 'start': segment['start'],
@@ -1834,7 +1903,7 @@ async def generate_segment_audio(project_id: str, segment_id: str, payload: dict
                 'source_start': float(segment['start']),
                 'text': segment['translation'],
                 'character': char_name,
-                'voice': f'{voxcpm_dub.CLONE_ENGINE}:{char_name}',
+                'voice': f'{clone_engine_id}:{char_name}',
                 'gender': gender,
                 'path': str(out_wav),
                 'previous_path': previous.get('path') if previous else None,
@@ -4306,12 +4375,14 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     if any(not segment.get('translation') for segment in segments):
         raise HTTPException(status_code=409, detail='Translate the transcript before generating voice')
     # An explicit VoxCPM engine must not silently fall back to Edge for a language it can't speak.
-    if payload.tts_provider == 'voxcpm2':
-        if not voxcpm_local.supports_language(_resolve_lang_code(payload.target_language)):
-            supported = ', '.join(sorted(voxcpm_local.VERIFIED_LANGUAGE_CODES))
+    if payload.tts_provider in ('voxcpm2', 'voxcpm_onnx'):
+        voxcpm_mod = voxcpm_onnx if payload.tts_provider == 'voxcpm_onnx' else voxcpm_local
+        if not voxcpm_mod.supports_language(_resolve_lang_code(payload.target_language)):
+            supported = ', '.join(sorted(voxcpm_mod.VERIFIED_LANGUAGE_CODES))
+            engine_name = 'VoxCPM2 ONNX 4-bit Fast' if payload.tts_provider == 'voxcpm_onnx' else 'VoxCPM2'
             raise HTTPException(
                 status_code=409,
-                detail=f'VoxCPM2 is enabled for ({supported}) here, so it cannot dub {payload.target_language}. Choose another voice engine or a supported target.',
+                detail=f'{engine_name} is enabled for ({supported}) here, so it cannot dub {payload.target_language}. Choose another voice engine or a supported target.',
             )
 
     # A project transcribed before sentence merging existed (or translated line by
@@ -4320,7 +4391,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     # sentence instead of stopping to fit a 2-word tail. Cloned voices are spoken
     # line by line from per-line references, so their timeline is left alone.
     merged_lines = 0
-    if payload.merge_lines and payload.tts_provider != 'voxcpm_clone':
+    if payload.merge_lines and payload.tts_provider not in ('voxcpm_clone', 'voxcpm_onnx_clone'):
         merged_lines = _merge_project_sentences(project)
         if merged_lines:
             segments = project['segments']
@@ -4375,11 +4446,17 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     else:
         mixed_labels = None
     clone_references: dict[str, Path] | None = None
-    if payload.tts_provider == 'voxcpm_clone':
+    if payload.tts_provider in ('voxcpm_clone', 'voxcpm_onnx_clone'):
         from . import voxcpm_dub
 
+        clone_module = voxcpm_onnx if payload.tts_provider == 'voxcpm_onnx_clone' else voxcpm_local
         try:
-            voxcpm_dub.check_project({**project, 'id': payload.project_id}, payload.target_language)
+            voxcpm_dub.check_project(
+                {**project, 'id': payload.project_id}, payload.target_language,
+                engine='onnx' if payload.tts_provider == 'voxcpm_onnx_clone' else 'local',
+            )
+            if payload.tts_provider == 'voxcpm_onnx_clone' and not voxcpm_onnx.is_installed():
+                raise ValueError('VoxCPM2 ONNX 4-bit Fast is not installed. Install it from AI Models first.')
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         ffmpeg = find_media_tool('ffmpeg')
@@ -4388,7 +4465,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         # Automatically cluster characters into Speaker 1..N when enabled and not yet diarized.
         unique_speakers = {str(seg.get('speaker') or 'Speaker 1') for seg in segments}
         if (
-            voxcpm_local.get_settings().get('auto_diarize', True)
+            clone_module.get_settings().get('auto_diarize', True)
             and len(unique_speakers) <= 1
             and len(segments) >= 2
             and speaker_diarization.is_available()
@@ -4429,7 +4506,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         spoken again (once — the new clip is kept like any other). Cloned lines
         are never trimmed as they are spoken, so a clone run reuses as before.
         """
-        if clone_references is not None or payload.tts_provider == 'voxcpm2':
+        if clone_references is not None or payload.tts_provider in ('voxcpm2', 'voxcpm_onnx'):
             return True
         return previous.get('trim_version') == tts_service.TRIM_VERSION
 
@@ -4468,10 +4545,13 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         if clone_references is not None:
             from . import voxcpm_dub
 
-            # Clone lines are stored as 'voxcpm_clone:<speaker>', so they match only the same speaker.
-            expected_voice = f"{voxcpm_dub.CLONE_ENGINE}:{char_name}"
+            # Clone lines are stored as '<engine>:<speaker>', so they match only the same speaker.
+            clone_engine_id = voxcpm_onnx.CLONE_ENGINE if payload.tts_provider == 'voxcpm_onnx_clone' else voxcpm_dub.CLONE_ENGINE
+            expected_voice = f'{clone_engine_id}:{char_name}'
         elif payload.tts_provider == 'voxcpm2':
             expected_voice = f"{voxcpm_local.ENGINE_ID} (Offline):{voice_of(group[0]) or 'auto'}"
+        elif payload.tts_provider == 'voxcpm_onnx':
+            expected_voice = f"{voxcpm_onnx.ENGINE_ID} (Offline):{voice_of(group[0]) or 'auto'}"
         else:
             expected_voice = voice_of(group[0])
         reusable: list[dict[str, Any]] = []
@@ -4481,6 +4561,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             stored_voice = str(previous.get('voice') or '') if previous else ''
             if payload.tts_provider == 'voxcpm2':
                 voice_matches = stored_voice.startswith(voxcpm_local.ENGINE_ID)
+            elif payload.tts_provider == 'voxcpm_onnx':
+                voice_matches = stored_voice.startswith(voxcpm_onnx.ENGINE_ID)
             else:
                 voice_matches = stored_voice == expected_voice or stored_voice.endswith(f":{expected_voice}")
             if (previous and Path(str(previous.get('path') or '')).is_file() and voice_matches
@@ -4556,8 +4638,11 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         project['audio_segments'] = collect()
         await run_in_threadpool(persist_project, payload.project_id)
 
-    is_voxcpm_run = payload.tts_provider in ('voxcpm2', 'voxcpm_clone')
-    voxcpm_settings = voxcpm_local.get_settings() if is_voxcpm_run else {}
+    is_voxcpm_local_run = payload.tts_provider in ('voxcpm2', 'voxcpm_clone')
+    is_voxcpm_onnx_run = payload.tts_provider in ('voxcpm_onnx', 'voxcpm_onnx_clone')
+    is_voxcpm_run = is_voxcpm_local_run or is_voxcpm_onnx_run
+    voxcpm_module = voxcpm_onnx if is_voxcpm_onnx_run else voxcpm_local
+    voxcpm_settings = voxcpm_module.get_settings() if is_voxcpm_run else {}
     voxcpm_steps = payload.voxcpm_steps if payload.voxcpm_steps is not None else voxcpm_settings.get('inference_timesteps')
     voxcpm_cfg = payload.voxcpm_cfg if payload.voxcpm_cfg is not None else voxcpm_settings.get('cfg_value')
     voxcpm_voice_prompt = (
@@ -4575,13 +4660,13 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     voxcpm_target_lufs = float(voxcpm_settings.get('target_lufs', voxcpm_local.DEFAULT_TARGET_LUFS))
     voxcpm_device_badge = ''
     if is_voxcpm_run:
-        hw = voxcpm_local.hardware_report()
+        hw = voxcpm_module.hardware_report()
         if hw.get('device') == 'cuda':
             voxcpm_device_badge = ' · GPU 4-bit' if hw.get('quantized_4bit') else ' · GPU'
         else:
             voxcpm_device_badge = ' · CPU'
     voxcpm_normal_anchors: dict[str, str] = {}
-    if payload.tts_provider == 'voxcpm2' and voxcpm_voice_lock:
+    if payload.tts_provider in ('voxcpm2', 'voxcpm_onnx') and voxcpm_voice_lock:
         # Seed voice-lock anchors from already-finished reused lines so resumed lines keep the exact same voice.
         for job in jobs:
             reused = job.get('reused')
@@ -4744,7 +4829,9 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                 index = indexes[0]
                 reference = clone_references.get(char_name) or next(iter(clone_references.values()))
                 clone_out = audio_dir / f'{index + 1:04d}.wav'
-                clone_kwargs: dict[str, Any] = {}
+                clone_kwargs: dict[str, Any] = {
+                    'engine': 'onnx' if payload.tts_provider == 'voxcpm_onnx_clone' else 'local',
+                }
                 if voxcpm_cfg is not None:
                     clone_kwargs['cfg_value'] = voxcpm_cfg
                 if voxcpm_steps is not None:
@@ -4755,6 +4842,10 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                     voxcpm_dub.synthesize_clone_line, segments[index]['translation'], reference, clone_out, **clone_kwargs,
                 )
                 segment = segments[index]
+                clone_voice_id = (
+                    voxcpm_onnx.CLONE_ENGINE if payload.tts_provider == 'voxcpm_onnx_clone'
+                    else voxcpm_dub.CLONE_ENGINE
+                )
                 entries = [{
                     'id': segment['id'],
                     'start': segment['start'],
@@ -4762,16 +4853,17 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                     'source_start': float(segment['start']),
                     'text': segment['translation'],
                     'character': char_name,
-                    'voice': f"{voxcpm_dub.CLONE_ENGINE}:{char_name}",
+                    'voice': f"{clone_voice_id}:{char_name}",
                     'gender': segment.get('gender'),
                     'path': str(clone_out),
                 }]
-            elif payload.tts_provider == 'voxcpm2' and len(indexes) == 1:
+            elif payload.tts_provider in ('voxcpm2', 'voxcpm_onnx') and len(indexes) == 1:
                 # Normal VoxCPM2 dub with optional Voice Design prompt and per-speaker Voice Lock.
                 index = indexes[0]
                 vox_out = audio_dir / f'{index + 1:04d}.wav'
                 anchor = voxcpm_normal_anchors.get(char_name) if voxcpm_voice_lock else None
-                provider_inst = voxcpm_local.VoxCPMProvider()
+                provider_cls = voxcpm_onnx.VoxCPMOnnxProvider if payload.tts_provider == 'voxcpm_onnx' else voxcpm_local.VoxCPMProvider
+                provider_inst = provider_cls()
                 result = await run_in_threadpool(
                     provider_inst.synthesize,
                     segments[index]['translation'],
@@ -4928,14 +5020,14 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     to_speak = [job for job in jobs if job['reused'] is None]
     if to_speak:
         await announce()
-    if clone_references is not None or payload.tts_provider == 'voxcpm2':
-        # Local VoxCPM2 speaks one line at a time (and locks speaker voice in order).
+    if clone_references is not None or payload.tts_provider in ('voxcpm2', 'voxcpm_onnx'):
+        # Local VoxCPM engines speak one line at a time (and lock speaker voice in order).
         async def run_in_order() -> None:
             for job in to_speak:
                 if should_cancel():
                     return
                 await speak(job)
-                if clone_references is not None:
+                if clone_references is not None and is_voxcpm_local_run:
                     voxcpm_local.maybe_clear_cuda_cache()
         tasks = [asyncio.create_task(run_in_order())] if to_speak else []
     else:
@@ -4955,7 +5047,10 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         await asyncio.gather(*tasks, return_exceptions=True)
         _tts_cancelled.discard(payload.project_id)
         if is_voxcpm_run and voxcpm_auto_unload:
-            await run_in_threadpool(voxcpm_local.unload)
+            if is_voxcpm_local_run:
+                await run_in_threadpool(voxcpm_local.unload)
+            if is_voxcpm_onnx_run:
+                await run_in_threadpool(voxcpm_onnx.unload)
 
     failure: BaseException | None = None
     for task in tasks:
@@ -5031,7 +5126,9 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     }
     audio_segments = collect()
     squeezed = 0
-    fit_max_tempo = voxcpm_local.MAX_ATEMPO if is_voxcpm_run else segment_tts.MAX_FIT_TEMPO
+    fit_max_tempo = (
+        voxcpm_onnx.MAX_ATEMPO if is_voxcpm_onnx_run else voxcpm_local.MAX_ATEMPO
+    ) if is_voxcpm_run else segment_tts.MAX_FIT_TEMPO
     for entry in audio_segments:
         if entry.get('fit') or not str(entry.get('path') or ''):
             continue
@@ -5044,9 +5141,9 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             if float(report.get('tempo') or 1.0) > 1.0:
                 squeezed += 1
             if is_voxcpm_run and float(report.get('overrun_seconds') or 0.0) > 0.05:
-                voxcpm_local.logger.warning(
-                    '[voxcpm2] Segment %s overran cue by %.2fs after %.2fx atempo cap; left uncrushed.',
-                    entry.get('id'), float(report['overrun_seconds']), fit_max_tempo,
+                voxcpm_module.logger.warning(
+                    '[%s] Segment %s overran cue by %.2fs after %.2fx atempo cap; left uncrushed.',
+                    voxcpm_module.ENGINE_ID, entry.get('id'), float(report['overrun_seconds']), fit_max_tempo,
                 )
         except Exception:
             # A line that cannot be measured stays as it is; the QC report lists it.

@@ -568,7 +568,7 @@ def _trim_and_fade_waveform(waveform, sample_rate: int, *, threshold_db: float =
     return arr
 
 
-def _normalize_wav_loudness(path: Path, *, target_lufs: float = DEFAULT_TARGET_LUFS) -> bool:
+def _normalize_wav_loudness(path: Path, *, target_lufs: float = DEFAULT_TARGET_LUFS, sample_rate: int | None = None) -> bool:
     """Normalize output WAV to target LUFS (default -16) using two-pass ffmpeg loudnorm, else RMS fallback."""
     if not path.is_file() or path.stat().st_size <= 44:
         return False
@@ -596,8 +596,9 @@ def _normalize_wav_loudness(path: Path, *, target_lufs: float = DEFAULT_TARGET_L
                         f"offset={stats['target_offset']}:linear=true"
                     )
                     codec = ['-acodec', 'pcm_s16le'] if path.suffix.lower() == '.wav' else ['-c:a', 'libmp3lame', '-q:a', '2']
+                    rate_args = ['-ar', str(int(sample_rate))] if sample_rate else []
                     pass2 = subprocess.run(
-                        [ffmpeg, '-y', '-hide_banner', '-i', str(path), '-af', af, *codec, str(tmp)],
+                        [ffmpeg, '-y', '-hide_banner', '-i', str(path), '-af', af, *rate_args, *codec, str(tmp)],
                         capture_output=True, text=True, timeout=60,
                     )
                     if pass2.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 44:

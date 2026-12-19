@@ -594,6 +594,92 @@ def delete_voxcpm() -> None:
 
 
 # ---------------------------------------------------------------------------
+# VoxCPM2 ONNX 4-bit Fast (Uddom/voxcpm2-khmer-webgpu, Apache-2.0). Lightweight
+# 1.9 GB int4/fp16 ONNX Runtime port. Separate folder from the PyTorch model.
+# Downloaded only when the user clicks Install; never fetched automatically.
+# ---------------------------------------------------------------------------
+
+VOXCPM_ONNX_JOB_ID = 'voxcpm:voxcpm2_onnx'
+
+
+def voxcpm_onnx_status() -> dict:
+    from . import voxcpm_onnx
+
+    job = _DOWNLOADS.get(VOXCPM_ONNX_JOB_ID)
+    installed = voxcpm_onnx.is_installed()
+    if job and job.get('status') == 'downloading':
+        status = 'downloading'
+    elif job and job.get('status') == 'error':
+        status = 'error'
+    elif installed:
+        status = 'installed'
+    else:
+        status = 'not_installed'
+    onnx_dir = voxcpm_onnx.model_dir()
+    size_mb = round(_dir_size_mb(onnx_dir), 1) if installed else None
+    _, verify_reason = voxcpm_onnx.verify_files()
+    progress, downloaded_mb, err_msg = _partial_state(onnx_dir, installed, voxcpm_onnx.SIZE_MB, job)
+    return {
+        'id': voxcpm_onnx.ENGINE_ID,
+        'name': voxcpm_onnx.NAME,
+        'repo': voxcpm_onnx.REPO,
+        'installed': installed,
+        'verify_error': None if installed else verify_reason,
+        'loaded': voxcpm_onnx.loaded(),
+        'selected': False,
+        'status': status,
+        'progress': progress,
+        'downloaded_mb': downloaded_mb,
+        'total_mb': voxcpm_onnx.SIZE_MB,
+        'size_mb': size_mb,
+        'path': str(onnx_dir) if installed else None,
+        'error': err_msg,
+        'hardware': voxcpm_onnx.hardware_report(),
+        'settings': voxcpm_onnx.get_settings(),
+        'voice_presets': voxcpm_onnx.VOICE_PRESETS,
+    }
+
+
+def start_download_voxcpm_onnx() -> dict:
+    from . import voxcpm_onnx
+
+    onnx_dir = voxcpm_onnx.model_dir()
+    with _STATE_LOCK:
+        job = _DOWNLOADS.get(VOXCPM_ONNX_JOB_ID)
+        if job and job.get('status') == 'downloading':
+            return job
+        if voxcpm_onnx.is_installed():
+            return {'status': 'installed', 'progress': 100}
+        job = _init_resumable_job(onnx_dir, voxcpm_onnx.SIZE_MB)
+        _DOWNLOADS[VOXCPM_ONNX_JOB_ID] = job
+
+    def worker() -> None:
+        try:
+            def job_progress(percent: int) -> None:
+                job.update(progress=percent, downloaded=voxcpm_onnx.SIZE_MB * percent / 100)
+
+            voxcpm_onnx.download(job_progress)
+            job.update(status='installed', progress=100)
+        except Exception as error:  # noqa: BLE001
+            _fail_job(job, onnx_dir, voxcpm_onnx.SIZE_MB, error)
+
+    threading.Thread(target=worker, name='download-voxcpm2-onnx', daemon=True).start()
+    return job
+
+
+def delete_voxcpm_onnx() -> None:
+    from . import voxcpm_onnx
+
+    with _STATE_LOCK:
+        job = _DOWNLOADS.get(VOXCPM_ONNX_JOB_ID)
+        if job and job.get('status') == 'downloading':
+            raise ValueError('Cannot delete a model while it is downloading.')
+        voxcpm_onnx.unload()
+        _DOWNLOADS.pop(VOXCPM_ONNX_JOB_ID, None)
+    shutil.rmtree(voxcpm_onnx.model_dir(), ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # NLLB-200 offline translation (Meta). Non-commercial research license (cc-by-nc-4.0).
 # Downloaded only when the user clicks Download; never fetched automatically.
 # ---------------------------------------------------------------------------

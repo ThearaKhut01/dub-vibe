@@ -4152,11 +4152,13 @@ def get_provider_status() -> list[dict]:
     except Exception:
         nllb_ok = False
     try:
-        from . import voxcpm_local
+        from . import voxcpm_local, voxcpm_onnx
 
         voxcpm_ok = voxcpm_local.is_installed()
+        voxcpm_onnx_ok = voxcpm_onnx.is_installed()
     except Exception:
         voxcpm_ok = False
+        voxcpm_onnx_ok = False
     try:
         from . import demucs_local
 
@@ -4269,5 +4271,13 @@ def get_provider_status() -> list[dict]:
             'connected': voxcpm_ok,
             'primary': False,
             'fallback': voxcpm_ok,
+        },
+        {
+            'id': 'voxcpm_onnx',
+            'name': 'VoxCPM2 ONNX 4-bit Fast (offline, English & Khmer, Apache-2.0)',
+            'mode': 'LOCAL AI',
+            'connected': voxcpm_onnx_ok,
+            'primary': False,
+            'fallback': voxcpm_onnx_ok,
         },
     ]

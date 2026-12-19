@@ -110,7 +110,7 @@ const TARGET_LANGUAGES: Array<{ name: string; code: string }> = [
 ];
 
 /** Engine order used when the engine is "Auto" (mirrors tts_service.QUALITY_ORDER). */
-const VOICE_ENGINE_ORDER = ['gemini', 'openai', 'edge', 'voxcpm2'] as const;
+const VOICE_ENGINE_ORDER = ['gemini', 'openai', 'edge', 'voxcpm2', 'voxcpm_onnx'] as const;
 
 const VOICE_ENGINE_LABELS: Record<string, string> = {
   gemini: 'Google Gemini TTS',
@@ -118,6 +118,8 @@ const VOICE_ENGINE_LABELS: Record<string, string> = {
   edge: 'Edge TTS (fast)',
   voxcpm2: 'VoxCPM2',
   voxcpm_clone: 'VoxCPM2 Voice Clone',
+  voxcpm_onnx: 'VoxCPM2 ONNX 4-bit Fast',
+  voxcpm_onnx_clone: 'VoxCPM2 ONNX Voice Clone',
 };
 
 /** Map the backend's audio_segments rows to the timeline's dub segments. */
@@ -199,6 +201,9 @@ function App() {
     voxcpmModel,
     downloadVoxcpm,
     deleteVoxcpm,
+    voxcpmOnnxModel,
+    downloadVoxcpmOnnx,
+    deleteVoxcpmOnnx,
     nllbModel,
     downloadNllb,
     deleteNllb,
@@ -1705,6 +1710,7 @@ function App() {
     if (activeStep.id === 'voice') {
       if (ttsProvider === 'edge') return new Set(['edge_tts']);
       if (ttsProvider === 'voxcpm2' || ttsProvider === 'voxcpm_clone') return new Set(['voxcpm2']);
+      if (ttsProvider === 'voxcpm_onnx' || ttsProvider === 'voxcpm_onnx_clone') return new Set(['voxcpm_onnx']);
       if (ttsProvider === 'gemini' || ttsProvider === 'openai') return new Set<string>();
       return new Set(['edge_tts']);
     }
@@ -1953,7 +1959,8 @@ function App() {
     if (ttsProvider !== 'auto') return ttsProvider;
     const usable = VOICE_ENGINE_ORDER.find((engine) => engineHasCredentials(engine)
       && engineSupportsLanguage(engine, targetLanguage)
-      && !(engine === 'voxcpm2' && voiceCapabilities.voxcpm2?.installed === false));
+      && !(engine === 'voxcpm2' && voiceCapabilities.voxcpm2?.installed === false)
+      && !(engine === 'voxcpm_onnx' && voiceCapabilities.voxcpm_onnx?.installed === false));
     return usable ?? 'edge';
   }, [ttsProvider, targetLanguage, providerKeys, voiceCapabilities]);
 
@@ -2006,6 +2013,7 @@ function App() {
   const providerCaps = ttsProvider && ttsProvider !== 'auto' ? voiceCapabilities[ttsProvider] : null;
   const voxcpmLanguageOk = targetLanguage === 'English' || targetLanguage === 'Khmer';
   const voxcpmUnavailable = voiceCapabilities['voxcpm2']?.installed === false || !voxcpmLanguageOk;
+  const voxcpmOnnxUnavailable = voiceCapabilities['voxcpm_onnx']?.installed === false || !voxcpmLanguageOk;
 
   const handleStartDub = async () => {
     if (!hasMedia) {
@@ -3263,6 +3271,16 @@ function App() {
                     {voiceCapabilities['voxcpm2']?.installed === false
                       ? 'VoxCPM2 Voice Clone (EN/KM) — download in AI Models'
                       : !voxcpmLanguageOk ? 'VoxCPM2 Voice Clone (EN/KM) — target must be English or Khmer' : 'VoxCPM2 Voice Clone (EN/KM, own voice)'}
+                  </option>
+                  <option value="voxcpm_onnx" disabled={voxcpmOnnxUnavailable}>
+                    {voiceCapabilities['voxcpm_onnx']?.installed === false
+                      ? 'VoxCPM2 ONNX 4-bit Fast (offline, EN/KM) — install in AI Models'
+                      : !voxcpmLanguageOk ? 'VoxCPM2 ONNX 4-bit Fast (offline, EN/KM) — target must be English or Khmer' : 'VoxCPM2 ONNX 4-bit Fast (offline, EN/KM)'}
+                  </option>
+                  <option value="voxcpm_onnx_clone" disabled={voxcpmOnnxUnavailable}>
+                    {voiceCapabilities['voxcpm_onnx']?.installed === false
+                      ? 'VoxCPM2 ONNX Voice Clone (EN/KM) — install in AI Models'
+                      : !voxcpmLanguageOk ? 'VoxCPM2 ONNX Voice Clone (EN/KM) — target must be English or Khmer' : 'VoxCPM2 ONNX Voice Clone (EN/KM, own voice)'}
                   </option>
                 </select>
                 <p className="mt-1 text-[10px] leading-4 text-slate-500">
@@ -5032,6 +5050,75 @@ function App() {
                   )}
                   {voxcpmModel.status === 'error' && voxcpmModel.error && (
                     <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{voxcpmModel.error}</p>
+                  )}
+                </div>
+              )}
+
+              {voxcpmOnnxModel && (
+                <div className={`mt-3 rounded-xl border p-4 ${voxcpmOnnxModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                  <div className="flex items-start gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                        <p className="text-sm font-medium text-slate-200">{voxcpmOnnxModel.name}</p>
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${voxcpmOnnxModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                            : !voxcpmOnnxModel.installed && voxcpmOnnxModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                              : voxcpmOnnxModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                : voxcpmOnnxModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                  : 'bg-slate-700/60 text-slate-300'
+                          }`}>
+                          {voxcpmOnnxModel.status === 'downloading' ? `Downloading ${clampProgress(voxcpmOnnxModel.progress)}%`
+                            : voxcpmOnnxModel.installed ? 'Installed'
+                              : voxcpmOnnxModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(voxcpmOnnxModel.progress)}%`
+                                : voxcpmOnnxModel.status === 'error' ? 'Error' : 'Not installed'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                        Khmer Voice Clone · 1.9 GB
+                        {voxcpmOnnxModel.installed
+                          ? ` · ${voxcpmOnnxModel.size_mb?.toFixed(0)} MB on disk · offline English & Khmer TTS with voice cloning (Apache-2.0).`
+                          : ' · lightweight int4/fp16 ONNX Runtime build, offline English & Khmer TTS with voice cloning (Apache-2.0).'}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {(voxcpmOnnxModel.status === 'error' || (voxcpmOnnxModel.status === 'not_installed' && voxcpmOnnxModel.downloaded_mb >= 1)) && (
+                        <button
+                          onClick={() => { void runModelAction('dl-voxcpm-onnx', () => downloadVoxcpmOnnx()); }}
+                          disabled={modelBusy !== null}
+                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                        >
+                          {voxcpmOnnxModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
+                        </button>
+                      )}
+                      {voxcpmOnnxModel.status === 'not_installed' && voxcpmOnnxModel.downloaded_mb < 1 && (
+                        <button
+                          onClick={() => { void runModelAction('dl-voxcpm-onnx', () => downloadVoxcpmOnnx()); }}
+                          disabled={modelBusy !== null}
+                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                        >
+                          1-Click Install
+                        </button>
+                      )}
+                      {(voxcpmOnnxModel.installed || voxcpmOnnxModel.downloaded_mb >= 1) && voxcpmOnnxModel.status !== 'downloading' && (
+                        <button
+                          onClick={() => void runModelAction('del-voxcpm-onnx', () => deleteVoxcpmOnnx())}
+                          disabled={modelBusy !== null}
+                          className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {(voxcpmOnnxModel.status === 'downloading' || (!voxcpmOnnxModel.installed && voxcpmOnnxModel.downloaded_mb >= 1)) && (
+                    <div className="mt-3">
+                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                        <div className={`h-full rounded-full transition-all ${voxcpmOnnxModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(voxcpmOnnxModel.progress)}%` }} />
+                      </div>
+                      <p className="mt-1 text-[10px] text-slate-500">{voxcpmOnnxModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(voxcpmOnnxModel.total_mb)} MB{voxcpmOnnxModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                    </div>
+                  )}
+                  {voxcpmOnnxModel.status === 'error' && voxcpmOnnxModel.error && (
+                    <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{voxcpmOnnxModel.error}</p>
                   )}
                 </div>
               )}

@@ -56,8 +56,8 @@ from .online_providers import (
     openai_synthesize,
 )
 
-QUALITY_ORDER = ['gemini', 'openai', 'edge', 'voxcpm2']
-OFFLINE_MULTILINGUAL_PROVIDERS = ('voxcpm2',)
+QUALITY_ORDER = ['gemini', 'openai', 'edge', 'voxcpm2', 'voxcpm_onnx']
+OFFLINE_MULTILINGUAL_PROVIDERS = ('voxcpm2', 'voxcpm_onnx')
 # After an engine reports "no audio" for a language, skip it for that language for
 # this long. Without this a 300-line project retries a dead voice 3x per line.
 _UNAVAILABLE_SECONDS = 600.0
@@ -139,6 +139,10 @@ def language_supported(provider: str, lang_code: str) -> bool:
     if provider == 'openai':
         return lang in openai_capabilities(OPENAI_DEFAULT_MODEL)['languages']
     if provider in OFFLINE_MULTILINGUAL_PROVIDERS:
+        if provider == 'voxcpm_onnx':
+            from . import voxcpm_onnx
+
+            return voxcpm_onnx.supports_language(lang)
         from . import voxcpm_local
 
         return voxcpm_local.supports_language(lang)
@@ -419,6 +423,10 @@ async def _speak(provider: str, api_key: str | None, text: str, out_path: str, *
         ))
     elif provider in OFFLINE_MULTILINGUAL_PROVIDERS:
         def offline() -> Any:
+            if provider == 'voxcpm_onnx':
+                from .voxcpm_onnx import VoxCPMOnnxProvider
+
+                return VoxCPMOnnxProvider().synthesize(text, voice, out_path, language_name, speed=speed)
             from .voxcpm_local import VoxCPMProvider
 
             return VoxCPMProvider().synthesize(text, voice, out_path, language_name, speed=speed)

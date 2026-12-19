@@ -56,6 +56,7 @@ interface StudioState {
   activeSeparateEngine: string | null;
   demucsModel: WhisperModelInfo | null;
   voxcpmModel: WhisperModelInfo | null;
+  voxcpmOnnxModel: WhisperModelInfo | null;
   genderModel: WhisperModelInfo | null;
   cudaPack: CudaPackInfo | null;
   /** True when the last Auto-Fix Overlaps run can still be undone (backup on disk). */
@@ -109,6 +110,8 @@ interface StudioState {
   deleteDemucs: () => Promise<void>;
   downloadVoxcpm: () => Promise<void>;
   deleteVoxcpm: () => Promise<void>;
+  downloadVoxcpmOnnx: () => Promise<void>;
+  deleteVoxcpmOnnx: () => Promise<void>;
   downloadGender: () => Promise<void>;
   deleteGender: () => Promise<void>;
   downloadCudaPack: () => Promise<void>;
@@ -465,6 +468,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   activeSeparateEngine: null,
   demucsModel: null,
   voxcpmModel: null,
+  voxcpmOnnxModel: null,
   genderModel: null,
   cudaPack: null,
   providerKeys: { gemini: { has_key: false }, openai: { has_key: false }, codecraft: { has_key: false }, custom: { has_key: false }, gemini_web: { has_key: false } },
@@ -515,7 +519,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   refreshModels: async () => {
     try {
-      const [models, hardware, storage, qwen, demucs, nllb, voxcpm, gender, cudaPack] = await Promise.all([
+      const [models, hardware, storage, qwen, demucs, nllb, voxcpm, voxcpmOnnx, gender, cudaPack] = await Promise.all([
         readJson<WhisperModelInfo[]>('/api/models/faster-whisper'),
         readJson<HardwareInfo>('/api/system/hardware'),
         readJson<ModelStorageInfo>('/api/models/storage').catch(() => null),
@@ -523,10 +527,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         readJson<WhisperModelInfo>('/api/models/demucs').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/nllb').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/voxcpm').catch(() => null),
+        readJson<WhisperModelInfo>('/api/models/voxcpm-onnx').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/gender').catch(() => null),
         readJson<CudaPackInfo>('/api/models/cuda-pack').catch(() => null),
       ]);
-      set({ models, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, voxcpmModel: voxcpm, genderModel: gender, nllbModel: nllb, cudaPack });
+      set({ models, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, nllbModel: nllb, cudaPack });
     } catch {
       // Backend offline; keep the last known state.
     }
@@ -669,6 +674,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete VoxCPM2 (HTTP ${response.status})`);
+    }
+    await get().refreshModels();
+  },
+  downloadVoxcpmOnnx: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/voxcpm-onnx/download`, { method: 'POST' });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to start the VoxCPM2 ONNX download (HTTP ${response.status})`);
+    }
+    void get().refreshModels();
+  },
+  deleteVoxcpmOnnx: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/voxcpm-onnx`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to delete VoxCPM2 ONNX (HTTP ${response.status})`);
     }
     await get().refreshModels();
   },
@@ -1878,6 +1899,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       activeSeparateEngine: null,
       demucsModel: null,
       voxcpmModel: null,
+      voxcpmOnnxModel: null,
       genderModel: null,
       cudaPack: null,
       providerKeys: { gemini: { has_key: false }, openai: { has_key: false }, codecraft: { has_key: false }, custom: { has_key: false }, gemini_web: { has_key: false } },

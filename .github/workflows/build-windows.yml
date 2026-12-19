@@ -118,7 +118,7 @@ jobs:
           & $vpy -m pip install -r $voxReq --no-deps
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $vpy -m pip uninstall -y typing 2>$null | Out-Null
-          & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter; assert '+cu' not in torch.__version__; print('CPU_VENV_OK', torch.__version__, torchaudio.__version__)"
+          & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter, onnxruntime, tokenizers; assert '+cu' not in torch.__version__; print('CPU_VENV_OK', torch.__version__, torchaudio.__version__)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_VENV_PYTHON=$vpy"
 

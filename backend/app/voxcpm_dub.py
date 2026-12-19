@@ -85,13 +85,15 @@ def dub_dir(project_id: str) -> Path:
     return directory
 
 
-def check_project(project: dict[str, Any], target_language: str) -> None:
+def check_project(project: dict[str, Any], target_language: str, *, engine: str = 'local') -> None:
     """Raise ValueError with a user-facing message when the project can't be dubbed with VoxCPM."""
-    from . import voxcpm_local
+    from . import voxcpm_local, voxcpm_onnx
 
-    if not voxcpm_local.supports_language(_lang_code(target_language)):
+    module = voxcpm_onnx if engine == 'onnx' else voxcpm_local
+    engine_label = 'VoxCPM2 ONNX 4-bit Fast' if engine == 'onnx' else 'VoxCPM'
+    if not module.supports_language(_lang_code(target_language)):
         raise ValueError(
-            f'VoxCPM dubbing supports only the verified languages ({", ".join(sorted(voxcpm_local.VERIFIED_LANGUAGE_CODES))}). '
+            f'{engine_label} dubbing supports only the verified languages ({", ".join(sorted(module.VERIFIED_LANGUAGE_CODES))}). '
             f'"{target_language}" is not verified. Use DUB MODE for this language.'
         )
     if not project.get('media_path') or not Path(str(project['media_path'])).is_file():
@@ -323,6 +325,7 @@ def synthesize_clone_line(
     cfg_value: float | None = None,
     inference_timesteps: int | None = None,
     speed: float = 1.0,
+    engine: str = 'local',
 ) -> Path:
     """Speak one translated line in the reference speaker's voice. Raises on failure.
 
@@ -332,7 +335,39 @@ def synthesize_clone_line(
     import numpy as np
     import soundfile as sf
 
-    from . import voxcpm_local
+    from . import voxcpm_local, voxcpm_onnx
+
+    if engine == 'onnx':
+        if not voxcpm_onnx.is_installed():
+            raise RuntimeError('VoxCPM2 ONNX 4-bit Fast is not installed. Install it from AI Models first.')
+        cleaned = voxcpm_onnx._shared._clean_text(text or '')
+        if not cleaned:
+            raise ValueError('Line has no translated text to speak.')
+        settings = voxcpm_onnx.get_settings()
+        cfg = (
+            float(cfg_value) if cfg_value is not None
+            else (float(settings['cfg_value']) if settings['cfg_value'] is not None else voxcpm_onnx.DEFAULT_CFG_VALUE)
+        )
+        steps = max(3, min(20, int(inference_timesteps if inference_timesteps is not None else settings['inference_timesteps'])))
+        model = voxcpm_onnx._load()
+        with voxcpm_onnx._INFERENCE_LOCK:
+            waveform = model.synthesize_waveform(
+                cleaned,
+                reference_wav_path=str(reference),
+                steps=steps,
+                cfg_value=cfg,
+                seed=None,
+            )
+        array = np.asarray(waveform, dtype=np.float32).squeeze()
+        if array.size == 0:
+            raise RuntimeError('VoxCPM2 ONNX produced empty audio for a line.')
+        peak = float(np.max(np.abs(array)))
+        if peak > 1.0:
+            array = array / peak
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out_path), array, voxcpm_onnx.OUTPUT_SAMPLE_RATE, subtype='PCM_16')
+        voxcpm_local._apply_speed_atempo(out_path, speed, max_atempo=voxcpm_onnx.MAX_ATEMPO)
+        return out_path
 
     if not voxcpm_local.is_installed():
         raise RuntimeError('VoxCPM2 is not installed. Download it from AI Models first.')
