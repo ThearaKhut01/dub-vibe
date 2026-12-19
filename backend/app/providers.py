@@ -3740,9 +3740,11 @@ class EdgeTTSProvider(TextToSpeechProvider):
         output.parent.mkdir(parents=True, exist_ok=True)
         last_error: Exception | None = None
         for attempt in range(3):
+            use_rate = '+0%' if (attempt == 2 and last_error is not None and _edge_refused_audio(last_error)) else rate
+            use_pitch = '+0Hz' if (attempt == 2 and last_error is not None and _edge_refused_audio(last_error)) else pitch
             try:
                 await self._request(
-                    text, selected_voice, output, rate=rate, pitch=pitch,
+                    text, selected_voice, output, rate=use_rate, pitch=use_pitch,
                     max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
                 )
                 break
@@ -3753,7 +3755,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
             except Exception as error:  # noqa: BLE001 - retried, then reported below
                 last_error = error
                 if attempt < 2:
-                    await asyncio.sleep(1.0 * (attempt + 1))
+                    await asyncio.sleep(1.5 * (attempt + 1))
         else:
             tried = [selected_voice]
             # "No audio was received" can hit one voice while its sibling still
@@ -3769,7 +3771,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
                     tried.append(alternate)
                     try:
                         await self._request(
-                            text, alternate, output, rate=rate, pitch=pitch,
+                            text, alternate, output, rate='+0%', pitch='+0Hz',
                             max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
                         )
                         selected_voice = alternate

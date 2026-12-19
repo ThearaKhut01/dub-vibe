@@ -160,13 +160,13 @@ def _default_voice(provider: str, requested: str | None) -> str:
 
 
 def candidate_providers(pref: str, lang_code: str, profile: dict | None) -> list[str]:
-    """Ordered provider candidates honoring character override + capability."""
+    """Ordered provider candidates honoring explicit preference, character override, and capability."""
+    if pref in QUALITY_ORDER and pref != 'auto':
+        return [pref] if language_supported(pref, lang_code) else ['edge']
     override = (profile or {}).get('provider')
     head: list[str] = []
     if override and override in QUALITY_ORDER:
         head.append(override)
-    elif pref in QUALITY_ORDER and pref != 'auto':
-        head.append(pref)
     ordered = head + [p for p in QUALITY_ORDER if p not in head]
     # Providers that cannot speak the target language are skipped entirely.
     return [provider for provider in ordered if language_supported(provider, lang_code)] or ['edge']
@@ -514,8 +514,10 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
             unavailable.append(provider)
             _unavailable_until[(provider, lang_code)] = time.monotonic() + _UNAVAILABLE_SECONDS
             continue
-        except Exception as error:  # noqa: BLE001 - try the next provider
+        except Exception as error:  # noqa: BLE001 - try the next provider only when fallback is allowed
             attempts.append(f'{provider}: {error}')
+            if not allow_fallback:
+                raise
             continue
 
         # A provider can "succeed" yet produce no audible audio — a header-only
@@ -603,7 +605,7 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
 
     async def one_by_one(candidates: list[str]) -> list[dict]:
         if candidates[:1] == ['edge'] and len(lines) > 1:
-            gate = asyncio.Semaphore(4)
+            gate = asyncio.Semaphore(2)
 
             async def _one(line: str, out_path: str, analysis: dict) -> dict:
                 async with gate:

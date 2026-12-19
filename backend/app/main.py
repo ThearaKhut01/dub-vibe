@@ -4450,6 +4450,11 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
 
     audio_dir = DATA_ROOT / payload.project_id / 'dub'
     audio_dir.mkdir(parents=True, exist_ok=True)
+    # Purge leftover VoxCPM .wav clips when running an explicit non-VoxCPM engine (e.g. Edge TTS)
+    # so old clone/offline WAVs cannot linger on disk across engine switches.
+    if payload.tts_provider in ('edge', 'gemini', 'openai') and not payload.allow_tts_fallback:
+        for stale_wav in audio_dir.glob('*.wav'):
+            stale_wav.unlink(missing_ok=True)
     total_segments = len(segments)
     characters = project.get('characters') or {}
     lang_code = _resolve_lang_code(payload.target_language)
@@ -4600,8 +4605,19 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                 voice_matches = stored_voice.startswith(voxcpm_local.ENGINE_ID)
             elif payload.tts_provider == 'voxcpm_onnx':
                 voice_matches = stored_voice.startswith(voxcpm_onnx.ENGINE_ID)
+            elif payload.tts_provider in ('voxcpm_clone', 'voxcpm_onnx_clone'):
+                voice_matches = stored_voice == expected_voice
+            elif payload.tts_provider in ('edge', 'gemini', 'openai'):
+                voice_matches = (
+                    stored_voice == f'{payload.tts_provider}:{expected_voice}'
+                    or (':' not in stored_voice and stored_voice == expected_voice)
+                )
             else:
-                voice_matches = stored_voice == expected_voice or stored_voice.endswith(f":{expected_voice}")
+                is_voxcpm_stored = stored_voice.lower().startswith('voxcpm')
+                voice_matches = (
+                    not is_voxcpm_stored
+                    and (stored_voice == expected_voice or stored_voice.endswith(f':{expected_voice}'))
+                )
             if (previous and Path(str(previous.get('path') or '')).is_file() and voice_matches
                     and ending_is_intact(previous)):
                 reusable.append({
@@ -4751,8 +4767,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     _gate_active = 0
     _fast_edge_run = use_smart_edge and edge_fast_enabled() and not _using_mock_edge_tts()
     if _fast_edge_run:
-        _gate_limit = 8 if _proxy_count == 1 else min(8 * _proxy_count, 32)
-        _gate_max = 14 if _proxy_count == 1 else min(14 * _proxy_count, 48)
+        _gate_limit = 4 if _proxy_count == 1 else min(8 * _proxy_count, 32)
+        _gate_max = 6 if _proxy_count == 1 else min(14 * _proxy_count, 48)
     else:
         _gate_limit = (2 if _proxy_count == 1 else min(4 * _proxy_count, 32)) if use_smart_edge else TTS_CONCURRENCY
         _gate_max = (3 if _proxy_count == 1 else min(6 * _proxy_count, 48)) if use_smart_edge else TTS_CONCURRENCY
@@ -5419,6 +5435,12 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
     stems = project.get('stems') or {}
     separated = any(Path(str(path)).is_file() for path in stems.values())
     audio_segments = project.get('audio_segments', [])
+    if payload.tts_provider in ('edge', 'gemini', 'openai') and not payload.allow_tts_fallback:
+        audio_segments = [
+            item for item in audio_segments
+            if str(item.get('voice') or '').startswith(f'{payload.tts_provider}:')
+            or (':' not in str(item.get('voice') or '') and not str(item.get('voice') or '').lower().startswith('voxcpm'))
+        ]
     if audio_segments:
         await emit_progress(payload.project_id, 'Exporting', 88, 'Fitting each dubbed line into the movie...')
         audio_segments = await run_in_threadpool(

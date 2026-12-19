@@ -160,6 +160,7 @@ interface StudioState {
     preserveOriginalAudio: boolean;
     originalAudioVolume: number;
     dubVoiceVolume?: number;
+    ttsProvider?: string;
     exportMode: 'single' | 'parts' | 'both';
     exportFolder: string | null;
     deliverToFolder: boolean;
@@ -1817,6 +1818,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         preserve_original_audio: options.preserveOriginalAudio,
         original_audio_volume: options.originalAudioVolume,
         dub_voice_volume: options.dubVoiceVolume ?? 1.0,
+        tts_provider: options.ttsProvider ?? 'auto',
         export_mode: options.exportMode,
         export_folder: options.exportFolder,
         output_name: options.outputName ?? null,
