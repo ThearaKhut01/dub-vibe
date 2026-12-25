@@ -182,6 +182,7 @@ function App() {
     cutRange,
     clearProject,
     models,
+    sensevoiceModel,
     hardware,
     refreshModels,
     downloadModel,
@@ -189,6 +190,9 @@ function App() {
     loadModel,
     unloadModel,
     selectModel,
+    setSttEngine,
+    downloadSenseVoice,
+    deleteSenseVoice,
     setDevice,
     cancelTranscription,
     cancelDubbing,
@@ -283,6 +287,10 @@ function App() {
   const [nllbConfirm, setNllbConfirm] = useState(false);
   const [voxcpmConfirm, setVoxcpmConfirm] = useState(false);
   const [genderConfirm, setGenderConfirm] = useState(false);
+  const [sttProvider, setSttProvider] = useState<'faster-whisper' | 'sensevoice'>(() => {
+    const saved = localStorage.getItem('dubvibe-stt-provider');
+    return saved === 'sensevoice' ? 'sensevoice' : 'faster-whisper';
+  });
   const [transcribeLanguage, setTranscribeLanguage] = useState(() => localStorage.getItem('dubvibe-transcribe-language') ?? '');
   const [beamSize, setBeamSize] = useState(() => Number(localStorage.getItem('dubvibe-beam-size') ?? 5));
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
@@ -1280,6 +1288,7 @@ function App() {
     const voiceOptions = {
       targetLanguage,
       voice: selectedVoice,
+      sttProvider,
       transcribeLanguage: transcribeLanguage || undefined,
       beamSize,
       translationProvider,
@@ -1606,6 +1615,7 @@ function App() {
       const result = await runWorkflowStep(workflow, undefined, {
         targetLanguage,
         voice: selectedVoice,
+        sttProvider,
         transcribeLanguage: transcribeLanguage || undefined,
         beamSize,
         translationProvider,
@@ -2036,7 +2046,7 @@ function App() {
         await runSeparate();
         setStemVersion((value) => value + 1);
       }
-      const voiceOptions = { targetLanguage, voice: selectedVoice, transcribeLanguage: transcribeLanguage || undefined, beamSize, translationProvider, retranslate: retranslateAll, ttsProvider, ttsModel: ttsModel || undefined, emotion: voiceEmotion, intensity: voiceIntensity, speed: voiceSpeed, acting: actingEnabled, openaiActing, openaiReview };
+      const voiceOptions = { targetLanguage, voice: selectedVoice, sttProvider, transcribeLanguage: transcribeLanguage || undefined, beamSize, translationProvider, retranslate: retranslateAll, ttsProvider, ttsModel: ttsModel || undefined, emotion: voiceEmotion, intensity: voiceIntensity, speed: voiceSpeed, acting: actingEnabled, openaiActing, openaiReview };
       const transcribed = await runWorkflowStep('transcribe', undefined, voiceOptions);
       if (transcribed.cancelled) {
         setNotice(`Transcription cancelled — ${transcribed.kept} segment(s) kept.`);
@@ -3460,6 +3470,29 @@ function App() {
                 )}
               </div>
               <div>
+                <label className="mb-1 block text-xs uppercase tracking-[0.18em] text-slate-500">Speech-to-Text engine</label>
+                <select
+                  value={sttProvider}
+                  onChange={(event) => {
+                    const next = event.target.value === 'sensevoice' ? 'sensevoice' : 'faster-whisper';
+                    setSttProvider(next);
+                    localStorage.setItem('dubvibe-stt-provider', next);
+                    void setSttEngine(next).catch(() => undefined);
+                  }}
+                  className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 text-sm text-slate-200"
+                >
+                  <option value="faster-whisper">Faster-Whisper (local · all languages)</option>
+                  <option value="sensevoice">
+                    SenseVoiceSmall (Fast ONNX CPU · CN/EN/JA/KO){sensevoiceModel?.installed ? '' : ' — auto-downloads ~230 MB'}
+                  </option>
+                </select>
+                <p className="mt-1 text-[10px] leading-4 text-slate-500">
+                  {sttProvider === 'sensevoice'
+                    ? 'SenseVoiceSmall ONNX runs ~5× faster on CPU and excels at Chinese, English, Japanese, and Korean dialogue.'
+                    : 'Faster-Whisper supports all languages with word-level timestamps.'}
+                </p>
+              </div>
+              <div>
                 <label className="mb-1 block text-xs uppercase tracking-[0.18em] text-slate-500">Translation engine</label>
                 <select
                   value={translationProvider}
@@ -4685,6 +4718,65 @@ function App() {
               )}
 
               <VoxCpmGpuRuntimeCard onNotice={setNotice} />
+
+              {sensevoiceModel && (
+                <div className={`mt-3 rounded-xl border p-4 ${sensevoiceModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                  <div className="flex items-start gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                        <p className="text-sm font-medium text-slate-200">{sensevoiceModel.name}</p>
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${sensevoiceModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                            : !sensevoiceModel.installed && sensevoiceModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                              : sensevoiceModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                : sensevoiceModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                  : 'bg-slate-700/80 text-slate-400'
+                          }`}>
+                          {sensevoiceModel.status === 'downloading' ? `Downloading ${clampProgress(sensevoiceModel.progress)}%`
+                            : sensevoiceModel.installed ? '✓ Installed'
+                              : sensevoiceModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(sensevoiceModel.progress)}%`
+                                : sensevoiceModel.status === 'error' ? 'Error' : 'Not installed'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-400">
+                        {sensevoiceModel.installed
+                          ? `${sensevoiceModel.size_mb?.toFixed(0)} MB · fast CPU Speech-to-Text (~5× faster than Whisper small on Chinese/English/Asian audio).`
+                          : `~${sensevoiceModel.total_mb} MB download · int8 ONNX + Silero VAD, runs fast on CPU without NVIDIA GPU.`}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {(sensevoiceModel.status === 'not_installed' || sensevoiceModel.status === 'error') && (
+                        <button
+                          onClick={() => void runModelAction('dl-sensevoice', downloadSenseVoice)}
+                          disabled={modelBusy !== null}
+                          className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-medium text-slate-950 hover:bg-sky-400 transition disabled:opacity-40"
+                        >
+                          {sensevoiceModel.downloaded_mb >= 1 ? 'Resume' : sensevoiceModel.status === 'error' ? 'Retry' : 'Download'}
+                        </button>
+                      )}
+                      {(sensevoiceModel.installed || sensevoiceModel.downloaded_mb >= 1) && sensevoiceModel.status !== 'downloading' && (
+                        <button
+                          onClick={() => void runModelAction('del-sensevoice', deleteSenseVoice)}
+                          disabled={modelBusy !== null}
+                          className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {(sensevoiceModel.status === 'downloading' || (!sensevoiceModel.installed && sensevoiceModel.downloaded_mb >= 1)) && (
+                    <div className="mt-3">
+                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                        <div className={`h-full rounded-full transition-all ${sensevoiceModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(sensevoiceModel.progress)}%` }} />
+                      </div>
+                      <p className="mt-1 text-[10px] text-slate-500">{sensevoiceModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(sensevoiceModel.total_mb)} MB{sensevoiceModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                    </div>
+                  )}
+                  {sensevoiceModel.status === 'error' && sensevoiceModel.error && (
+                    <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{sensevoiceModel.error}</p>
+                  )}
+                </div>
+              )}
 
               {qwenModel && (
                 <div className={`mt-3 rounded-xl border p-4 ${qwenModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>

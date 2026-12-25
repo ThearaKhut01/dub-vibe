@@ -64,7 +64,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from urllib.parse import quote
 
 from backend.app.chunking import SmartChunkEngine, format_timestamp, merge_split_sentences, split_subtitle_cues
-from backend.app import acting, api_events, api_keys, chrome_profiles, cuda_pack, export_design, gemini_web, model_manager, online_providers, speaker_diarization, translation_memory, tts_service, voxcpm_local, voxcpm_onnx
+from backend.app import acting, api_events, api_keys, chrome_profiles, cuda_pack, export_design, gemini_web, model_manager, online_providers, sensevoice_local, speaker_diarization, translation_memory, tts_service, voxcpm_local, voxcpm_onnx
 from backend.app import segment_tts
 from backend.app import ocr_subs
 from backend.app.models import ProjectRequest, ProjectSummary, ProviderSettings, ProcessingRequest, SegmentSplit, SegmentUpdate, WorkflowProgress
@@ -461,6 +461,11 @@ async def list_all_models() -> dict[str, Any]:
                 'models': model_manager.whisper_models_status(),
             },
             {
+                'id': 'sensevoice',
+                'name': 'SenseVoiceSmall (fast CPU transcription)',
+                'models': [model_manager.sensevoice_status()],
+            },
+            {
                 'id': 'qwen',
                 'name': 'Qwen3 4B (local translation)',
                 'models': [model_manager.qwen_status()],
@@ -540,9 +545,36 @@ async def unload_whisper_model(model_id: str) -> dict[str, str]:
 
 @app.post('/api/models/settings')
 async def save_model_settings(payload: dict[str, Any]) -> dict[str, Any]:
-    allowed = {key: payload[key] for key in ('selected_whisper_model', 'device', 'compute', 'gemini_translation_model') if key in payload}
+    allowed = {
+        key: payload[key]
+        for key in ('selected_whisper_model', 'stt_engine', 'device', 'compute', 'gemini_translation_model')
+        if key in payload
+    }
     settings = model_manager.save_settings(allowed)
     return {'status': 'ok', 'settings': settings}
+
+
+@app.get('/api/models/sensevoice')
+async def sensevoice_model_status() -> dict[str, Any]:
+    return model_manager.sensevoice_status()
+
+
+@app.post('/api/models/sensevoice/download')
+async def download_sensevoice_model() -> dict[str, Any]:
+    try:
+        job = model_manager.start_download_sensevoice()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'model': model_manager.SENSEVOICE_JOB_ID, 'job': job}
+
+
+@app.delete('/api/models/sensevoice')
+async def delete_sensevoice_model() -> dict[str, str]:
+    try:
+        model_manager.delete_sensevoice()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'deleted': model_manager.SENSEVOICE_JOB_ID}
 
 
 @app.post('/api/models/demucs/download')
@@ -3744,23 +3776,34 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
     _transcribe_cancelled.discard(payload.project_id)
     should_cancel = lambda: payload.project_id in _transcribe_cancelled  # noqa: E731
 
-    model_id = model_manager.selected_model_id()
+    requested_stt = str(payload.stt_provider or 'auto').strip().lower()
+    use_sensevoice = (
+        requested_stt == 'sensevoice'
+        or (requested_stt == 'auto' and model_manager.selected_stt_engine() == 'sensevoice')
+    )
+    stt_provider_label = 'SenseVoiceSmall' if use_sensevoice else 'Faster-Whisper'
+    model_id = sensevoice_local.SENSEVOICE_MODEL_ID if use_sensevoice else model_manager.selected_model_id()
     await emit_progress(payload.project_id, 'Transcribing', 8,
-                        f'Preparing transcription model: {model_id} (downloaded on first use)...')
+                        f'Preparing {stt_provider_label} model: {model_id} (downloaded on first use)...')
     update_project(payload.project_id, status='Processing', progress=8)
 
-    stt = FasterWhisperProvider()
+    stt = sensevoice_local.SenseVoiceProvider() if use_sensevoice else FasterWhisperProvider()
     loop = asyncio.get_running_loop()
 
     try:
+        prepare_fn = (
+            model_manager.ensure_sensevoice_ready
+            if use_sensevoice
+            else model_manager.ensure_selected_ready
+        )
         model_id, device_label = await run_in_threadpool(
-            model_manager.ensure_selected_ready,
+            prepare_fn,
             lambda percent: asyncio.run_coroutine_threadsafe(
                 emit_progress(
                     payload.project_id,
                     'Transcribing',
                     8 + int(8 * percent / 100),
-                    f'Downloading transcription model {model_id}: {percent}%...',
+                    f'Downloading {stt_provider_label} model {model_id}: {percent}%...',
                 ),
                 loop,
             ),
@@ -3892,7 +3935,7 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
                 (item.get('language') for item in chunk_results if item.get('language')), None
             )
             result = {
-                'provider': 'Faster-Whisper',
+                'provider': stt_provider_label,
                 'model': model_id,
                 'language': detected or 'en',
                 'segments': merged_segments,

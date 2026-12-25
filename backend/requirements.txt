@@ -14,6 +14,8 @@ faster-whisper==1.2.1
 # at runtime (both also arrive indirectly via faster-whisper/transformers).
 onnxruntime>=1.20,<2
 tokenizers>=0.20,<1
+# Fast CPU Speech-to-Text (SenseVoiceSmall int8 ONNX + Silero VAD).
+sherpa-onnx>=2.0,<3
 # faster-whisper 1.2.1 calls av.open(..., metadata_errors="ignore"); PyAV 19 dropped that
 # argument, so keep the last compatible major (av 18.1.1) to avoid transcription failures.
 av<19

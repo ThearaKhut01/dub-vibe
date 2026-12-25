@@ -84,6 +84,7 @@ class ProcessingRequest(BaseModel):
     # via the directory picker), so the backend skips its own folder copy.
     deliver_to_folder: bool = True
     # Transcription quality options (movie dialogue).
+    stt_provider: str = 'auto'           # auto | faster-whisper | sensevoice
     language: str | None = None          # None = auto-detect; else ISO code
     beam_size: int = Field(default=5, ge=1, le=10)
     word_timestamps: bool = True

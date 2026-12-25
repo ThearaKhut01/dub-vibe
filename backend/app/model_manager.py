@@ -46,6 +46,7 @@ _LOADED: dict | None = None        # {'id': model_id, 'model': WhisperModel}
 
 _DEFAULT_SETTINGS = {
     'selected_whisper_model': os.environ.get('DUBVIBE_WHISPER_MODEL', 'base'),
+    'stt_engine': os.environ.get('DUBVIBE_STT_ENGINE', 'faster-whisper'),  # faster-whisper | sensevoice
     'device': 'auto',     # auto | cpu | cuda
     'compute': 'auto',    # auto | int8 | float16 | float32
     # Text model used for translation (and the batch prompt). Editable in
@@ -76,6 +77,8 @@ def load_settings() -> dict:
                 pass
             if settings.get('selected_whisper_model') not in WHISPER_CATALOG:
                 settings['selected_whisper_model'] = 'base'
+            if settings.get('stt_engine') not in ('faster-whisper', 'sensevoice'):
+                settings['stt_engine'] = 'faster-whisper'
             _SETTINGS_CACHE = settings
         return dict(_SETTINGS_CACHE)
 
@@ -84,7 +87,7 @@ def save_settings(update: dict) -> dict:
     global _SETTINGS_CACHE
     with _STATE_LOCK:
         settings = load_settings()
-        for key in ('selected_whisper_model', 'device', 'compute', 'gemini_translation_model'):
+        for key in ('selected_whisper_model', 'stt_engine', 'device', 'compute', 'gemini_translation_model'):
             if key in update and update[key]:
                 settings[key] = update[key]
         if 'custom_api' in update:
@@ -98,6 +101,8 @@ def save_settings(update: dict) -> dict:
                 settings.pop('custom_api', None)
         if settings.get('selected_whisper_model') not in WHISPER_CATALOG:
             settings['selected_whisper_model'] = 'base'
+        if settings.get('stt_engine') not in ('faster-whisper', 'sensevoice'):
+            settings['stt_engine'] = 'faster-whisper'
         try:
             path = _settings_path()
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -110,6 +115,10 @@ def save_settings(update: dict) -> dict:
 
 def selected_model_id() -> str:
     return load_settings()['selected_whisper_model']
+
+
+def selected_stt_engine() -> str:
+    return load_settings().get('stt_engine', 'faster-whisper')
 
 
 # ---------------------------------------------------------------------------
@@ -757,6 +766,108 @@ def delete_nllb() -> None:
         nllb_local.unload()
         _DOWNLOADS.pop(NLLB_JOB_ID, None)
     shutil.rmtree(nllb_local.nllb_model_dir(), ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# SenseVoiceSmall ONNX (fast CPU Speech-to-Text for Chinese/English/Asian audio)
+# ---------------------------------------------------------------------------
+
+SENSEVOICE_JOB_ID = 'sensevoice-small-onnx'
+
+
+def sensevoice_status() -> dict:
+    from . import sensevoice_local
+
+    job = _DOWNLOADS.get(SENSEVOICE_JOB_ID)
+    installed = sensevoice_local.is_installed()
+    if job and job.get('status') == 'downloading':
+        status = 'downloading'
+    elif job and job.get('status') == 'error':
+        status = 'error'
+    elif installed:
+        status = 'installed'
+    else:
+        status = 'not_installed'
+    sv_dir = sensevoice_local.sensevoice_dir()
+    progress, downloaded_mb, err_msg = _partial_state(
+        sv_dir, installed, sensevoice_local.SENSEVOICE_SIZE_MB, job,
+    )
+    runtime_ok = sensevoice_local.runtime_available()
+    return {
+        'id': SENSEVOICE_JOB_ID,
+        'name': 'SenseVoiceSmall (Fast ONNX CPU · CN/EN/JA/KO)',
+        'repo': sensevoice_local.SENSEVOICE_REPO_ID,
+        'installed': installed,
+        'loaded': False,
+        'selected': selected_stt_engine() == 'sensevoice',
+        'status': status,
+        'progress': progress,
+        'downloaded_mb': downloaded_mb,
+        'total_mb': sensevoice_local.SENSEVOICE_SIZE_MB,
+        'size_mb': sensevoice_local.installed_size_mb(),
+        'path': str(sv_dir) if installed else None,
+        'runtime_available': runtime_ok,
+        'runtime_problem': None if runtime_ok else 'sherpa-onnx is not installed in .venv',
+        'backend': 'cpu',
+        'backend_label': 'ONNX Runtime (CPU int8)',
+        'error': err_msg,
+    }
+
+
+def start_download_sensevoice() -> dict:
+    from . import sensevoice_local
+
+    sv_dir = sensevoice_local.sensevoice_dir()
+    with _STATE_LOCK:
+        job = _DOWNLOADS.get(SENSEVOICE_JOB_ID)
+        if job and job.get('status') == 'downloading':
+            return job
+        if sensevoice_local.is_installed():
+            return {'status': 'installed', 'progress': 100}
+        job = _init_resumable_job(sv_dir, sensevoice_local.SENSEVOICE_SIZE_MB)
+        _DOWNLOADS[SENSEVOICE_JOB_ID] = job
+
+    def worker() -> None:
+        try:
+            def job_progress(percent: int) -> None:
+                job.update(
+                    progress=percent,
+                    downloaded=sensevoice_local.SENSEVOICE_SIZE_MB * percent / 100,
+                )
+
+            sensevoice_local.download_with_progress(job_progress)
+            job.update(status='installed', progress=100)
+        except Exception as error:  # noqa: BLE001
+            _fail_job(job, sv_dir, sensevoice_local.SENSEVOICE_SIZE_MB, error)
+
+    threading.Thread(target=worker, name='download-sensevoice', daemon=True).start()
+    return job
+
+
+def delete_sensevoice() -> None:
+    from . import sensevoice_local
+
+    with _STATE_LOCK:
+        job = _DOWNLOADS.get(SENSEVOICE_JOB_ID)
+        if job and job.get('status') == 'downloading':
+            raise ValueError('Cannot delete a model while it is downloading.')
+        sensevoice_local.unload()
+        _DOWNLOADS.pop(SENSEVOICE_JOB_ID, None)
+    shutil.rmtree(sensevoice_local.sensevoice_dir(), ignore_errors=True)
+
+
+def ensure_sensevoice_ready(progress_cb=None) -> tuple[str, str]:
+    """Blocking: make sure SenseVoiceSmall ONNX + Silero VAD are downloaded."""
+    from . import sensevoice_local
+
+    if not sensevoice_local.runtime_available():
+        raise RuntimeError(
+            'SenseVoiceSmall requires sherpa-onnx. Install it with: '
+            '.venv\\Scripts\\python.exe -m pip install sherpa-onnx'
+        )
+    if not sensevoice_local.is_installed():
+        sensevoice_local.download_with_progress(progress_cb)
+    return sensevoice_local.SENSEVOICE_MODEL_ID, 'cpu/int8-onnx'
 
 
 # ---------------------------------------------------------------------------

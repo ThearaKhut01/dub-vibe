@@ -48,6 +48,7 @@ interface StudioState {
   separated: boolean;
   processingLog: LogEntry[];
   models: WhisperModelInfo[];
+  sensevoiceModel: WhisperModelInfo | null;
   hardware: HardwareInfo | null;
   modelStorage: ModelStorageInfo | null;
   qwenModel: WhisperModelInfo | null;
@@ -99,6 +100,9 @@ interface StudioState {
   loadModel: (modelId: string) => Promise<void>;
   unloadModel: (modelId: string) => Promise<void>;
   selectModel: (modelId: string) => Promise<void>;
+  setSttEngine: (engine: 'faster-whisper' | 'sensevoice') => Promise<void>;
+  downloadSenseVoice: () => Promise<void>;
+  deleteSenseVoice: () => Promise<void>;
   setDevice: (device: 'auto' | 'cuda' | 'cpu') => Promise<void>;
   cancelTranscription: () => Promise<void>;
   cancelDubbing: () => Promise<void>;
@@ -151,7 +155,7 @@ interface StudioState {
   pickLocalVideos: (multiple?: boolean) => Promise<{ cancelled: boolean; files: LocalPickedVideo[] }>;
   pickLocalFolder: () => Promise<{ cancelled: boolean; folder_name: string | null; folder_path: string | null; files: LocalPickedVideo[] }>;
   runChunk: (chunkSeconds: number | null) => Promise<{ message?: string } | undefined>;
-  runWorkflowStep: (workflow: 'transcribe' | 'translate' | 'tts', projectId?: string, options?: { targetLanguage?: string; voice?: string; transcribeLanguage?: string; beamSize?: number; ttsProvider?: string; ttsModel?: string; emotion?: string; intensity?: number; speed?: number; acting?: boolean; openaiActing?: boolean; openaiReview?: boolean; translationProvider?: string; retranslate?: boolean }) => Promise<{ cancelled: boolean; kept: number }>;
+  runWorkflowStep: (workflow: 'transcribe' | 'translate' | 'tts', projectId?: string, options?: { targetLanguage?: string; voice?: string; sttProvider?: string; transcribeLanguage?: string; beamSize?: number; ttsProvider?: string; ttsModel?: string; emotion?: string; intensity?: number; speed?: number; acting?: boolean; openaiActing?: boolean; openaiReview?: boolean; translationProvider?: string; retranslate?: boolean }) => Promise<{ cancelled: boolean; kept: number }>;
   runExport: (options: {
     projectId?: string;
     outputName?: string | null;
@@ -463,6 +467,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   models: [],
   hardware: null,
   modelStorage: null,
+  sensevoiceModel: null,
   qwenModel: null,
   nllbModel: null,
   activeTranslateEngine: null,
@@ -520,8 +525,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   refreshModels: async () => {
     try {
-      const [models, hardware, storage, qwen, demucs, nllb, voxcpm, voxcpmOnnx, gender, cudaPack] = await Promise.all([
+      const [models, sensevoice, hardware, storage, qwen, demucs, nllb, voxcpm, voxcpmOnnx, gender, cudaPack] = await Promise.all([
         readJson<WhisperModelInfo[]>('/api/models/faster-whisper'),
+        readJson<WhisperModelInfo>('/api/models/sensevoice').catch(() => null),
         readJson<HardwareInfo>('/api/system/hardware'),
         readJson<ModelStorageInfo>('/api/models/storage').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/qwen').catch(() => null),
@@ -532,7 +538,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         readJson<WhisperModelInfo>('/api/models/gender').catch(() => null),
         readJson<CudaPackInfo>('/api/models/cuda-pack').catch(() => null),
       ]);
-      set({ models, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, nllbModel: nllb, cudaPack });
+      set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, nllbModel: nllb, cudaPack });
     } catch {
       // Backend offline; keep the last known state.
     }
@@ -583,6 +589,34 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       throw new Error(`Unable to select the model (HTTP ${response.status})`);
     }
     get().appendLog(`Transcription model selected: ${modelId}`, 'success');
+    await get().refreshModels();
+  },
+  setSttEngine: async (engine) => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stt_engine: engine }),
+    });
+    if (!response.ok) {
+      throw new Error(`Unable to set STT engine (HTTP ${response.status})`);
+    }
+    get().appendLog(`Transcription engine selected: ${engine === 'sensevoice' ? 'SenseVoiceSmall (ONNX)' : 'Faster-Whisper'}`, 'success');
+    await get().refreshModels();
+  },
+  downloadSenseVoice: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/sensevoice/download`, { method: 'POST' });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to start the SenseVoiceSmall download (HTTP ${response.status})`);
+    }
+    void get().refreshModels();
+  },
+  deleteSenseVoice: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/sensevoice`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to delete SenseVoiceSmall (HTTP ${response.status})`);
+    }
     await get().refreshModels();
   },
   setDevice: async (device) => {
@@ -1660,6 +1694,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           workflow,
           target_language: options?.targetLanguage,
           voice: options?.voice,
+          stt_provider: options?.sttProvider ?? 'auto',
           language: options?.transcribeLanguage || null,
           beam_size: options?.beamSize ?? 5,
           tts_provider: options?.ttsProvider ?? 'auto',
