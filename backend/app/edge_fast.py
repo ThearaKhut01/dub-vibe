@@ -56,7 +56,8 @@ _EDGE_WSS_DEFAULT_HEADERS = {
     'Accept-Encoding': 'gzip, deflate, br, zstd',
     'Accept-Language': 'en-US,en;q=0.9',
 }
-_XML_CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+_XML_CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+_XML_ENTITIES = {'"': '&quot;', "'": '&apos;'}
 _SHORT_VOICE_RE = re.compile(r'^([a-z]{2,3})-([A-Z]{2,4})-(.+)$')
 
 
@@ -282,9 +283,20 @@ def _is_khmer_voice(voice: str) -> bool:
     return raw.startswith('km-kh-') or '(km-kh,' in raw
 
 
+def escape_xml_for_ssml(text: str) -> str:
+    """Strip invalid XML 1.0 control chars and escape &, <, >, ", '."""
+    cleaned = _XML_CONTROL_RE.sub('', str(text or ''))
+    return _saxutils.escape(cleaned, _XML_ENTITIES)
+
+
+def speed_to_ssml_rate(speed: float, *, min_pct: int = -50, max_pct: int = 100) -> str:
+    """Convert speed multiplier to SSML rate string: rate = (speed - 1) * 100 (1.1 -> +10%)."""
+    pct = max(int(min_pct), min(int(max_pct), round((float(speed) - 1.0) * 100)))
+    return f'{pct:+d}%'
+
+
 def _build_ssml(text: str, voice: str, *, rate: str, pitch: str, volume: str = '+0%') -> str:
-    cleaned = _XML_CONTROL_RE.sub(' ', text)
-    escaped = _saxutils.escape(cleaned)
+    escaped = escape_xml_for_ssml(text)
     full_voice = _format_voice(voice)
     if _is_khmer_voice(full_voice):
         # Default prosody prevents 0-byte Edge TTS responses on Khmer neural voices.

@@ -4844,8 +4844,13 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     _gate_active = 0
     _fast_edge_run = use_smart_edge and edge_fast_enabled() and not _using_mock_edge_tts()
     if _fast_edge_run:
-        _gate_limit = 4 if _proxy_count == 1 else min(8 * _proxy_count, 32)
-        _gate_max = 6 if _proxy_count == 1 else min(14 * _proxy_count, 48)
+        if _proxy_count == 1 and lang_code == 'km':
+            # Cap single-IP Khmer Edge concurrency at 3 to prevent Microsoft 1006 bursts.
+            _gate_limit = 3
+            _gate_max = 3
+        else:
+            _gate_limit = 4 if _proxy_count == 1 else min(8 * _proxy_count, 32)
+            _gate_max = 6 if _proxy_count == 1 else min(14 * _proxy_count, 48)
     else:
         _gate_limit = (2 if _proxy_count == 1 else min(4 * _proxy_count, 32)) if use_smart_edge else TTS_CONCURRENCY
         _gate_max = (3 if _proxy_count == 1 else min(6 * _proxy_count, 48)) if use_smart_edge else TTS_CONCURRENCY
@@ -4956,7 +4961,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         indexes, char_name = job['indexes'], job['character']
         job_lock: StrictVoiceLock = job['voice_lock']
         job_run_dir.mkdir(parents=True, exist_ok=True)
-        outputs = [job_run_dir / f'{index + 1:04d}_{segment_locks[index].role}.mp3' for index in indexes]
+        outputs = [job_run_dir / f'seg_{index + 1:04d}_{segment_locks[index].role}.mp3' for index in indexes]
         entries: list[dict[str, Any]] = []
         lengths: list[float | None] = []
         from_cache = 0

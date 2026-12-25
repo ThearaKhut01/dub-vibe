@@ -1,0 +1,656 @@
+"""Direct Edge TTS WebSocket Dual-Voice Dubbing Engine.
+
+Implements:
+  1. DirectEdgeWSClient (asyncio + aiohttp + edge-tts Sec-MS-GEC):
+     - Sends Path:speech.config (audio-24khz-48kbitrate-mono-mp3) + Path:ssml
+     - Collects binary Path:audio frames until Path:turn.end
+     - Raises EdgeDirectWSError when Path:turn.end is missing or audio <= 100 B
+  2. Per-segment immutable StrictVoiceLock binding before synthesis:
+     - male   -> VoiceCatalog.KM_MALE   (km-KH-PisethNeural)
+     - female -> VoiceCatalog.KM_FEMALE (km-KH-SreymomNeural)
+     - Zero silent gender fallback (never swaps Male <-> Female on error)
+  3. DualVoiceBatchSynthesizer:
+     - Bounded concurrency via asyncio.Semaphore(3)
+     - Smart retry on Direct WS errors: up to 3 retries with 1s, 2s, 4s backoff
+       using the exact same StrictVoiceLock
+     - Isolated per-video directory with seg_0001_male.mp3, seg_0002_female.mp3...
+  4. merge_dual_voice_video:
+     - FFmpeg adelay + amix timeline alignment of all male & female clips
+     - Mixes dubbed dialogue with the original video's music/ambience track
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Sequence
+from xml.sax import saxutils as _saxutils
+
+import aiohttp
+
+from .providers import (
+    StrictVoiceLock,
+    VoiceCatalog,
+    _generate_sec_ms_gec,
+    is_khmer_edge_voice,
+    resolve_voice_lock,
+)
+
+logger = logging.getLogger(__name__)
+
+DIRECT_WS_OUTPUT_FORMAT = 'audio-24khz-48kbitrate-mono-mp3'
+DIRECT_WS_MIN_AUDIO_BYTES = 100
+DIRECT_WS_TIMEOUT = 20.0
+DEFAULT_SEMAPHORE_LIMIT = 3
+DEFAULT_RETRY_BACKOFFS: tuple[float, ...] = (1.0, 2.0, 4.0)
+
+_TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4'
+_EDGE_WSS_URL = (
+    'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
+    f'?TrustedClientToken={_TRUSTED_CLIENT_TOKEN}'
+)
+_EDGE_WSS_HEADERS = {
+    'Pragma': 'no-cache',
+    'Cache-Control': 'no-cache',
+    'Origin': 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
+    'User-Agent': (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0'
+    ),
+    'Accept-Encoding': 'gzip, deflate, br, zstd',
+    'Accept-Language': 'en-US,en;q=0.9',
+}
+_XML_CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+_XML_ENTITIES = {'"': '&quot;', "'": '&apos;'}
+_SHORT_VOICE_RE = re.compile(r'^([a-z]{2,3})-([A-Z]{2,4})-(.+)$')
+
+
+class EdgeDirectWSError(RuntimeError):
+    """Raised when the Direct WebSocket turn fails (missing turn.end, <=100 B, or WS drop)."""
+
+    def __init__(self, message: str, *, close_code: int | None = None, audio_bytes: int = 0) -> None:
+        super().__init__(message)
+        self.close_code = close_code
+        self.audio_bytes = audio_bytes
+
+
+@dataclass(frozen=True)
+class LockedSegment:
+    """Subtitle segment bound immutably to its StrictVoiceLock before synthesis."""
+
+    index: int
+    segment_id: str
+    start: float
+    end: float
+    text: str
+    voice_lock: StrictVoiceLock
+
+
+@dataclass(frozen=True)
+class SynthesizedClip:
+    """Verified 24kHz mono MP3 output for one LockedSegment."""
+
+    segment: LockedSegment
+    path: Path
+    size_bytes: int
+    attempts: int
+
+
+def _timestamp() -> str:
+    return time.strftime('%a, %d %b %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)', time.gmtime())
+
+
+def _format_microsoft_voice(voice_id: str) -> str:
+    raw = str(voice_id or '').strip()
+    if raw.startswith('Microsoft Server Speech'):
+        return raw
+    match = _SHORT_VOICE_RE.match(raw)
+    if match:
+        lang, region, name = match.groups()
+        if '-' in name:
+            subregion, short_name = name.rsplit('-', 1)
+            region = f'{region}-{subregion}'
+            name = short_name
+        return f'Microsoft Server Speech Text to Speech Voice ({lang}-{region}, {name})'
+    return raw
+
+
+def _parse_frame_headers(raw: str) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for line in raw.split('\r\n'):
+        if ':' in line:
+            key, value = line.split(':', 1)
+            headers[key.strip().lower()] = value.strip()
+    return headers
+
+
+def build_speech_config_frame(output_format: str = DIRECT_WS_OUTPUT_FORMAT) -> str:
+    return (
+        f'X-Timestamp:{_timestamp()}\r\n'
+        'Content-Type:application/json; charset=utf-8\r\n'
+        'Path:speech.config\r\n\r\n'
+        '{"context":{"synthesis":{"audio":{"metadataoptions":'
+        '{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},'
+        f'"outputFormat":"{output_format}"'
+        '}}}}'
+    )
+
+
+def escape_xml_for_ssml(text: str) -> str:
+    """Strip invalid XML 1.0 control chars and escape &, <, >, ", ' for SSML."""
+    cleaned = _XML_CONTROL_RE.sub('', str(text or ''))
+    return _saxutils.escape(cleaned, _XML_ENTITIES)
+
+
+def speed_to_ssml_rate(speed: float, *, min_pct: int = -50, max_pct: int = 100) -> str:
+    """Convert playback speed multiplier to SSML prosody rate: rate = (speed - 1) * 100.
+
+    Examples:
+      1.1  -> '+10%'
+      1.0  -> '+0%'
+      0.85 -> '-15%'
+    """
+    pct = round((float(speed) - 1.0) * 100)
+    pct = max(int(min_pct), min(int(max_pct), pct))
+    return f'{pct:+d}%'
+
+
+def build_ssml(
+    text: str,
+    voice: str | StrictVoiceLock,
+    *,
+    speed: float = 1.0,
+    rate: str | None = None,
+    pitch: str = '+0Hz',
+    volume: str = '+0%',
+    enforce_khmer_default_prosody: bool = False,
+) -> str:
+    """Build 3-layer Edge TTS SSML (<speak> -> <voice> -> <prosody>).
+
+    Computes ``rate = (speed - 1) * 100`` when ``rate`` is not explicitly given,
+    and sanitizes text with ``escape_xml_for_ssml``.
+    """
+    voice_id = voice.voice_id if isinstance(voice, StrictVoiceLock) else str(voice or '').strip()
+    full_voice = _format_microsoft_voice(voice_id)
+    effective_rate = rate if rate is not None else speed_to_ssml_rate(speed)
+    effective_pitch = pitch
+    effective_volume = volume
+    if enforce_khmer_default_prosody and is_khmer_edge_voice(voice_id):
+        # Edge Khmer voices drop with 0 bytes on non-default SSML rate/pitch.
+        effective_rate, effective_pitch, effective_volume = '+0%', '+0Hz', '+0%'
+    escaped = escape_xml_for_ssml(str(text or '').strip())
+    return (
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
+        f"<voice name='{full_voice}'>"
+        f"<prosody pitch='{effective_pitch}' rate='{effective_rate}' volume='{effective_volume}'>"
+        f'{escaped}'
+        '</prosody>'
+        '</voice>'
+        '</speak>'
+    )
+
+
+def build_ssml_frame(
+    text: str,
+    voice_lock: StrictVoiceLock,
+    *,
+    speed: float = 1.0,
+    rate: str | None = None,
+    pitch: str = '+0Hz',
+    volume: str = '+0%',
+) -> tuple[str, str]:
+    request_id = uuid.uuid4().hex
+    ssml = build_ssml(
+        text,
+        voice_lock,
+        speed=speed,
+        rate=rate,
+        pitch=pitch,
+        volume=volume,
+        enforce_khmer_default_prosody=True,
+    )
+    frame = (
+        f'X-RequestId:{request_id}\r\n'
+        'Content-Type:application/ssml+xml\r\n'
+        f'X-Timestamp:{_timestamp()}Z\r\n'
+        'Path:ssml\r\n\r\n'
+        f'{ssml}'
+    )
+    return request_id, frame
+
+
+def bind_dual_voice_locks(
+    segments: Sequence[dict[str, Any]],
+    *,
+    language: str = 'Khmer',
+    single_voice: str | None = None,
+) -> list[LockedSegment]:
+    """Bind an immutable StrictVoiceLock to every segment before synthesis starts.
+
+    In Dual Voice mode (default, `single_voice=None`):
+      - Each segment MUST specify gender (`male` or `female`).
+      - male   -> StrictVoiceLock(role='male', voice_id=VoiceCatalog.KM_MALE)
+      - female -> StrictVoiceLock(role='female', voice_id=VoiceCatalog.KM_FEMALE)
+      - Missing/invalid gender raises ValueError (no silent gender fallback).
+    In Single Voice mode (`single_voice` set):
+      - All segments lock to the same immutable StrictVoiceLock(role='single', ...).
+    """
+    locked: list[LockedSegment] = []
+    for idx, seg in enumerate(segments, start=1):
+        seg_id = str(seg.get('id') or f'seg_{idx:04d}')
+        text = str(seg.get('translation') or seg.get('text') or '').strip()
+        if not text:
+            raise ValueError(f'Segment {seg_id} (index {idx}) has empty text.')
+        start = max(0.0, float(seg.get('start') or 0.0))
+        end = max(start + 0.05, float(seg.get('end') or (start + 1.0)))
+        if single_voice is not None:
+            voice_lock = resolve_voice_lock(single_voice, language, mode='single')
+        else:
+            raw_gender = str(seg.get('gender') or '').strip().lower()
+            if raw_gender not in ('male', 'female'):
+                raise ValueError(
+                    f'Segment {seg_id} (index {idx}) has missing/invalid gender {seg.get("gender")!r}; '
+                    'Dual Voice mode refuses silent gender fallback.'
+                )
+            voice_lock = resolve_voice_lock(raw_gender, language, mode='dual')
+        locked.append(LockedSegment(
+            index=idx,
+            segment_id=seg_id,
+            start=start,
+            end=end,
+            text=text,
+            voice_lock=voice_lock,
+        ))
+    return locked
+
+
+class DirectEdgeWSClient:
+    """Direct asyncio + aiohttp WebSocket client for Microsoft Edge TTS.
+
+    Sends ``Path:speech.config`` (24kHz mono MP3) + ``Path:ssml``, collects binary
+    ``Path:audio`` frames until ``Path:turn.end``, and raises ``EdgeDirectWSError``
+    whenever ``Path:turn.end`` is missing or the received audio is ``<= 100`` bytes.
+    """
+
+    def __init__(
+        self,
+        *,
+        timeout: float = DIRECT_WS_TIMEOUT,
+        output_format: str = DIRECT_WS_OUTPUT_FORMAT,
+        min_audio_bytes: int = DIRECT_WS_MIN_AUDIO_BYTES,
+        proxy: str | None = None,
+    ) -> None:
+        self.timeout = float(timeout)
+        self.output_format = output_format
+        self.min_audio_bytes = int(min_audio_bytes)
+        self.proxy = proxy or None
+
+    def _build_ws_url(self) -> str:
+        gec, gec_version = _generate_sec_ms_gec()
+        return (
+            f'{_EDGE_WSS_URL}&ConnectionId={uuid.uuid4().hex}'
+            f'&Sec-MS-GEC={gec}&Sec-MS-GEC-Version={gec_version}'
+        )
+
+    async def _open_ws(
+        self, session: aiohttp.ClientSession, url: str, headers: dict[str, str],
+    ) -> aiohttp.ClientWebSocketResponse:
+        return await session.ws_connect(
+            url,
+            headers=headers,
+            proxy=self.proxy,
+            heartbeat=None,
+            timeout=aiohttp.ClientWSTimeout(ws_receive=self.timeout + 1.0, ws_close=2.0),
+        )
+
+    async def synthesize_bytes(
+        self,
+        text: str,
+        voice_lock: StrictVoiceLock,
+        *,
+        session: aiohttp.ClientSession | None = None,
+    ) -> bytes:
+        """Synthesize one segment using its immutable StrictVoiceLock and return MP3 bytes."""
+        if not isinstance(voice_lock, StrictVoiceLock):
+            raise TypeError(f'voice_lock must be a StrictVoiceLock, got {type(voice_lock).__name__}')
+        cleaned = str(text or '').strip()
+        if not cleaned:
+            raise ValueError('text must not be empty')
+
+        owns_session = session is None
+        client_session = session or aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=self.timeout, sock_read=self.timeout),
+        )
+        ws: aiohttp.ClientWebSocketResponse | None = None
+        audio = bytearray()
+        saw_turn_end = False
+        close_error: EdgeDirectWSError | None = None
+
+        try:
+            async with asyncio.timeout(self.timeout):
+                headers = dict(_EDGE_WSS_HEADERS)
+                headers['Cookie'] = f'muid={secrets.token_hex(16).upper()};'
+                ws = await self._open_ws(client_session, self._build_ws_url(), headers)
+                await ws.send_str(build_speech_config_frame(self.output_format))
+                _, ssml_frame = build_ssml_frame(cleaned, voice_lock)
+                await ws.send_str(ssml_frame)
+
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.BINARY:
+                        data = msg.data
+                        if len(data) < 2:
+                            continue
+                        header_len = int.from_bytes(data[:2], 'big')
+                        if 2 + header_len > len(data):
+                            continue
+                        hdr = _parse_frame_headers(data[2:2 + header_len].decode('utf-8', 'ignore'))
+                        if hdr.get('path', '').lower() == 'audio':
+                            payload = data[2 + header_len:]
+                            if payload:
+                                audio.extend(payload)
+                    elif msg.type == aiohttp.WSMsgType.TEXT:
+                        header_part, _, _body = msg.data.partition('\r\n\r\n')
+                        hdr = _parse_frame_headers(header_part)
+                        if hdr.get('path', '').lower() == 'turn.end':
+                            saw_turn_end = True
+                            break
+                    elif msg.type in (
+                        aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSING,
+                        aiohttp.WSMsgType.CLOSED,
+                    ):
+                        code = getattr(ws, 'close_code', None) or 1006
+                        close_error = EdgeDirectWSError(
+                            f'WebSocket closed before Path:turn.end (code={code}, voice={voice_lock.voice_id})',
+                            close_code=code,
+                            audio_bytes=len(audio),
+                        )
+                        break
+                    elif msg.type == aiohttp.WSMsgType.ERROR:
+                        close_error = EdgeDirectWSError(
+                            f'WebSocket error before Path:turn.end: {ws.exception()} (voice={voice_lock.voice_id})',
+                            close_code=1006,
+                            audio_bytes=len(audio),
+                        )
+                        break
+        except EdgeDirectWSError:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            raise EdgeDirectWSError(
+                f'Direct WebSocket synthesis failed for {voice_lock.voice_id}: {err}',
+                close_code=getattr(err, 'status', None) or 1006,
+                audio_bytes=len(audio),
+            ) from err
+        finally:
+            if ws is not None:
+                try:
+                    if not getattr(ws, 'closed', False):
+                        await ws.close()
+                except BaseException:  # noqa: BLE001
+                    pass
+            if owns_session and not client_session.closed:
+                try:
+                    await client_session.close()
+                except BaseException:  # noqa: BLE001
+                    pass
+
+        if close_error is not None:
+            raise close_error
+        if not saw_turn_end:
+            code = getattr(ws, 'close_code', None) or 1006
+            raise EdgeDirectWSError(
+                f'Missing Path:turn.end from Edge WebSocket (code={code}, voice={voice_lock.voice_id}, bytes={len(audio)})',
+                close_code=code,
+                audio_bytes=len(audio),
+            )
+        if len(audio) <= self.min_audio_bytes:
+            raise EdgeDirectWSError(
+                f'Audio payload too small ({len(audio)} B <= {self.min_audio_bytes} B) for {voice_lock.voice_id}',
+                audio_bytes=len(audio),
+            )
+        return bytes(audio)
+
+
+class DualVoiceBatchSynthesizer:
+    """Batch Edge TTS synthesizer with per-segment StrictVoiceLock, Semaphore(3), and 1s/2s/4s retries."""
+
+    def __init__(
+        self,
+        *,
+        client: DirectEdgeWSClient | None = None,
+        max_concurrency: int = DEFAULT_SEMAPHORE_LIMIT,
+        retry_backoffs: tuple[float, ...] = DEFAULT_RETRY_BACKOFFS,
+    ) -> None:
+        self.client = client or DirectEdgeWSClient()
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.retry_backoffs = tuple(float(b) for b in retry_backoffs)
+
+    async def synthesize_all(
+        self,
+        locked_segments: Sequence[LockedSegment],
+        work_root: Path,
+        *,
+        video_id: str | None = None,
+        on_segment_done: Callable[[SynthesizedClip, int, int], None] | None = None,
+    ) -> tuple[Path, list[SynthesizedClip]]:
+        """Synthesize every LockedSegment into an isolated per-video folder.
+
+        Files are named ``seg_0001_male.mp3``, ``seg_0002_female.mp3``, etc.
+        Returns ``(isolated_job_dir, clips_in_order)``.
+        """
+        if not locked_segments:
+            raise ValueError('locked_segments must not be empty')
+
+        safe_id = re.sub(r'[^A-Za-z0-9_-]+', '_', str(video_id or 'video')).strip('_') or 'video'
+        job_dir = Path(work_root) / f'{safe_id}_{uuid.uuid4().hex[:10]}'
+        job_dir.mkdir(parents=True, exist_ok=True)
+
+        sem = asyncio.Semaphore(self.max_concurrency)
+        total = len(locked_segments)
+        completed = 0
+
+        connector = aiohttp.TCPConnector(limit=self.max_concurrency * 2, ttl_dns_cache=300)
+        timeout = aiohttp.ClientTimeout(
+            total=None, sock_connect=self.client.timeout, sock_read=self.client.timeout,
+        )
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+
+            async def _run_one(seg: LockedSegment) -> SynthesizedClip:
+                nonlocal completed
+                out_path = job_dir / f'seg_{seg.index:04d}_{seg.voice_lock.role}.mp3'
+                max_attempts = len(self.retry_backoffs) + 1
+                last_error: Exception | None = None
+
+                for attempt in range(1, max_attempts + 1):
+                    try:
+                        async with sem:
+                            audio_bytes = await self.client.synthesize_bytes(
+                                seg.text, seg.voice_lock, session=session,
+                            )
+                        tmp_path = out_path.with_name(f'{out_path.name}.part')
+                        tmp_path.write_bytes(audio_bytes)
+                        os.replace(tmp_path, out_path)
+                        size = out_path.stat().st_size
+                        if size <= self.client.min_audio_bytes:
+                            out_path.unlink(missing_ok=True)
+                            raise EdgeDirectWSError(
+                                f'Written clip too small ({size} B) for {seg.segment_id} ({seg.voice_lock.voice_id})',
+                                audio_bytes=size,
+                            )
+                        clip = SynthesizedClip(
+                            segment=seg, path=out_path, size_bytes=size, attempts=attempt,
+                        )
+                        completed += 1
+                        if on_segment_done is not None:
+                            on_segment_done(clip, completed, total)
+                        return clip
+                    except asyncio.CancelledError:
+                        out_path.unlink(missing_ok=True)
+                        raise
+                    except Exception as err:  # noqa: BLE001 - retry with EXACT SAME StrictVoiceLock
+                        last_error = err
+                        out_path.unlink(missing_ok=True)
+                        if attempt < max_attempts:
+                            delay = self.retry_backoffs[attempt - 1]
+                            logger.warning(
+                                '[dual_ws] seg=%s voice=%s attempt %d/%d failed (%s); retrying in %.1fs with same lock',
+                                seg.segment_id, seg.voice_lock.voice_id, attempt, max_attempts, err, delay,
+                            )
+                            await asyncio.sleep(delay)
+
+                raise EdgeDirectWSError(
+                    f'Segment {seg.segment_id} failed after {max_attempts} attempts '
+                    f'with locked voice {seg.voice_lock.voice_id} (no gender swap): {last_error}'
+                ) from last_error
+
+            clips = list(await asyncio.gather(*(_run_one(seg) for seg in locked_segments)))
+
+        clips.sort(key=lambda c: c.segment.index)
+        return job_dir, clips
+
+
+def _find_ffmpeg(ffmpeg_bin: str | None = None) -> str:
+    if ffmpeg_bin and Path(ffmpeg_bin).is_file():
+        return ffmpeg_bin
+    found = shutil.which('ffmpeg') or shutil.which('ffmpeg.exe')
+    if found:
+        return found
+    local_bundled = Path(__file__).resolve().parent.parent.parent / 'tools' / 'ffmpeg' / 'bin' / (
+        'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
+    )
+    if local_bundled.is_file():
+        return str(local_bundled)
+    raise FileNotFoundError('FFmpeg was not found on PATH or in tools/ffmpeg/bin.')
+
+
+def merge_dual_voice_video(
+    video_path: Path | str,
+    clips: Sequence[SynthesizedClip],
+    output_video_path: Path | str,
+    *,
+    bg_audio_path: Path | str | None = None,
+    original_volume: float = 0.25,
+    dub_volume: float = 1.0,
+    auto_duck: bool = True,
+    ffmpeg_bin: str | None = None,
+    batch_size: int = 40,
+) -> Path:
+    """Align every male & female MP3 clip at its exact timestamp and merge into the final video.
+
+    - Uses staged FFmpeg ``adelay`` + ``amix`` mixing so even hundreds of segments
+      never exceed Windows' command-line length limit.
+    - Mixes the aligned dual-voice track with either ``bg_audio_path`` (e.g. a
+      Demucs music/SFX bed) or the source video's original audio stream.
+    - Applies optional sidechain ducking and ``loudnorm=I=-16:TP=-1.5:LRA=11``.
+    """
+    if not clips:
+        raise ValueError('clips must not be empty')
+    video = Path(video_path)
+    if not video.is_file():
+        raise FileNotFoundError(f'Source video not found: {video}')
+    for clip in clips:
+        if not clip.path.is_file() or clip.path.stat().st_size <= DIRECT_WS_MIN_AUDIO_BYTES:
+            raise FileNotFoundError(f'Missing or invalid audio clip: {clip.path}')
+
+    ffmpeg = _find_ffmpeg(ffmpeg_bin)
+    out_video = Path(output_video_path)
+    out_video.parent.mkdir(parents=True, exist_ok=True)
+    mix_work = out_video.parent / f'.mix_{uuid.uuid4().hex[:8]}'
+    mix_work.mkdir(parents=True, exist_ok=True)
+
+    try:
+        # 1. Pre-mix clips in bounded batches at their exact millisecond timestamps.
+        batch_wavs: list[Path] = []
+        ordered = sorted(clips, key=lambda c: c.segment.start)
+        for b_idx in range(0, len(ordered), max(1, batch_size)):
+            chunk = ordered[b_idx:b_idx + max(1, batch_size)]
+            batch_wav = mix_work / f'batch_{b_idx // max(1, batch_size):03d}.wav'
+            cmd = [ffmpeg, '-y']
+            filters: list[str] = []
+            labels: list[str] = []
+            for pos, clip in enumerate(chunk):
+                cmd.extend(['-i', str(clip.path)])
+                delay_ms = max(0, round(float(clip.segment.start) * 1000))
+                filters.append(f'[{pos}:a]adelay={delay_ms}|{delay_ms}[v{pos}]')
+                labels.append(f'[v{pos}]')
+            if len(labels) == 1:
+                filters.append('[v0]anull[out]')
+            else:
+                filters.append(
+                    f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0[out]"
+                )
+            cmd.extend(['-filter_complex', ';'.join(filters), '-map', '[out]', '-c:a', 'pcm_s16le', str(batch_wav)])
+            subprocess.run(cmd, check=True, capture_output=True)
+            batch_wavs.append(batch_wav)
+
+        # 2. Combine all batch WAVs + original/music bed into the final MP4.
+        cmd = [ffmpeg, '-y', '-i', str(video)]
+        filter_parts: list[str] = []
+        next_idx = 1
+
+        use_bg_file = bg_audio_path is not None and Path(bg_audio_path).is_file()
+        if use_bg_file:
+            cmd.extend(['-i', str(bg_audio_path)])
+            bed_input = f'[{next_idx}:a]'
+            next_idx += 1
+        else:
+            bed_input = '[0:a:0]'
+
+        voice_labels: list[str] = []
+        for wav in batch_wavs:
+            cmd.extend(['-i', str(wav)])
+            voice_labels.append(f'[{next_idx}:a]')
+            next_idx += 1
+
+        if len(voice_labels) == 1:
+            filter_parts.append(f'{voice_labels[0]}volume={dub_volume:.3f}[voices]')
+        else:
+            filter_parts.append(
+                f"{''.join(voice_labels)}amix=inputs={len(voice_labels)}:duration=longest:normalize=0,"
+                f'volume={dub_volume:.3f}[voices]'
+            )
+
+        if original_volume > 0.001:
+            if auto_duck and original_volume < 0.999:
+                ratio = max(2.0, min(20.0, 1.0 / max(0.05, original_volume)))
+                filter_parts.append('[voices]asplit=2[vsc][vmix]')
+                filter_parts.append(
+                    f'{bed_input}[vsc]sidechaincompress=threshold=0.03:ratio={ratio:.2f}:attack=8:release=350[bed]'
+                )
+                filter_parts.append(
+                    '[bed][vmix]amix=inputs=2:duration=longest:normalize=0,'
+                    'loudnorm=I=-16:TP=-1.5:LRA=11[dubbed]'
+                )
+            else:
+                filter_parts.append(f'{bed_input}volume={original_volume:.3f}[bed]')
+                filter_parts.append(
+                    '[bed][voices]amix=inputs=2:duration=longest:normalize=0,'
+                    'loudnorm=I=-16:TP=-1.5:LRA=11[dubbed]'
+                )
+        else:
+            filter_parts.append('[voices]loudnorm=I=-16:TP=-1.5:LRA=11[dubbed]')
+
+        cmd.extend([
+            '-filter_complex', ';'.join(filter_parts),
+            '-map', '0:v:0', '-map', '[dubbed]',
+            '-c:v', 'copy',
+            '-c:a', 'aac', '-b:a', '192k',
+            '-movflags', '+faststart',
+            str(out_video),
+        ])
+        subprocess.run(cmd, check=True, capture_output=True)
+        if not out_video.is_file() or out_video.stat().st_size == 0:
+            raise RuntimeError(f'FFmpeg produced an empty video file: {out_video}')
+        return out_video
+    finally:
+        shutil.rmtree(mix_work, ignore_errors=True)

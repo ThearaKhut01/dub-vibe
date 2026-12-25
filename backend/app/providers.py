@@ -2432,7 +2432,20 @@ _EDGE_WSS_DEFAULT_HEADERS = {
 _EDGE_WSS_BACKOFF = (1.0, 2.0, 4.0)
 _EDGE_WSS_MAX_RETRIES = 3
 _EDGE_SHORT_VOICE_RE = re.compile(r'^([a-z]{2,3})-([A-Z]{2,4})-(.+)$')
-_XML_CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+_XML_CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+_XML_ENTITIES = {'"': '&quot;', "'": '&apos;'}
+
+
+def escape_xml_for_ssml(text: str) -> str:
+    """Strip invalid XML 1.0 control chars and escape &, <, >, ", ' for SSML."""
+    cleaned = _XML_CONTROL_RE.sub('', str(text or ''))
+    return _saxutils.escape(cleaned, _XML_ENTITIES)
+
+
+def speed_to_ssml_rate(speed: float, *, min_pct: int = -50, max_pct: int = 100) -> str:
+    """Convert speed multiplier to SSML prosody rate: rate = (speed - 1) * 100 (1.1 -> +10%)."""
+    pct = max(int(min_pct), min(int(max_pct), round((float(speed) - 1.0) * 100)))
+    return f'{pct:+d}%'
 
 
 class _EdgeWSSClosedError(ConnectionError):
@@ -2500,8 +2513,7 @@ def _format_edge_voice(voice: str) -> str:
 
 
 def _build_edge_ssml(text: str, voice: str, *, rate: str = '+0%', pitch: str = '+0Hz', volume: str = '+0%') -> str:
-    cleaned = _XML_CONTROL_RE.sub(' ', text)
-    escaped = _saxutils.escape(cleaned)
+    escaped = escape_xml_for_ssml(text)
     full_voice = _format_edge_voice(voice)
     if is_khmer_edge_voice(full_voice):
         # Non-default SSML prosody causes Edge TTS to return 0-byte audio on Khmer voices.
