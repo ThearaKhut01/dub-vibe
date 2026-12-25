@@ -193,6 +193,8 @@ function App() {
     setSttEngine,
     downloadSenseVoice,
     deleteSenseVoice,
+    loadSenseVoice,
+    unloadSenseVoice,
     setDevice,
     cancelTranscription,
     cancelDubbing,
@@ -4535,14 +4537,14 @@ function App() {
             <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
               <div>
                 <h2 className="text-lg font-semibold">AI Model Manager</h2>
-                <p className="text-xs text-slate-500">Faster-Whisper transcription models · one shared store for web and desktop</p>
+                <p className="text-xs text-slate-500">Grouped in workflow order (1 → 6) · one shared store for web and desktop</p>
               </div>
               <button onClick={() => setShowModels(false)} className="rounded p-1 text-slate-500 hover:text-white transition">✕</button>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-5 py-4">
+            <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
               {hardware && (
-                <div className="mb-4 rounded-xl border border-white/10 bg-slate-900/80 p-3 text-xs text-slate-400">
+                <div className="rounded-xl border border-white/10 bg-slate-900/80 p-3 text-xs text-slate-400">
                   <p>
                     <span className="text-slate-500">Detected:</span>{' '}
                     {hardware.gpu ? `${hardware.gpu} · VRAM ${hardware.vram_gb} GB` : 'CPU'} · {hardware.cpu_cores} cores · {hardware.ram_gb} GB RAM
@@ -4553,73 +4555,112 @@ function App() {
                 </div>
               )}
 
-              <div className="space-y-3">
-                {models.map((model) => (
-                  <div key={model.id} className={`rounded-xl border p-4 ${model.selected ? 'border-sky-500/40 bg-sky-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+              {/* Quick workflow-order navigation bar */}
+              <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-white/10 bg-slate-900/60 p-2 text-[11px]">
+                {[
+                  { id: 'models-step-1', num: '1', label: 'Transcribe (STT)', cls: 'border-sky-500/40 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20' },
+                  { id: 'models-step-2', num: '2', label: 'Audio & Speakers', cls: 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20' },
+                  { id: 'models-step-3', num: '3', label: 'Translate', cls: 'border-violet-500/40 bg-violet-500/10 text-violet-200 hover:bg-violet-500/20' },
+                  { id: 'models-step-4', num: '4', label: 'Voice / TTS', cls: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20' },
+                  { id: 'models-step-5', num: '5', label: 'GPU Packs', cls: 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20' },
+                  { id: 'models-step-6', num: '6', label: 'Storage', cls: 'border-slate-500/40 bg-slate-800/80 text-slate-200 hover:bg-slate-700/80' },
+                ].map((step) => (
+                  <button
+                    key={step.id}
+                    type="button"
+                    onClick={() => document.getElementById(step.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium transition ${step.cls}`}
+                  >
+                    <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-black/30 text-[10px] font-bold">{step.num}</span>
+                    {step.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* STEP 1: Speech-to-Text (Transcribe) */}
+              <section id="models-step-1" className="rounded-2xl border-2 border-sky-500/35 bg-sky-500/[0.03] p-4">
+                <div className="mb-3 flex items-center gap-2.5 border-b border-sky-500/20 pb-2.5">
+                  <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-sky-500 text-xs font-bold text-slate-950">1</span>
+                  <div>
+                    <h3 className="text-sm font-semibold text-sky-200">Speech-to-Text · Transcribe (បំប្លែងសំឡេងជាអក្សរ)</h3>
+                    <p className="text-[11px] text-slate-400">SenseVoiceSmall (Fast ONNX CPU) &amp; Faster-Whisper transcription models</p>
+                  </div>
+                </div>
+
+                {sensevoiceModel && (
+                  <div className={`mb-3 rounded-xl border p-4 ${sttProvider === 'sensevoice' ? 'border-sky-500/40 bg-sky-500/5' : sensevoiceModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
                     <div className="flex items-start gap-3">
                       <input
                         type="radio"
-                        name="selected-whisper-model"
-                        checked={model.selected}
-                        onChange={() => void runModelAction(`select-${model.id}`, () => selectModel(model.id))}
+                        name="selected-stt-model"
+                        checked={sttProvider === 'sensevoice'}
+                        onChange={() => {
+                          setSttProvider('sensevoice');
+                          localStorage.setItem('dubvibe-stt-provider', 'sensevoice');
+                          void runModelAction('select-sensevoice', () => setSttEngine('sensevoice'));
+                        }}
                         disabled={modelBusy !== null}
                         className="mt-1 h-4 w-4 accent-sky-500"
-                        title="Use this model for transcription"
+                        title="Use SenseVoiceSmall for transcription"
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                          <p className="text-sm font-medium text-slate-200">{model.name}</p>
-                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${model.status === 'loaded' ? 'bg-emerald-500/20 text-emerald-200'
-                              : model.status === 'installed' ? 'bg-sky-500/20 text-sky-200'
-                                : model.status === 'downloading' || model.status === 'validating' ? 'bg-amber-500/20 text-amber-200'
-                                  : !model.installed && model.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
-                                    : model.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                                      : 'bg-slate-700/60 text-slate-300'
+                          <p className="text-sm font-medium text-slate-200">{sensevoiceModel.name}</p>
+                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${sensevoiceModel.status === 'loaded' ? 'bg-emerald-500/20 text-emerald-200'
+                              : sensevoiceModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                                : !sensevoiceModel.installed && sensevoiceModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                  : sensevoiceModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                    : sensevoiceModel.installed ? 'bg-sky-500/20 text-sky-200'
+                                      : 'bg-slate-700/80 text-slate-400'
                             }`}>
-                            {model.status === 'downloading' ? `Downloading ${clampProgress(model.progress)}%`
-                              : model.status === 'validating' ? 'Validating…'
-                                : model.status === 'installed' ? '✓ Installed'
-                                  : model.status === 'loaded' ? '✓ Loaded'
-                                    : !model.installed && model.downloaded_mb >= 1 ? `Paused · ${clampProgress(model.progress)}%`
-                                      : model.status === 'not_installed' ? 'Not installed'
-                                        : 'Error'}
+                            {sensevoiceModel.status === 'downloading' ? `Downloading ${clampProgress(sensevoiceModel.progress)}%`
+                              : sensevoiceModel.status === 'loaded' ? '✓ Loaded'
+                                : sensevoiceModel.installed ? '✓ Installed'
+                                  : sensevoiceModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(sensevoiceModel.progress)}%`
+                                    : sensevoiceModel.status === 'error' ? 'Error' : 'Not installed'}
                           </span>
                         </div>
-                        <p className="mt-1 break-all text-xs leading-relaxed text-slate-500">
-                          {model.installed && model.size_mb ? `${model.size_mb.toFixed(0)} MB · ${model.path}` : `~${Math.round(model.total_mb)} MB download`}
+                        <p className="mt-1 break-all text-xs leading-relaxed text-slate-400">
+                          {sensevoiceModel.installed
+                            ? `${sensevoiceModel.size_mb?.toFixed(0)} MB · fast CPU Speech-to-Text (~5× faster than Whisper small)${sensevoiceModel.path ? ` · ${sensevoiceModel.path}` : ''}`
+                            : `~${sensevoiceModel.total_mb} MB download · int8 ONNX + Silero VAD, runs fast on CPU without NVIDIA GPU.`}
                         </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
-                        {(model.status === 'not_installed' || model.status === 'error') && (
+                        {(sensevoiceModel.status === 'not_installed' || sensevoiceModel.status === 'error') && (
                           <button
-                            onClick={() => void runModelAction(`dl-${model.id}`, () => downloadModel(model.id))}
+                            onClick={() => void runModelAction('dl-sensevoice', downloadSenseVoice)}
                             disabled={modelBusy !== null}
                             className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
                           >
-                            {model.downloaded_mb >= 1 ? 'Resume' : model.status === 'error' ? 'Retry' : 'Download'}
+                            {sensevoiceModel.downloaded_mb >= 1 ? 'Resume' : sensevoiceModel.status === 'error' ? 'Retry' : 'Download'}
                           </button>
                         )}
-                        {model.status === 'installed' && (
+                        {sensevoiceModel.status === 'installed' && (
                           <button
-                            onClick={() => void runModelAction(`load-${model.id}`, () => loadModel(model.id))}
+                            onClick={() => {
+                              setSttProvider('sensevoice');
+                              localStorage.setItem('dubvibe-stt-provider', 'sensevoice');
+                              void runModelAction('load-sensevoice', loadSenseVoice);
+                            }}
                             disabled={modelBusy !== null}
                             className="rounded-lg border border-white/10 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition disabled:opacity-40"
                           >
                             Load
                           </button>
                         )}
-                        {model.status === 'loaded' && (
+                        {sensevoiceModel.status === 'loaded' && (
                           <button
-                            onClick={() => void runModelAction(`unload-${model.id}`, () => unloadModel(model.id))}
+                            onClick={() => void runModelAction('unload-sensevoice', unloadSenseVoice)}
                             disabled={modelBusy !== null}
                             className="rounded-lg border border-white/10 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition disabled:opacity-40"
                           >
                             Unload
                           </button>
                         )}
-                        {(model.status === 'installed' || model.status === 'error' || model.status === 'not_installed') && (model.path || model.downloaded_mb >= 1) && (
+                        {(sensevoiceModel.installed || sensevoiceModel.downloaded_mb >= 1) && sensevoiceModel.status !== 'downloading' && sensevoiceModel.status !== 'loaded' && (
                           <button
-                            onClick={() => void runModelAction(`del-${model.id}`, () => deleteModel(model.id))}
+                            onClick={() => void runModelAction('del-sensevoice', deleteSenseVoice)}
                             disabled={modelBusy !== null}
                             className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
                           >
@@ -4628,687 +4669,786 @@ function App() {
                         )}
                       </div>
                     </div>
-                    {(model.status === 'downloading' || (!model.installed && model.downloaded_mb >= 1)) && (
+                    {(sensevoiceModel.status === 'downloading' || (!sensevoiceModel.installed && sensevoiceModel.downloaded_mb >= 1)) && (
                       <div className="mt-3">
                         <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                          <div className={`h-full rounded-full transition-all ${model.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(model.progress)}%` }} />
+                          <div className={`h-full rounded-full transition-all ${sensevoiceModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(sensevoiceModel.progress)}%` }} />
+                        </div>
+                        <p className="mt-1 text-[10px] text-slate-500">{sensevoiceModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(sensevoiceModel.total_mb)} MB{sensevoiceModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                      </div>
+                    )}
+                    {sensevoiceModel.status === 'error' && sensevoiceModel.error && (
+                      <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{sensevoiceModel.error}</p>
+                    )}
+                  </div>
+                )}
+
+                <div className="space-y-2.5">
+                  {models.map((model) => (
+                    <div key={model.id} className={`rounded-xl border p-4 ${sttProvider === 'faster-whisper' && model.selected ? 'border-sky-500/40 bg-sky-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                      <div className="flex items-start gap-3">
+                        <input
+                          type="radio"
+                          name="selected-stt-model"
+                          checked={sttProvider === 'faster-whisper' && model.selected}
+                          onChange={() => {
+                            setSttProvider('faster-whisper');
+                            localStorage.setItem('dubvibe-stt-provider', 'faster-whisper');
+                            void runModelAction(`select-${model.id}`, async () => {
+                              await setSttEngine('faster-whisper');
+                              await selectModel(model.id);
+                            });
+                          }}
+                          disabled={modelBusy !== null}
+                          className="mt-1 h-4 w-4 accent-sky-500"
+                          title="Use this model for transcription"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                            <p className="text-sm font-medium text-slate-200">{model.name}</p>
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${model.status === 'loaded' ? 'bg-emerald-500/20 text-emerald-200'
+                                : model.status === 'installed' ? 'bg-sky-500/20 text-sky-200'
+                                  : model.status === 'downloading' || model.status === 'validating' ? 'bg-amber-500/20 text-amber-200'
+                                    : !model.installed && model.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                      : model.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                        : 'bg-slate-700/60 text-slate-300'
+                              }`}>
+                              {model.status === 'downloading' ? `Downloading ${clampProgress(model.progress)}%`
+                                : model.status === 'validating' ? 'Validating…'
+                                  : model.status === 'installed' ? '✓ Installed'
+                                    : model.status === 'loaded' ? '✓ Loaded'
+                                      : !model.installed && model.downloaded_mb >= 1 ? `Paused · ${clampProgress(model.progress)}%`
+                                        : model.status === 'not_installed' ? 'Not installed'
+                                          : 'Error'}
+                            </span>
+                          </div>
+                          <p className="mt-1 break-all text-xs leading-relaxed text-slate-500">
+                            {model.installed && model.size_mb ? `${model.size_mb.toFixed(0)} MB · ${model.path}` : `~${Math.round(model.total_mb)} MB download`}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {(model.status === 'not_installed' || model.status === 'error') && (
+                            <button
+                              onClick={() => void runModelAction(`dl-${model.id}`, () => downloadModel(model.id))}
+                              disabled={modelBusy !== null}
+                              className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              {model.downloaded_mb >= 1 ? 'Resume' : model.status === 'error' ? 'Retry' : 'Download'}
+                            </button>
+                          )}
+                          {model.status === 'installed' && (
+                            <button
+                              onClick={() => void runModelAction(`load-${model.id}`, () => loadModel(model.id))}
+                              disabled={modelBusy !== null}
+                              className="rounded-lg border border-white/10 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition disabled:opacity-40"
+                            >
+                              Load
+                            </button>
+                          )}
+                          {model.status === 'loaded' && (
+                            <button
+                              onClick={() => void runModelAction(`unload-${model.id}`, () => unloadModel(model.id))}
+                              disabled={modelBusy !== null}
+                              className="rounded-lg border border-white/10 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition disabled:opacity-40"
+                            >
+                              Unload
+                            </button>
+                          )}
+                          {(model.status === 'installed' || model.status === 'error' || model.status === 'not_installed') && (model.path || model.downloaded_mb >= 1) && (
+                            <button
+                              onClick={() => void runModelAction(`del-${model.id}`, () => deleteModel(model.id))}
+                              disabled={modelBusy !== null}
+                              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {(model.status === 'downloading' || (!model.installed && model.downloaded_mb >= 1)) && (
+                        <div className="mt-3">
+                          <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                            <div className={`h-full rounded-full transition-all ${model.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(model.progress)}%` }} />
+                          </div>
+                          <p className="mt-1 text-[10px] text-slate-500">
+                            {model.downloaded_mb.toFixed(0)} MB / ~{Math.round(model.total_mb)} MB{model.status !== 'downloading' ? ' saved — ready to resume' : ''}
+                          </p>
+                        </div>
+                      )}
+                      {model.status === 'error' && model.error && (
+                        <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{model.error}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="mt-3 rounded-xl border border-white/10 bg-slate-900/80 p-3">
+                  <p className="mb-2 text-[10px] uppercase tracking-[0.18em] text-slate-500">Transcription settings</p>
+                  <div className="flex flex-wrap items-end gap-3">
+                    <label className="text-xs text-slate-400">
+                      Processor
+                      <select
+                        value={hardware?.device ?? 'auto'}
+                        onChange={(event) => { void runModelAction(`device-${event.target.value}`, () => setDevice(event.target.value as 'auto' | 'cuda' | 'cpu')); }}
+                        className="mt-1 block w-44 rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
+                      >
+                        <option value="auto">Auto — use GPU if available</option>
+                        <option value="cuda">GPU (CUDA)</option>
+                        <option value="cpu">CPU only</option>
+                      </select>
+                    </label>
+                    <label className="text-xs text-slate-400">
+                      Language
+                      <select
+                        value={transcribeLanguage}
+                        onChange={(event) => { setTranscribeLanguage(event.target.value); localStorage.setItem('dubvibe-transcribe-language', event.target.value); }}
+                        className="mt-1 block w-40 rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
+                      >
+                        <option value="">Auto-detect</option>
+                        <option value="en">English</option>
+                        <option value="km">Khmer</option>
+                        <option value="fr">French</option>
+                        <option value="es">Spanish</option>
+                        <option value="zh">Chinese</option>
+                        <option value="ja">Japanese</option>
+                        <option value="ko">Korean</option>
+                        <option value="th">Thai</option>
+                        <option value="vi">Vietnamese</option>
+                        <option value="de">German</option>
+                        <option value="pt">Portuguese</option>
+                        <option value="ru">Russian</option>
+                        <option value="ar">Arabic</option>
+                        <option value="hi">Hindi</option>
+                        <option value="id">Indonesian</option>
+                      </select>
+                    </label>
+                    <label className="text-xs text-slate-400">
+                      Beam size
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={beamSize}
+                        onChange={(event) => {
+                          const size = Math.max(1, Math.min(10, Number(event.target.value) || 5));
+                          setBeamSize(size);
+                          localStorage.setItem('dubvibe-beam-size', String(size));
+                        }}
+                        className="mt-1 block w-20 rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
+                      />
+                    </label>
+                    <p className="flex-1 text-[10px] leading-4 text-slate-500">
+                      Processor applies to transcription, audio separation, and translation. VAD, temperature fallback, and hallucination filtering are always on.
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              {/* STEP 2: Audio Separation & Speaker Gender Detection */}
+              <section id="models-step-2" className="rounded-2xl border-2 border-amber-500/35 bg-amber-500/[0.03] p-4">
+                <div className="mb-3 flex items-center gap-2.5 border-b border-amber-500/20 pb-2.5">
+                  <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-amber-400 text-xs font-bold text-slate-950">2</span>
+                  <div>
+                    <h3 className="text-sm font-semibold text-amber-200">Audio Separation &amp; Speakers (បំបែកសំឡេង និងស្គាល់ភេទ)</h3>
+                    <p className="text-[11px] text-slate-400">Extract vocals/music/SFX stems and classify Male/Female speakers for Dual Voice</p>
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  {demucsModel && (
+                    <div className={`rounded-xl border p-4 ${demucsModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                      <div className="flex items-start gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                            <p className="text-sm font-medium text-slate-200">{demucsModel.name}</p>
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${demucsModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                                : !demucsModel.installed && demucsModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                  : demucsModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                    : demucsModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                      : 'bg-slate-700/60 text-slate-300'
+                              }`}>
+                              {demucsModel.status === 'downloading' ? `Downloading ${clampProgress(demucsModel.progress)}%`
+                                : demucsModel.installed ? '✓ Installed'
+                                  : demucsModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(demucsModel.progress)}%`
+                                    : demucsModel.status === 'error' ? 'Error' : 'Not installed'}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                            {demucsModel.installed
+                              ? `${demucsModel.size_mb?.toFixed(0)} MB · splits voice, music and sound effects, works offline`
+                              : `~${demucsModel.total_mb} MB download · required for "Extract voice & effects", works offline after install`}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {(demucsModel.status === 'not_installed' || demucsModel.status === 'error') && (
+                            <button
+                              onClick={() => void runModelAction('dl-demucs', downloadDemucs)}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              {demucsModel.downloaded_mb >= 1 ? 'Resume' : demucsModel.status === 'error' ? 'Retry' : 'Download'}
+                            </button>
+                          )}
+                          {(demucsModel.installed || demucsModel.downloaded_mb >= 1) && demucsModel.status !== 'downloading' && (
+                            <button
+                              onClick={() => void runModelAction('del-demucs', deleteDemucs)}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {(demucsModel.status === 'downloading' || (!demucsModel.installed && demucsModel.downloaded_mb >= 1)) && (
+                        <div className="mt-3">
+                          <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                            <div className={`h-full rounded-full transition-all ${demucsModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(demucsModel.progress)}%` }} />
+                          </div>
+                          <p className="mt-1 text-[10px] text-slate-500">{demucsModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(demucsModel.total_mb)} MB{demucsModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                        </div>
+                      )}
+                      {demucsModel.status === 'error' && demucsModel.error && (
+                        <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{demucsModel.error}</p>
+                      )}
+                    </div>
+                  )}
+
+                  {genderModel && (
+                    <div className={`rounded-xl border p-4 ${genderModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                      <div className="flex items-start gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                            <p className="text-sm font-medium text-slate-200">{genderModel.name}</p>
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${genderModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                                : !genderModel.installed && genderModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                  : genderModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                    : genderModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                      : 'bg-slate-700/60 text-slate-300'
+                              }`}>
+                              {genderModel.status === 'downloading' ? `Downloading ${clampProgress(genderModel.progress)}%`
+                                : genderModel.installed ? '✓ Installed'
+                                  : genderModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(genderModel.progress)}%`
+                                    : genderModel.status === 'error' ? 'Error' : 'Not installed'}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                            {genderModel.installed
+                              ? `${genderModel.size_mb?.toFixed(0)} MB · hears male/female in Detect Speakers, so Mixed voice and Character voices pick correctly every time.`
+                              : `~${genderModel.total_mb} MB download · classifies male/female per speaker in Detect Speakers, so Mixed voice dubs each speaker in the correct voice (pitch fallback untouched). MIT license.`}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {(genderModel.status === 'error' || (genderModel.status === 'not_installed' && genderModel.downloaded_mb >= 1)) && (
+                            <button
+                              onClick={() => { setGenderConfirm(false); void runModelAction('dl-gender', downloadGender); }}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              {genderModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
+                            </button>
+                          )}
+                          {genderModel.status === 'not_installed' && genderModel.downloaded_mb < 1 && !genderConfirm && (
+                            <button
+                              onClick={() => setGenderConfirm(true)}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              Download
+                            </button>
+                          )}
+                          {genderModel.status === 'not_installed' && genderModel.downloaded_mb < 1 && genderConfirm && (
+                            <>
+                              <button
+                                onClick={() => { setGenderConfirm(false); void runModelAction('dl-gender', downloadGender); }}
+                                disabled={modelBusy !== null}
+                                className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/30 transition disabled:opacity-40"
+                              >
+                                Confirm download (~{genderModel.total_mb} MB)
+                              </button>
+                              <button
+                                onClick={() => setGenderConfirm(false)}
+                                className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5 transition"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          )}
+                          {(genderModel.installed || genderModel.downloaded_mb >= 1) && genderModel.status !== 'downloading' && (
+                            <button
+                              onClick={() => void runModelAction('del-gender', deleteGender)}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {(genderModel.status === 'downloading' || (!genderModel.installed && genderModel.downloaded_mb >= 1)) && (
+                        <div className="mt-3">
+                          <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                            <div className={`h-full rounded-full transition-all ${genderModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(genderModel.progress)}%` }} />
+                          </div>
+                          <p className="mt-1 text-[10px] text-slate-500">{genderModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(genderModel.total_mb)} MB{genderModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                        </div>
+                      )}
+                      {genderModel.status === 'error' && genderModel.error && (
+                        <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{genderModel.error}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* STEP 3: Offline Translation */}
+              <section id="models-step-3" className="rounded-2xl border-2 border-violet-500/35 bg-violet-500/[0.03] p-4">
+                <div className="mb-3 flex items-center gap-2.5 border-b border-violet-500/20 pb-2.5">
+                  <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-violet-400 text-xs font-bold text-slate-950">3</span>
+                  <div>
+                    <h3 className="text-sm font-semibold text-violet-200">Translation Models · Offline (បកប្រែអត្ថបទ)</h3>
+                    <p className="text-[11px] text-slate-400">Local subtitle translation engines (Qwen3 4B &amp; NLLB-200)</p>
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  {qwenModel && (
+                    <div className={`rounded-xl border p-4 ${qwenModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                      <div className="flex items-start gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                            <p className="text-sm font-medium text-slate-200">{qwenModel.name}</p>
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${qwenModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                                : !qwenModel.installed && qwenModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                  : qwenModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                    : qwenModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                      : 'bg-slate-700/60 text-slate-300'
+                              }`}>
+                              {qwenModel.status === 'downloading' ? `Downloading ${clampProgress(qwenModel.progress)}%`
+                                : qwenModel.installed ? '✓ Installed'
+                                  : qwenModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(qwenModel.progress)}%`
+                                    : qwenModel.status === 'error' ? 'Error' : 'Not installed'}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                            {qwenModel.installed
+                              ? `${qwenModel.size_mb?.toFixed(0)} MB · local translation, works offline`
+                              : `~${qwenModel.total_mb} MB download · local translation engine, works offline`}
+                          </p>
+                          {qwenModel.installed && qwenModel.backend_label && (
+                            <p className={`mt-1 text-[10px] leading-4 ${qwenModel.runtime_problem ? 'text-amber-300/80' : 'text-slate-500'}`}>
+                              {qwenModel.runtime_problem
+                                ? `Cannot start: ${qwenModel.runtime_problem}`
+                                : `Runs on ${qwenModel.backend_label}${qwenModel.backend === 'cpu' ? ' — no NVIDIA GPU needed' : ''}${qwenModel.backend_reason ? ` · ${qwenModel.backend_reason}` : ''}`}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {(qwenModel.status === 'not_installed' || qwenModel.status === 'error') && (
+                            <button
+                              onClick={() => void runModelAction('dl-qwen', downloadQwen)}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              {qwenModel.downloaded_mb >= 1 ? 'Resume' : qwenModel.status === 'error' ? 'Retry' : 'Download'}
+                            </button>
+                          )}
+                          {(qwenModel.installed || qwenModel.downloaded_mb >= 1) && qwenModel.status !== 'downloading' && (
+                            <button
+                              onClick={() => void runModelAction('del-qwen', deleteQwen)}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {(qwenModel.status === 'downloading' || (!qwenModel.installed && qwenModel.downloaded_mb >= 1)) && (
+                        <div className="mt-3">
+                          <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                            <div className={`h-full rounded-full transition-all ${qwenModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(qwenModel.progress)}%` }} />
+                          </div>
+                          <p className="mt-1 text-[10px] text-slate-500">{qwenModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(qwenModel.total_mb)} MB{qwenModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                        </div>
+                      )}
+                      {qwenModel.status === 'error' && qwenModel.error && (
+                        <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{qwenModel.error}</p>
+                      )}
+                    </div>
+                  )}
+
+                  {nllbModel && (
+                    <div className={`rounded-xl border p-4 ${nllbModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                      <div className="flex items-start gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                            <p className="text-sm font-medium text-slate-200">{nllbModel.name}</p>
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${nllbModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                                : !nllbModel.installed && nllbModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                  : nllbModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                    : nllbModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                      : 'bg-slate-700/60 text-slate-300'
+                              }`}>
+                              {nllbModel.status === 'downloading' ? `Downloading ${clampProgress(nllbModel.progress)}%`
+                                : nllbModel.installed ? '✓ Installed'
+                                  : nllbModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(nllbModel.progress)}%`
+                                    : nllbModel.status === 'error' ? 'Error' : 'Not installed'}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                            {nllbModel.installed
+                              ? `${nllbModel.size_mb?.toFixed(0)} MB · offline translation. Choose it in Translation engine.`
+                              : `~${nllbModel.total_mb} MB download · offline translation, 200 languages. Research model, non-commercial license (cc-by-nc-4.0).`}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {(nllbModel.status === 'error' || (nllbModel.status === 'not_installed' && nllbModel.downloaded_mb >= 1)) && (
+                            <button
+                              onClick={() => { setNllbConfirm(false); void runModelAction('dl-nllb', downloadNllb); }}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              {nllbModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
+                            </button>
+                          )}
+                          {nllbModel.status === 'not_installed' && nllbModel.downloaded_mb < 1 && !nllbConfirm && (
+                            <button
+                              onClick={() => setNllbConfirm(true)}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              Download
+                            </button>
+                          )}
+                          {nllbModel.status === 'not_installed' && nllbModel.downloaded_mb < 1 && nllbConfirm && (
+                            <>
+                              <button
+                                onClick={() => { setNllbConfirm(false); void runModelAction('dl-nllb', downloadNllb); }}
+                                disabled={modelBusy !== null}
+                                className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/30 transition disabled:opacity-40"
+                              >
+                                Confirm download (~{(nllbModel.total_mb / 1024).toFixed(1)} GB)
+                              </button>
+                              <button
+                                onClick={() => setNllbConfirm(false)}
+                                className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5 transition"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          )}
+                          {(nllbModel.installed || nllbModel.downloaded_mb >= 1) && nllbModel.status !== 'downloading' && (
+                            <button
+                              onClick={() => void runModelAction('del-nllb', deleteNllb)}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {(nllbModel.status === 'downloading' || (!nllbModel.installed && nllbModel.downloaded_mb >= 1)) && (
+                        <div className="mt-3">
+                          <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                            <div className={`h-full rounded-full transition-all ${nllbModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(nllbModel.progress)}%` }} />
+                          </div>
+                          <p className="mt-1 text-[10px] text-slate-500">{nllbModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(nllbModel.total_mb)} MB{nllbModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                        </div>
+                      )}
+                      {nllbModel.status === 'error' && nllbModel.error && (
+                        <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{nllbModel.error}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* STEP 4: Offline Voice / TTS & Voice Clone */}
+              <section id="models-step-4" className="rounded-2xl border-2 border-emerald-500/35 bg-emerald-500/[0.03] p-4">
+                <div className="mb-3 flex items-center gap-2.5 border-b border-emerald-500/20 pb-2.5">
+                  <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-400 text-xs font-bold text-slate-950">4</span>
+                  <div>
+                    <h3 className="text-sm font-semibold text-emerald-200">Voice &amp; TTS Models · Offline (សំឡេងនិយាយ &amp; Voice Clone)</h3>
+                    <p className="text-[11px] text-slate-400">Offline English &amp; Khmer dubbing voices (Edge TTS online needs no download)</p>
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  {voxcpmOnnxModel && (
+                    <div className={`rounded-xl border p-4 ${voxcpmOnnxModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                      <div className="flex items-start gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                            <p className="text-sm font-medium text-slate-200">{voxcpmOnnxModel.name}</p>
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${voxcpmOnnxModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                                : !voxcpmOnnxModel.installed && voxcpmOnnxModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                  : voxcpmOnnxModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                    : voxcpmOnnxModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                      : 'bg-slate-700/60 text-slate-300'
+                              }`}>
+                              {voxcpmOnnxModel.status === 'downloading' ? `Downloading ${clampProgress(voxcpmOnnxModel.progress)}%`
+                                : voxcpmOnnxModel.installed ? 'Installed'
+                                  : voxcpmOnnxModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(voxcpmOnnxModel.progress)}%`
+                                    : voxcpmOnnxModel.status === 'error' ? 'Error' : 'Not installed'}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                            Khmer Voice Clone · 1.9 GB
+                            {voxcpmOnnxModel.hardware
+                              ? voxcpmOnnxModel.hardware.device === 'cuda'
+                                ? ` · GPU: ${voxcpmOnnxModel.hardware.gpu || 'CUDA'}`
+                                : ' · CPU mode (NVIDIA CUDA optional in Step 5)'
+                              : ''}
+                            {voxcpmOnnxModel.installed
+                              ? ` · ${voxcpmOnnxModel.size_mb?.toFixed(0)} MB on disk · offline English & Khmer TTS with voice cloning (Apache-2.0).`
+                              : ' · lightweight int4/fp16 ONNX Runtime build, offline English & Khmer TTS with voice cloning (Apache-2.0).'}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {(voxcpmOnnxModel.status === 'error' || (voxcpmOnnxModel.status === 'not_installed' && voxcpmOnnxModel.downloaded_mb >= 1)) && (
+                            <button
+                              onClick={() => { void runModelAction('dl-voxcpm-onnx', () => downloadVoxcpmOnnx()); }}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              {voxcpmOnnxModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
+                            </button>
+                          )}
+                          {voxcpmOnnxModel.status === 'not_installed' && voxcpmOnnxModel.downloaded_mb < 1 && (
+                            <button
+                              onClick={() => { void runModelAction('dl-voxcpm-onnx', () => downloadVoxcpmOnnx()); }}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              1-Click Install
+                            </button>
+                          )}
+                          {(voxcpmOnnxModel.installed || voxcpmOnnxModel.downloaded_mb >= 1) && voxcpmOnnxModel.status !== 'downloading' && (
+                            <button
+                              onClick={() => void runModelAction('del-voxcpm-onnx', () => deleteVoxcpmOnnx())}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {(voxcpmOnnxModel.status === 'downloading' || (!voxcpmOnnxModel.installed && voxcpmOnnxModel.downloaded_mb >= 1)) && (
+                        <div className="mt-3">
+                          <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                            <div className={`h-full rounded-full transition-all ${voxcpmOnnxModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(voxcpmOnnxModel.progress)}%` }} />
+                          </div>
+                          <p className="mt-1 text-[10px] text-slate-500">{voxcpmOnnxModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(voxcpmOnnxModel.total_mb)} MB{voxcpmOnnxModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                        </div>
+                      )}
+                      {voxcpmOnnxModel.status === 'error' && voxcpmOnnxModel.error && (
+                        <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{voxcpmOnnxModel.error}</p>
+                      )}
+                    </div>
+                  )}
+
+                  {voxcpmModel && (
+                    <div className={`rounded-xl border p-4 ${voxcpmModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                      <div className="flex items-start gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                            <p className="text-sm font-medium text-slate-200">{voxcpmModel.name}</p>
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${voxcpmModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                                : !voxcpmModel.installed && voxcpmModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                  : voxcpmModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                    : voxcpmModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                      : 'bg-slate-700/60 text-slate-300'
+                              }`}>
+                              {voxcpmModel.status === 'downloading' ? `Downloading ${clampProgress(voxcpmModel.progress)}%`
+                                : voxcpmModel.installed ? '✓ Installed'
+                                  : voxcpmModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(voxcpmModel.progress)}%`
+                                    : voxcpmModel.status === 'error' ? 'Error' : 'Not installed'}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                            {voxcpmModel.installed
+                              ? `${voxcpmModel.size_mb?.toFixed(0)} MB · Offline English & Khmer voice (Apache-2.0, commercial use allowed). CPU works but is slow; a CUDA GPU is much faster.`
+                              : `~${(voxcpmModel.total_mb / 1024).toFixed(1)} GB download · offline English & Khmer voice. Apache-2.0 license. Slow on CPU; a CUDA GPU is recommended.`}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {(voxcpmModel.status === 'error' || (voxcpmModel.status === 'not_installed' && voxcpmModel.downloaded_mb >= 1)) && (
+                            <button
+                              onClick={() => { setVoxcpmConfirm(false); void runModelAction('dl-voxcpm2', () => downloadVoxcpm()); }}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              {voxcpmModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
+                            </button>
+                          )}
+                          {voxcpmModel.status === 'not_installed' && voxcpmModel.downloaded_mb < 1 && !voxcpmConfirm && (
+                            <button
+                              onClick={() => setVoxcpmConfirm(true)}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                            >
+                              Download
+                            </button>
+                          )}
+                          {voxcpmModel.status === 'not_installed' && voxcpmModel.downloaded_mb < 1 && voxcpmConfirm && (
+                            <>
+                              <button
+                                onClick={() => { setVoxcpmConfirm(false); void runModelAction('dl-voxcpm2', () => downloadVoxcpm()); }}
+                                disabled={modelBusy !== null}
+                                className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/30 transition disabled:opacity-40"
+                              >
+                                Confirm download (~{(voxcpmModel.total_mb / 1024).toFixed(1)} GB)
+                              </button>
+                              <button
+                                onClick={() => setVoxcpmConfirm(false)}
+                                className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5 transition"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          )}
+                          {(voxcpmModel.installed || voxcpmModel.downloaded_mb >= 1) && voxcpmModel.status !== 'downloading' && (
+                            <button
+                              onClick={() => void runModelAction('del-voxcpm2', () => deleteVoxcpm())}
+                              disabled={modelBusy !== null}
+                              className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {(voxcpmModel.status === 'downloading' || (!voxcpmModel.installed && voxcpmModel.downloaded_mb >= 1)) && (
+                        <div className="mt-3">
+                          <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                            <div className={`h-full rounded-full transition-all ${voxcpmModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(voxcpmModel.progress)}%` }} />
+                          </div>
+                          <p className="mt-1 text-[10px] text-slate-500">{voxcpmModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(voxcpmModel.total_mb)} MB{voxcpmModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                        </div>
+                      )}
+                      {voxcpmModel.status === 'error' && voxcpmModel.error && (
+                        <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{voxcpmModel.error}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* STEP 5: Optional NVIDIA GPU Acceleration Packs */}
+              <section id="models-step-5" className="rounded-2xl border-2 border-cyan-500/35 bg-cyan-500/[0.03] p-4">
+                <div className="mb-3 flex items-center gap-2.5 border-b border-cyan-500/20 pb-2.5">
+                  <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-xs font-bold text-slate-950">5</span>
+                  <div>
+                    <h3 className="text-sm font-semibold text-cyan-200">GPU Acceleration Packs · Optional (បង្កើនល្បឿន NVIDIA CUDA)</h3>
+                    <p className="text-[11px] text-slate-400">Only needed on PCs with an NVIDIA GPU — CPU laptops can skip this section</p>
+                  </div>
+                </div>
+
+                {cudaPack && (
+                  <div className={`mb-3 rounded-xl border p-3 ${cudaPack.status === 'installed' ? 'border-emerald-500/30 bg-emerald-500/5'
+                      : cudaPack.status === 'unavailable' ? 'border-white/10 bg-slate-900/60'
+                        : 'border-white/10 bg-slate-900/80'
+                    }`}>
+                    <div className="flex items-center gap-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-medium text-slate-200">{cudaPack.name}</p>
+                        <p className="text-[10px] text-slate-500">
+                          {cudaPack.gpu
+                            ? `NVIDIA GPU detected: ${cudaPack.gpu.name} · VRAM ${cudaPack.gpu.vram_gb} GB`
+                            : 'No NVIDIA GPU detected on this machine'}
+                          {cudaPack.status === 'installed' && cudaPack.installed
+                            ? ` · pack installed${cudaPack.size_mb ? ` (${(cudaPack.size_mb / 1024).toFixed(1)} GB)` : ''}`
+                            : ''}
+                        </p>
+                        <p className="mt-0.5 text-[10px] text-slate-500">
+                          Accelerates Faster-Whisper transcription and Qwen3 4B translation. VoxCPM uses the GPU when a CUDA build of torch is installed; NLLB and Demucs run on CPU.
+                        </p>
+                      </div>
+                      <span className={`shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold ${cudaPack.status === 'installed' ? 'bg-emerald-500/20 text-emerald-200'
+                          : cudaPack.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                            : cudaPack.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                              : cudaPack.status === 'unavailable' ? 'bg-slate-700/60 text-slate-400'
+                                : 'bg-sky-500/20 text-sky-200'
+                        }`}>
+                        {cudaPack.status === 'unavailable' ? 'No NVIDIA GPU'
+                          : cudaPack.status === 'downloading' ? `Downloading ${clampProgress(cudaPack.progress)}%`
+                            : cudaPack.status === 'installed' ? '✓ Installed'
+                              : cudaPack.status === 'error' ? 'Error'
+                                : 'Ready to download'}
+                      </span>
+                      {(cudaPack.status === 'available' || cudaPack.status === 'error') && (
+                        <button
+                          onClick={() => void runModelAction('dl-gpupack', downloadCudaPack)}
+                          disabled={modelBusy !== null}
+                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                        >
+                          {cudaPack.status === 'error' ? 'Retry' : 'Download'}
+                        </button>
+                      )}
+                      {cudaPack.status === 'installed' && cudaPack.installed && (
+                        <button
+                          onClick={() => void runModelAction('del-gpupack', deleteCudaPack)}
+                          disabled={modelBusy !== null}
+                          className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                    {cudaPack.status === 'downloading' && (
+                      <div className="mt-2">
+                        <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                          <div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500 transition-all" style={{ width: `${clampProgress(cudaPack.progress)}%` }} />
                         </div>
                         <p className="mt-1 text-[10px] text-slate-500">
-                          {model.downloaded_mb.toFixed(0)} MB / ~{Math.round(model.total_mb)} MB{model.status !== 'downloading' ? ' saved — ready to resume' : ''}
+                          {Math.min(Math.round(cudaPack.total_mb), Math.round(cudaPack.downloaded_mb))} MB / ~{Math.round(cudaPack.total_mb)} MB · faster Whisper + Qwen translation on NVIDIA
                         </p>
                       </div>
                     )}
-                    {model.status === 'error' && model.error && (
-                      <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{model.error}</p>
+                    {cudaPack.status === 'error' && cudaPack.error && (
+                      <p className="mt-2 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{cudaPack.error}</p>
+                    )}
+                    {cudaPack.status === 'unavailable' && (
+                      <p className="mt-2 text-[10px] leading-4 text-slate-500">
+                        The pack only helps on machines with an NVIDIA GPU (CUDA 12 driver required). Whisper and Qwen run on CPU otherwise.
+                      </p>
                     )}
                   </div>
-                ))}
-              </div>
+                )}
 
-              {cudaPack && (
-                <div className={`mb-3 rounded-xl border p-3 ${cudaPack.status === 'installed' ? 'border-emerald-500/30 bg-emerald-500/5'
-                    : cudaPack.status === 'unavailable' ? 'border-white/10 bg-slate-900/60'
-                      : 'border-white/10 bg-slate-900/80'
-                  }`}>
-                  <div className="flex items-center gap-3">
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-slate-200">{cudaPack.name}</p>
-                      <p className="text-[10px] text-slate-500">
-                        {cudaPack.gpu
-                          ? `NVIDIA GPU detected: ${cudaPack.gpu.name} · VRAM ${cudaPack.gpu.vram_gb} GB`
-                          : 'No NVIDIA GPU detected on this machine'}
-                        {cudaPack.status === 'installed' && cudaPack.installed
-                          ? ` · pack installed${cudaPack.size_mb ? ` (${(cudaPack.size_mb / 1024).toFixed(1)} GB)` : ''}`
-                          : ''}
-                      </p>
-                      <p className="mt-0.5 text-[10px] text-slate-500">
-                        Accelerates Faster-Whisper transcription and Qwen3 4B translation. VoxCPM uses the GPU when a CUDA build of torch is installed; NLLB and Demucs run on CPU.
-                      </p>
-                    </div>
-                    <span className={`shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold ${cudaPack.status === 'installed' ? 'bg-emerald-500/20 text-emerald-200'
-                        : cudaPack.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                          : cudaPack.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                            : cudaPack.status === 'unavailable' ? 'bg-slate-700/60 text-slate-400'
-                              : 'bg-sky-500/20 text-sky-200'
-                      }`}>
-                      {cudaPack.status === 'unavailable' ? 'No NVIDIA GPU'
-                        : cudaPack.status === 'downloading' ? `Downloading ${clampProgress(cudaPack.progress)}%`
-                          : cudaPack.status === 'installed' ? '✓ Installed'
-                            : cudaPack.status === 'error' ? 'Error'
-                              : 'Ready to download'}
-                    </span>
-                    {(cudaPack.status === 'available' || cudaPack.status === 'error') && (
-                      <button
-                        onClick={() => void runModelAction('dl-gpupack', downloadCudaPack)}
-                        disabled={modelBusy !== null}
-                        className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                      >
-                        {cudaPack.status === 'error' ? 'Retry' : 'Download'}
-                      </button>
-                    )}
-                    {cudaPack.status === 'installed' && cudaPack.installed && (
-                      <button
-                        onClick={() => void runModelAction('del-gpupack', deleteCudaPack)}
-                        disabled={modelBusy !== null}
-                        className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                      >
-                        Delete
-                      </button>
-                    )}
+                <VoxCpmGpuRuntimeCard onNotice={setNotice} />
+                <VoxCpmOnnxGpuRuntimeCard onNotice={setNotice} />
+              </section>
+
+              {/* STEP 6: Storage & Cache */}
+              <section id="models-step-6" className="rounded-2xl border-2 border-slate-600/50 bg-slate-900/50 p-4">
+                <div className="mb-3 flex items-center gap-2.5 border-b border-white/10 pb-2.5">
+                  <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-400 text-xs font-bold text-slate-950">6</span>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-200">Storage &amp; Cache (ទំហំផ្ទុក និងសម្អាត Cache)</h3>
+                    <p className="text-[11px] text-slate-400">Manage shared model disk usage and clear temporary caches</p>
                   </div>
-                  {cudaPack.status === 'downloading' && (
-                    <div className="mt-2">
-                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500 transition-all" style={{ width: `${clampProgress(cudaPack.progress)}%` }} />
-                      </div>
-                      <p className="mt-1 text-[10px] text-slate-500">
-                        {Math.min(Math.round(cudaPack.total_mb), Math.round(cudaPack.downloaded_mb))} MB / ~{Math.round(cudaPack.total_mb)} MB · faster Whisper + Qwen translation on NVIDIA
-                      </p>
-                    </div>
-                  )}
-                  {cudaPack.status === 'error' && cudaPack.error && (
-                    <p className="mt-2 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{cudaPack.error}</p>
-                  )}
-                  {cudaPack.status === 'unavailable' && (
-                    <p className="mt-2 text-[10px] leading-4 text-slate-500">
-                      The pack only helps on machines with an NVIDIA GPU (CUDA 12 driver required). Whisper and Qwen run on CPU otherwise.
+                </div>
+
+                <StorageCleanerPanel
+                  onCleaned={() => {
+                    void useStudioStore.getState().refreshTranslationCache();
+                  }}
+                />
+
+                {(() => {
+                  const storage = useStudioStore.getState().modelStorage;
+                  if (!storage) return null;
+                  return (
+                    <p className="mt-3 text-[10px] text-slate-500">
+                      Storage: {storage.root} · {storage.installed_mb.toFixed(0)} MB used · {storage.free_gb} GB free
                     </p>
-                  )}
-                </div>
-              )}
-
-              <VoxCpmGpuRuntimeCard onNotice={setNotice} />
-
-              {sensevoiceModel && (
-                <div className={`mt-3 rounded-xl border p-4 ${sensevoiceModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
-                  <div className="flex items-start gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <p className="text-sm font-medium text-slate-200">{sensevoiceModel.name}</p>
-                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${sensevoiceModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : !sensevoiceModel.installed && sensevoiceModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
-                              : sensevoiceModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                                : sensevoiceModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                  : 'bg-slate-700/80 text-slate-400'
-                          }`}>
-                          {sensevoiceModel.status === 'downloading' ? `Downloading ${clampProgress(sensevoiceModel.progress)}%`
-                            : sensevoiceModel.installed ? '✓ Installed'
-                              : sensevoiceModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(sensevoiceModel.progress)}%`
-                                : sensevoiceModel.status === 'error' ? 'Error' : 'Not installed'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-400">
-                        {sensevoiceModel.installed
-                          ? `${sensevoiceModel.size_mb?.toFixed(0)} MB · fast CPU Speech-to-Text (~5× faster than Whisper small on Chinese/English/Asian audio).`
-                          : `~${sensevoiceModel.total_mb} MB download · int8 ONNX + Silero VAD, runs fast on CPU without NVIDIA GPU.`}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {(sensevoiceModel.status === 'not_installed' || sensevoiceModel.status === 'error') && (
-                        <button
-                          onClick={() => void runModelAction('dl-sensevoice', downloadSenseVoice)}
-                          disabled={modelBusy !== null}
-                          className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-medium text-slate-950 hover:bg-sky-400 transition disabled:opacity-40"
-                        >
-                          {sensevoiceModel.downloaded_mb >= 1 ? 'Resume' : sensevoiceModel.status === 'error' ? 'Retry' : 'Download'}
-                        </button>
-                      )}
-                      {(sensevoiceModel.installed || sensevoiceModel.downloaded_mb >= 1) && sensevoiceModel.status !== 'downloading' && (
-                        <button
-                          onClick={() => void runModelAction('del-sensevoice', deleteSenseVoice)}
-                          disabled={modelBusy !== null}
-                          className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {(sensevoiceModel.status === 'downloading' || (!sensevoiceModel.installed && sensevoiceModel.downloaded_mb >= 1)) && (
-                    <div className="mt-3">
-                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className={`h-full rounded-full transition-all ${sensevoiceModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(sensevoiceModel.progress)}%` }} />
-                      </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{sensevoiceModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(sensevoiceModel.total_mb)} MB{sensevoiceModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
-                    </div>
-                  )}
-                  {sensevoiceModel.status === 'error' && sensevoiceModel.error && (
-                    <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{sensevoiceModel.error}</p>
-                  )}
-                </div>
-              )}
-
-              {qwenModel && (
-                <div className={`mt-3 rounded-xl border p-4 ${qwenModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
-                  <div className="flex items-start gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <p className="text-sm font-medium text-slate-200">{qwenModel.name}</p>
-                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${qwenModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : !qwenModel.installed && qwenModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
-                              : qwenModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                                : qwenModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                  : 'bg-slate-700/60 text-slate-300'
-                          }`}>
-                          {qwenModel.status === 'downloading' ? `Downloading ${clampProgress(qwenModel.progress)}%`
-                            : qwenModel.installed ? '✓ Installed'
-                              : qwenModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(qwenModel.progress)}%`
-                                : qwenModel.status === 'error' ? 'Error' : 'Not installed'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                        {qwenModel.installed
-                          ? `${qwenModel.size_mb?.toFixed(0)} MB · local translation, works offline`
-                          : `~${qwenModel.total_mb} MB download · local translation engine, works offline`}
-                      </p>
-                      {qwenModel.installed && qwenModel.backend_label && (
-                        <p className={`mt-1 text-[10px] leading-4 ${qwenModel.runtime_problem ? 'text-amber-300/80' : 'text-slate-500'}`}>
-                          {qwenModel.runtime_problem
-                            ? `Cannot start: ${qwenModel.runtime_problem}`
-                            : `Runs on ${qwenModel.backend_label}${qwenModel.backend === 'cpu' ? ' — no NVIDIA GPU needed' : ''}${qwenModel.backend_reason ? ` · ${qwenModel.backend_reason}` : ''}`}
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {(qwenModel.status === 'not_installed' || qwenModel.status === 'error') && (
-                        <button
-                          onClick={() => void runModelAction('dl-qwen', downloadQwen)}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                        >
-                          {qwenModel.downloaded_mb >= 1 ? 'Resume' : qwenModel.status === 'error' ? 'Retry' : 'Download'}
-                        </button>
-                      )}
-                      {(qwenModel.installed || qwenModel.downloaded_mb >= 1) && qwenModel.status !== 'downloading' && (
-                        <button
-                          onClick={() => void runModelAction('del-qwen', deleteQwen)}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {(qwenModel.status === 'downloading' || (!qwenModel.installed && qwenModel.downloaded_mb >= 1)) && (
-                    <div className="mt-3">
-                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className={`h-full rounded-full transition-all ${qwenModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(qwenModel.progress)}%` }} />
-                      </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{qwenModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(qwenModel.total_mb)} MB{qwenModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
-                    </div>
-                  )}
-                  {qwenModel.status === 'error' && qwenModel.error && (
-                    <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{qwenModel.error}</p>
-                  )}
-                </div>
-              )}
-
-              {nllbModel && (
-                <div className={`mt-3 rounded-xl border p-4 ${nllbModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
-                  <div className="flex items-start gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <p className="text-sm font-medium text-slate-200">{nllbModel.name}</p>
-                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${nllbModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : !nllbModel.installed && nllbModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
-                              : nllbModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                                : nllbModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                  : 'bg-slate-700/60 text-slate-300'
-                          }`}>
-                          {nllbModel.status === 'downloading' ? `Downloading ${clampProgress(nllbModel.progress)}%`
-                            : nllbModel.installed ? '✓ Installed'
-                              : nllbModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(nllbModel.progress)}%`
-                                : nllbModel.status === 'error' ? 'Error' : 'Not installed'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                        {nllbModel.installed
-                          ? `${nllbModel.size_mb?.toFixed(0)} MB · offline translation. Choose it in Translation engine.`
-                          : `~${nllbModel.total_mb} MB download · offline translation, 200 languages. Research model, non-commercial license (cc-by-nc-4.0).`}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {(nllbModel.status === 'error' || (nllbModel.status === 'not_installed' && nllbModel.downloaded_mb >= 1)) && (
-                        <button
-                          onClick={() => { setNllbConfirm(false); void runModelAction('dl-nllb', downloadNllb); }}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                        >
-                          {nllbModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
-                        </button>
-                      )}
-                      {nllbModel.status === 'not_installed' && nllbModel.downloaded_mb < 1 && !nllbConfirm && (
-                        <button
-                          onClick={() => setNllbConfirm(true)}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                        >
-                          Download
-                        </button>
-                      )}
-                      {nllbModel.status === 'not_installed' && nllbModel.downloaded_mb < 1 && nllbConfirm && (
-                        <>
-                          <button
-                            onClick={() => { setNllbConfirm(false); void runModelAction('dl-nllb', downloadNllb); }}
-                            disabled={modelBusy !== null}
-                            className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/30 transition disabled:opacity-40"
-                          >
-                            Confirm download (~{(nllbModel.total_mb / 1024).toFixed(1)} GB)
-                          </button>
-                          <button
-                            onClick={() => setNllbConfirm(false)}
-                            className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5 transition"
-                          >
-                            Cancel
-                          </button>
-                        </>
-                      )}
-                      {(nllbModel.installed || nllbModel.downloaded_mb >= 1) && nllbModel.status !== 'downloading' && (
-                        <button
-                          onClick={() => void runModelAction('del-nllb', deleteNllb)}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {(nllbModel.status === 'downloading' || (!nllbModel.installed && nllbModel.downloaded_mb >= 1)) && (
-                    <div className="mt-3">
-                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className={`h-full rounded-full transition-all ${nllbModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(nllbModel.progress)}%` }} />
-                      </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{nllbModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(nllbModel.total_mb)} MB{nllbModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
-                    </div>
-                  )}
-                  {nllbModel.status === 'error' && nllbModel.error && (
-                    <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{nllbModel.error}</p>
-                  )}
-                </div>
-              )}
-              {genderModel && (
-                <div className={`mt-3 rounded-xl border p-4 ${genderModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
-                  <div className="flex items-start gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <p className="text-sm font-medium text-slate-200">{genderModel.name}</p>
-                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${genderModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : !genderModel.installed && genderModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
-                              : genderModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                                : genderModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                  : 'bg-slate-700/60 text-slate-300'
-                          }`}>
-                          {genderModel.status === 'downloading' ? `Downloading ${clampProgress(genderModel.progress)}%`
-                            : genderModel.installed ? '✓ Installed'
-                              : genderModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(genderModel.progress)}%`
-                                : genderModel.status === 'error' ? 'Error' : 'Not installed'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                        {genderModel.installed
-                          ? `${genderModel.size_mb?.toFixed(0)} MB · hears male/female in Detect Speakers, so Mixed voice and Character voices pick correctly every time.`
-                          : `~${genderModel.total_mb} MB download · classifies male/female per speaker in Detect Speakers, so Mixed voice dubs each speaker in the correct voice (pitch fallback untouched). MIT license.`}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {(genderModel.status === 'error' || (genderModel.status === 'not_installed' && genderModel.downloaded_mb >= 1)) && (
-                        <button
-                          onClick={() => { setGenderConfirm(false); void runModelAction('dl-gender', downloadGender); }}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                        >
-                          {genderModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
-                        </button>
-                      )}
-                      {genderModel.status === 'not_installed' && genderModel.downloaded_mb < 1 && !genderConfirm && (
-                        <button
-                          onClick={() => setGenderConfirm(true)}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                        >
-                          Download
-                        </button>
-                      )}
-                      {genderModel.status === 'not_installed' && genderModel.downloaded_mb < 1 && genderConfirm && (
-                        <>
-                          <button
-                            onClick={() => { setGenderConfirm(false); void runModelAction('dl-gender', downloadGender); }}
-                            disabled={modelBusy !== null}
-                            className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/30 transition disabled:opacity-40"
-                          >
-                            Confirm download (~{genderModel.total_mb} MB)
-                          </button>
-                          <button
-                            onClick={() => setGenderConfirm(false)}
-                            className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5 transition"
-                          >
-                            Cancel
-                          </button>
-                        </>
-                      )}
-                      {(genderModel.installed || genderModel.downloaded_mb >= 1) && genderModel.status !== 'downloading' && (
-                        <button
-                          onClick={() => void runModelAction('del-gender', deleteGender)}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {(genderModel.status === 'downloading' || (!genderModel.installed && genderModel.downloaded_mb >= 1)) && (
-                    <div className="mt-3">
-                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className={`h-full rounded-full transition-all ${genderModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(genderModel.progress)}%` }} />
-                      </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{genderModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(genderModel.total_mb)} MB{genderModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
-                    </div>
-                  )}
-                  {genderModel.status === 'error' && genderModel.error && (
-                    <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{genderModel.error}</p>
-                  )}
-                </div>
-              )}
-              {demucsModel && (
-                <div className={`mt-3 rounded-xl border p-4 ${demucsModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
-                  <div className="flex items-start gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <p className="text-sm font-medium text-slate-200">{demucsModel.name}</p>
-                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${demucsModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : !demucsModel.installed && demucsModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
-                              : demucsModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                                : demucsModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                  : 'bg-slate-700/60 text-slate-300'
-                          }`}>
-                          {demucsModel.status === 'downloading' ? `Downloading ${clampProgress(demucsModel.progress)}%`
-                            : demucsModel.installed ? '✓ Installed'
-                              : demucsModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(demucsModel.progress)}%`
-                                : demucsModel.status === 'error' ? 'Error' : 'Not installed'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                        {demucsModel.installed
-                          ? `${demucsModel.size_mb?.toFixed(0)} MB · splits voice, music and sound effects, works offline`
-                          : `~${demucsModel.total_mb} MB download · required for "Extract voice & effects", works offline after install`}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {(demucsModel.status === 'not_installed' || demucsModel.status === 'error') && (
-                        <button
-                          onClick={() => void runModelAction('dl-demucs', downloadDemucs)}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                        >
-                          {demucsModel.downloaded_mb >= 1 ? 'Resume' : demucsModel.status === 'error' ? 'Retry' : 'Download'}
-                        </button>
-                      )}
-                      {(demucsModel.installed || demucsModel.downloaded_mb >= 1) && demucsModel.status !== 'downloading' && (
-                        <button
-                          onClick={() => void runModelAction('del-demucs', deleteDemucs)}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {(demucsModel.status === 'downloading' || (!demucsModel.installed && demucsModel.downloaded_mb >= 1)) && (
-                    <div className="mt-3">
-                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className={`h-full rounded-full transition-all ${demucsModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(demucsModel.progress)}%` }} />
-                      </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{demucsModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(demucsModel.total_mb)} MB{demucsModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
-                    </div>
-                  )}
-                  {demucsModel.status === 'error' && demucsModel.error && (
-                    <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{demucsModel.error}</p>
-                  )}
-                </div>
-              )}
-
-              {voxcpmModel && (
-                <div className={`mt-3 rounded-xl border p-4 ${voxcpmModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
-                  <div className="flex items-start gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <p className="text-sm font-medium text-slate-200">{voxcpmModel.name}</p>
-                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${voxcpmModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : !voxcpmModel.installed && voxcpmModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
-                              : voxcpmModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                                : voxcpmModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                  : 'bg-slate-700/60 text-slate-300'
-                          }`}>
-                          {voxcpmModel.status === 'downloading' ? `Downloading ${clampProgress(voxcpmModel.progress)}%`
-                            : voxcpmModel.installed ? '✓ Installed'
-                              : voxcpmModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(voxcpmModel.progress)}%`
-                                : voxcpmModel.status === 'error' ? 'Error' : 'Not installed'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                        {voxcpmModel.installed
-                          ? `${voxcpmModel.size_mb?.toFixed(0)} MB · Offline English & Khmer voice (Apache-2.0, commercial use allowed). CPU works but is slow; a CUDA GPU is much faster.`
-                          : `~${(voxcpmModel.total_mb / 1024).toFixed(1)} GB download · offline English & Khmer voice. Apache-2.0 license. Slow on CPU; a CUDA GPU is recommended.`}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {(voxcpmModel.status === 'error' || (voxcpmModel.status === 'not_installed' && voxcpmModel.downloaded_mb >= 1)) && (
-                        <button
-                          onClick={() => { setVoxcpmConfirm(false); void runModelAction('dl-voxcpm2', () => downloadVoxcpm()); }}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                        >
-                          {voxcpmModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
-                        </button>
-                      )}
-                      {voxcpmModel.status === 'not_installed' && voxcpmModel.downloaded_mb < 1 && !voxcpmConfirm && (
-                        <button
-                          onClick={() => setVoxcpmConfirm(true)}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                        >
-                          Download
-                        </button>
-                      )}
-                      {voxcpmModel.status === 'not_installed' && voxcpmModel.downloaded_mb < 1 && voxcpmConfirm && (
-                        <>
-                          <button
-                            onClick={() => { setVoxcpmConfirm(false); void runModelAction('dl-voxcpm2', () => downloadVoxcpm()); }}
-                            disabled={modelBusy !== null}
-                            className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/30 transition disabled:opacity-40"
-                          >
-                            Confirm download (~{(voxcpmModel.total_mb / 1024).toFixed(1)} GB)
-                          </button>
-                          <button
-                            onClick={() => setVoxcpmConfirm(false)}
-                            className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5 transition"
-                          >
-                            Cancel
-                          </button>
-                        </>
-                      )}
-                      {(voxcpmModel.installed || voxcpmModel.downloaded_mb >= 1) && voxcpmModel.status !== 'downloading' && (
-                        <button
-                          onClick={() => void runModelAction('del-voxcpm2', () => deleteVoxcpm())}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {(voxcpmModel.status === 'downloading' || (!voxcpmModel.installed && voxcpmModel.downloaded_mb >= 1)) && (
-                    <div className="mt-3">
-                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className={`h-full rounded-full transition-all ${voxcpmModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(voxcpmModel.progress)}%` }} />
-                      </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{voxcpmModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(voxcpmModel.total_mb)} MB{voxcpmModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
-                    </div>
-                  )}
-                  {voxcpmModel.status === 'error' && voxcpmModel.error && (
-                    <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{voxcpmModel.error}</p>
-                  )}
-                </div>
-              )}
-
-              {voxcpmOnnxModel && (
-                <div className={`mt-3 rounded-xl border p-4 ${voxcpmOnnxModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
-                  <div className="flex items-start gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        <p className="text-sm font-medium text-slate-200">{voxcpmOnnxModel.name}</p>
-                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${voxcpmOnnxModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                            : !voxcpmOnnxModel.installed && voxcpmOnnxModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
-                              : voxcpmOnnxModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                                : voxcpmOnnxModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                  : 'bg-slate-700/60 text-slate-300'
-                          }`}>
-                          {voxcpmOnnxModel.status === 'downloading' ? `Downloading ${clampProgress(voxcpmOnnxModel.progress)}%`
-                            : voxcpmOnnxModel.installed ? 'Installed'
-                              : voxcpmOnnxModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(voxcpmOnnxModel.progress)}%`
-                                : voxcpmOnnxModel.status === 'error' ? 'Error' : 'Not installed'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                        Khmer Voice Clone · 1.9 GB
-                        {voxcpmOnnxModel.hardware
-                          ? voxcpmOnnxModel.hardware.device === 'cuda'
-                            ? ` · GPU: ${voxcpmOnnxModel.hardware.gpu || 'CUDA'}`
-                            : ' · CPU mode (NVIDIA CUDA optional below)'
-                          : ''}
-                        {voxcpmOnnxModel.installed
-                          ? ` · ${voxcpmOnnxModel.size_mb?.toFixed(0)} MB on disk · offline English & Khmer TTS with voice cloning (Apache-2.0).`
-                          : ' · lightweight int4/fp16 ONNX Runtime build, offline English & Khmer TTS with voice cloning (Apache-2.0).'}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {(voxcpmOnnxModel.status === 'error' || (voxcpmOnnxModel.status === 'not_installed' && voxcpmOnnxModel.downloaded_mb >= 1)) && (
-                        <button
-                          onClick={() => { void runModelAction('dl-voxcpm-onnx', () => downloadVoxcpmOnnx()); }}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                        >
-                          {voxcpmOnnxModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
-                        </button>
-                      )}
-                      {voxcpmOnnxModel.status === 'not_installed' && voxcpmOnnxModel.downloaded_mb < 1 && (
-                        <button
-                          onClick={() => { void runModelAction('dl-voxcpm-onnx', () => downloadVoxcpmOnnx()); }}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                        >
-                          1-Click Install
-                        </button>
-                      )}
-                      {(voxcpmOnnxModel.installed || voxcpmOnnxModel.downloaded_mb >= 1) && voxcpmOnnxModel.status !== 'downloading' && (
-                        <button
-                          onClick={() => void runModelAction('del-voxcpm-onnx', () => deleteVoxcpmOnnx())}
-                          disabled={modelBusy !== null}
-                          className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {(voxcpmOnnxModel.status === 'downloading' || (!voxcpmOnnxModel.installed && voxcpmOnnxModel.downloaded_mb >= 1)) && (
-                    <div className="mt-3">
-                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                        <div className={`h-full rounded-full transition-all ${voxcpmOnnxModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(voxcpmOnnxModel.progress)}%` }} />
-                      </div>
-                      <p className="mt-1 text-[10px] text-slate-500">{voxcpmOnnxModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(voxcpmOnnxModel.total_mb)} MB{voxcpmOnnxModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
-                    </div>
-                  )}
-                  {voxcpmOnnxModel.status === 'error' && voxcpmOnnxModel.error && (
-                    <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{voxcpmOnnxModel.error}</p>
-                  )}
-                </div>
-              )}
-
-              <VoxCpmOnnxGpuRuntimeCard onNotice={setNotice} />
-
-
-              <div className="mt-4 rounded-xl border border-white/10 bg-slate-900/80 p-3">
-                <p className="mb-2 text-[10px] uppercase tracking-[0.18em] text-slate-500">Transcription settings</p>
-                <div className="flex flex-wrap items-end gap-3">
-                  <label className="text-xs text-slate-400">
-                    Processor
-                    <select
-                      value={hardware?.device ?? 'auto'}
-                      onChange={(event) => { void runModelAction(`device-${event.target.value}`, () => setDevice(event.target.value as 'auto' | 'cuda' | 'cpu')); }}
-                      className="mt-1 block w-44 rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
-                    >
-                      <option value="auto">Auto — use GPU if available</option>
-                      <option value="cuda">GPU (CUDA)</option>
-                      <option value="cpu">CPU only</option>
-                    </select>
-                  </label>
-                  <label className="text-xs text-slate-400">
-                    Language
-                    <select
-                      value={transcribeLanguage}
-                      onChange={(event) => { setTranscribeLanguage(event.target.value); localStorage.setItem('dubvibe-transcribe-language', event.target.value); }}
-                      className="mt-1 block w-40 rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
-                    >
-                      <option value="">Auto-detect</option>
-                      <option value="en">English</option>
-                      <option value="km">Khmer</option>
-                      <option value="fr">French</option>
-                      <option value="es">Spanish</option>
-                      <option value="zh">Chinese</option>
-                      <option value="ja">Japanese</option>
-                      <option value="ko">Korean</option>
-                      <option value="th">Thai</option>
-                      <option value="vi">Vietnamese</option>
-                      <option value="de">German</option>
-                      <option value="pt">Portuguese</option>
-                      <option value="ru">Russian</option>
-                      <option value="ar">Arabic</option>
-                      <option value="hi">Hindi</option>
-                      <option value="id">Indonesian</option>
-                    </select>
-                  </label>
-                  <label className="text-xs text-slate-400">
-                    Beam size
-                    <input
-                      type="number"
-                      min={1}
-                      max={10}
-                      value={beamSize}
-                      onChange={(event) => {
-                        const size = Math.max(1, Math.min(10, Number(event.target.value) || 5));
-                        setBeamSize(size);
-                        localStorage.setItem('dubvibe-beam-size', String(size));
-                      }}
-                      className="mt-1 block w-20 rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
-                    />
-                  </label>
-                  <p className="flex-1 text-[10px] leading-4 text-slate-500">
-                    Processor applies to transcription, audio separation, and translation. VAD, temperature fallback, and hallucination filtering are always on. The selected model is used by both the web UI and the desktop app.
-                  </p>
-                </div>
-              </div>
-
-              <StorageCleanerPanel
-                onCleaned={() => {
-                  void useStudioStore.getState().refreshTranslationCache();
-                }}
-              />
-
-              {(() => {
-                const storage = useStudioStore.getState().modelStorage;
-                if (!storage) return null;
-                return (
-                  <p className="mt-4 text-[10px] text-slate-500">
-                    Storage: {storage.root} · {storage.installed_mb.toFixed(0)} MB used · {storage.free_gb} GB free
-                  </p>
-                );
-              })()}
+                  );
+                })()}
+              </section>
             </div>
           </div>
         </div>

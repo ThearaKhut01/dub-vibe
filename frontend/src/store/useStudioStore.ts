@@ -103,6 +103,8 @@ interface StudioState {
   setSttEngine: (engine: 'faster-whisper' | 'sensevoice') => Promise<void>;
   downloadSenseVoice: () => Promise<void>;
   deleteSenseVoice: () => Promise<void>;
+  loadSenseVoice: () => Promise<void>;
+  unloadSenseVoice: () => Promise<void>;
   setDevice: (device: 'auto' | 'cuda' | 'cpu') => Promise<void>;
   cancelTranscription: () => Promise<void>;
   cancelDubbing: () => Promise<void>;
@@ -617,6 +619,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete SenseVoiceSmall (HTTP ${response.status})`);
     }
+    await get().refreshModels();
+  },
+  loadSenseVoice: async () => {
+    get().appendLog('Loading SenseVoiceSmall into memory...');
+    const response = await fetchWithTimeout(`${apiBase}/api/models/sensevoice/load`, { method: 'POST' }, SLOW_REQUEST_TIMEOUT_MS);
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      get().appendLog(problem.detail ?? `Unable to load SenseVoiceSmall (HTTP ${response.status})`, 'error');
+      throw new Error(problem.detail ?? `Unable to load SenseVoiceSmall (HTTP ${response.status})`);
+    }
+    get().appendLog('Model loaded: SenseVoiceSmall (ONNX CPU)', 'success');
+    await get().refreshModels();
+  },
+  unloadSenseVoice: async () => {
+    await fetchWithTimeout(`${apiBase}/api/models/sensevoice/unload`, { method: 'POST' });
+    get().appendLog('Model unloaded from memory: SenseVoiceSmall');
     await get().refreshModels();
   },
   setDevice: async (device) => {

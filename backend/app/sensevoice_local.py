@@ -126,6 +126,11 @@ def download_with_progress(progress_cb: Callable[[int], None] | None = None) -> 
         progress_cb(100)
 
 
+def is_loaded() -> bool:
+    with _LOCK:
+        return _LOADED_RECOGNIZER is not None
+
+
 def unload() -> None:
     global _LOADED_RECOGNIZER, _LOADED_LANG
     with _LOCK:

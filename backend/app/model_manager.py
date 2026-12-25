@@ -780,10 +780,13 @@ def sensevoice_status() -> dict:
 
     job = _DOWNLOADS.get(SENSEVOICE_JOB_ID)
     installed = sensevoice_local.is_installed()
+    loaded = sensevoice_local.is_loaded()
     if job and job.get('status') == 'downloading':
         status = 'downloading'
     elif job and job.get('status') == 'error':
         status = 'error'
+    elif loaded:
+        status = 'loaded'
     elif installed:
         status = 'installed'
     else:
@@ -798,7 +801,7 @@ def sensevoice_status() -> dict:
         'name': 'SenseVoiceSmall (Fast ONNX CPU · CN/EN/JA/KO)',
         'repo': sensevoice_local.SENSEVOICE_REPO_ID,
         'installed': installed,
-        'loaded': False,
+        'loaded': loaded,
         'selected': selected_stt_engine() == 'sensevoice',
         'status': status,
         'progress': progress,
@@ -854,6 +857,22 @@ def delete_sensevoice() -> None:
         sensevoice_local.unload()
         _DOWNLOADS.pop(SENSEVOICE_JOB_ID, None)
     shutil.rmtree(sensevoice_local.sensevoice_dir(), ignore_errors=True)
+
+
+def load_sensevoice() -> dict:
+    from . import sensevoice_local
+
+    if not sensevoice_local.is_installed():
+        raise ValueError('SenseVoiceSmall is not installed. Download it first.')
+    sensevoice_local.get_recognizer('auto')
+    save_settings({'stt_engine': 'sensevoice'})
+    return {'status': 'loaded', 'id': SENSEVOICE_JOB_ID, 'device': 'cpu', 'compute': 'int8-onnx'}
+
+
+def unload_sensevoice() -> None:
+    from . import sensevoice_local
+
+    sensevoice_local.unload()
 
 
 def ensure_sensevoice_ready(progress_cb=None) -> tuple[str, str]:

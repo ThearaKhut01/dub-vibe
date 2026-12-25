@@ -577,6 +577,23 @@ async def delete_sensevoice_model() -> dict[str, str]:
     return {'status': 'ok', 'deleted': model_manager.SENSEVOICE_JOB_ID}
 
 
+@app.post('/api/models/sensevoice/load')
+async def load_sensevoice_model() -> dict[str, Any]:
+    try:
+        result = await run_in_threadpool(model_manager.load_sensevoice)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+    return {'status': 'ok', 'model': model_manager.SENSEVOICE_JOB_ID, **result}
+
+
+@app.post('/api/models/sensevoice/unload')
+async def unload_sensevoice_model() -> dict[str, str]:
+    model_manager.unload_sensevoice()
+    return {'status': 'ok', 'unloaded': model_manager.SENSEVOICE_JOB_ID}
+
+
 @app.post('/api/models/demucs/download')
 async def download_demucs_model() -> dict[str, Any]:
     try:
