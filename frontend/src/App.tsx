@@ -4621,7 +4621,7 @@ function App() {
                           : ''}
                       </p>
                       <p className="mt-0.5 text-[10px] text-slate-500">
-                        Accelerates Faster-Whisper transcription and Qwen3 4B translation. VoxCPM uses the GPU when a CUDA build of torch is installed; MMS, NLLB, and Demucs run on CPU.
+                        Accelerates Faster-Whisper transcription and Qwen3 4B translation. VoxCPM uses the GPU when a CUDA build of torch is installed; NLLB and Demucs run on CPU.
                       </p>
                     </div>
                     <span className={`shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold ${cudaPack.status === 'installed' ? 'bg-emerald-500/20 text-emerald-200'

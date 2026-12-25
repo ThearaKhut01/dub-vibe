@@ -2,7 +2,7 @@
 
 Each translated line is synthesized with VoxCPM2 in clone mode. The reference clip is cut
 from the project's source audio at the speaker's own speech, so the output keeps that voice.
-The result uses the same `audio_segments` shape as the Edge/MMS dub path, so overlap fitting
+The result uses the same `audio_segments` shape as the Edge dub path, so overlap fitting
 and export work unchanged. The engine is selected in DUB mode as `voxcpm_clone`.
 
 VoxCPM2 is only verified for English in this app (see voxcpm_local.VERIFIED_LANGUAGE_CODES),

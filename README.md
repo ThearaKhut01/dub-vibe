@@ -102,7 +102,7 @@ Choose **VoxCPM2 Voice Clone (English, own voice)** in the DUB mode voice engine
 - Requires the VoxCPM2 model (download it in AI Models) and FFmpeg.
 - Generation is verified for English. Speed on CPU is roughly 40–80 seconds per short line; an NVIDIA GPU with a CUDA build of torch is much faster.
 
-**GPU Acceleration Pack (NVIDIA CUDA 12):** on a machine with an NVIDIA GPU the pack speeds up Faster-Whisper transcription and adds the CUDA build of llama.cpp, so Qwen3 4B translation runs on the GPU too. VoxCPM uses the GPU when a CUDA build of torch is installed. MMS, NLLB, and Demucs run on CPU.
+**GPU Acceleration Pack (NVIDIA CUDA 12):** on a machine with an NVIDIA GPU the pack speeds up Faster-Whisper transcription and adds the CUDA build of llama.cpp, so Qwen3 4B translation runs on the GPU too. VoxCPM uses the GPU when a CUDA build of torch is installed. NLLB and Demucs run on CPU.
 
 **Qwen3 4B on any laptop:** the app ships a **CPU-only** llama.cpp build, so Qwen3 4B starts and translates on machines without an NVIDIA GPU (roughly 3–8 s per subtitle line on a 4-core laptop; lines run one at a time with below-normal thread priority, and the model is unloaded five minutes after the last line so it does not sit in RAM). On an NVIDIA machine the GPU Acceleration Pack adds the matching CUDA build and the same app uses it automatically; if that backend cannot load, the app falls back to the CPU build and says why in AI Models. The model card shows which backend will run (CPU or NVIDIA GPU).
 
@@ -119,8 +119,6 @@ Open **AI Models** in the header to manage Faster-Whisper transcription models �
 **Voice Gender Classifier (optional, ~60 MB):** the `JaesungHuh/voice-gender-classifier` model (ECAPA-TDNN, MIT, ~60 MB) powers male/female detection during Detect Speakers, so Mixed voice and Character voices pick the correct dub voice from what each speaker actually sounds like (the median-pitch F0 heuristic stays as the fallback). It downloads automatically on the first Detect Speakers run and is also installable/deletable from the AI Models panel.
 
 **VoxCPM2 offline voice (optional, English):** the `openbmb/VoxCPM2` model (2B parameters, Apache-2.0, about 4.7 GB) is stored under `models\voxcpm\VoxCPM2`. It is chosen explicitly in the TTS provider list and runs fully offline. Only English has been verified to produce intelligible speech here; Khmer and Thai came out garbled in testing, so VoxCPM2 is not offered for those languages. It runs on CPU but is slow (about 40 s per short line on a CPU-only machine); an NVIDIA GPU is recommended. Install its runtime with `npm run setup:backend`, which installs `voxcpm` without upgrading the pinned stack.
-
-**Khmer offline voice (optional):** the fine-tuned `khmerttsopensource/khmer-tts` model (MMS-VITS, about 320 MB) is stored under `models\mms-tts\mms-tts-khm`. It is used only for Khmer, only after Edge TTS fails, and runs fully offline. Its license is **cc-by-nc-4.0 (non-commercial)**, so do not use it in commercial deployments.
 
 ## Chrome profiles (Gemini web)
 
