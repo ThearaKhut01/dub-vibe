@@ -72,6 +72,32 @@ class Design:
     blur_w: float = 0.9
     blur_h: float = 0.14
     blur_strength: float = 20.0
+    # Custom brand/watermark text overlay (supports clear <-> blur + resize + drag).
+    text_enabled: bool = False
+    text_content: str = ''
+    text_x: float = 0.5
+    text_y: float = 0.10
+    text_size: float = 0.045
+    text_color: str = '#ffffff'
+    text_opacity: float = 1.0
+    text_blur: float = 0.0
+    # Uploaded logo image overlay (PNG/JPG/WebP, supports clear <-> blur + resize + drag).
+    logo_enabled: bool = False
+    logo_filename: str = ''
+    logo_x: float = 0.85
+    logo_y: float = 0.10
+    logo_size: float = 0.18
+    logo_opacity: float = 1.0
+    logo_blur: float = 0.0
+    # Uploaded sponsor PiP video overlay (MP4/MOV/WebM, supports clear <-> blur + resize + drag).
+    sponsor_enabled: bool = False
+    sponsor_filename: str = ''
+    sponsor_x: float = 0.80
+    sponsor_y: float = 0.24
+    sponsor_size: float = 0.30
+    sponsor_opacity: float = 1.0
+    sponsor_blur: float = 0.0
+    sponsor_loop: bool = True
 
     @property
     def has_transform(self) -> bool:
@@ -125,6 +151,9 @@ def normalize_design(payload: Any) -> Design | None:
     video = payload.get('video') if isinstance(payload.get('video'), dict) else {}
     subtitle = payload.get('subtitle') if isinstance(payload.get('subtitle'), dict) else {}
     blur = payload.get('blur_box') if isinstance(payload.get('blur_box'), dict) else {}
+    text_ov = payload.get('text_overlay') if isinstance(payload.get('text_overlay'), dict) else {}
+    logo_ov = payload.get('logo_overlay') if isinstance(payload.get('logo_overlay'), dict) else {}
+    sponsor_ov = payload.get('sponsor_overlay') if isinstance(payload.get('sponsor_overlay'), dict) else {}
 
     subtitle_style = str(subtitle.get('style') or 'default').strip().lower()
     if subtitle_style not in CAPTION_STYLES:
@@ -155,6 +184,29 @@ def normalize_design(payload: Any) -> Design | None:
         blur_w=_clamp(_number(blur.get('w'), 0.9), 0.02, 1.0),
         blur_h=_clamp(_number(blur.get('h'), 0.14), 0.02, 1.0),
         blur_strength=_clamp(_number(blur.get('strength'), 20.0), 0.0, 50.0),
+        text_enabled=_flag(text_ov.get('enabled')),
+        text_content=str(text_ov.get('text') or '').strip()[:240],
+        text_x=_clamp(_number(text_ov.get('x'), 0.5), 0.0, 1.0),
+        text_y=_clamp(_number(text_ov.get('y'), 0.10), 0.0, 1.0),
+        text_size=_clamp(_number(text_ov.get('size'), 0.045), 0.015, 0.18),
+        text_color=_colour(text_ov.get('color'), '#ffffff'),
+        text_opacity=_clamp(_number(text_ov.get('opacity'), 1.0), 0.1, 1.0),
+        text_blur=_clamp(_number(text_ov.get('blur'), 0.0), 0.0, 20.0),
+        logo_enabled=_flag(logo_ov.get('enabled')),
+        logo_filename=str(logo_ov.get('filename') or '').strip(),
+        logo_x=_clamp(_number(logo_ov.get('x'), 0.85), 0.0, 1.0),
+        logo_y=_clamp(_number(logo_ov.get('y'), 0.10), 0.0, 1.0),
+        logo_size=_clamp(_number(logo_ov.get('size'), 0.18), 0.05, 0.80),
+        logo_opacity=_clamp(_number(logo_ov.get('opacity'), 1.0), 0.1, 1.0),
+        logo_blur=_clamp(_number(logo_ov.get('blur'), 0.0), 0.0, 25.0),
+        sponsor_enabled=_flag(sponsor_ov.get('enabled')),
+        sponsor_filename=str(sponsor_ov.get('filename') or '').strip(),
+        sponsor_x=_clamp(_number(sponsor_ov.get('x'), 0.80), 0.0, 1.0),
+        sponsor_y=_clamp(_number(sponsor_ov.get('y'), 0.24), 0.0, 1.0),
+        sponsor_size=_clamp(_number(sponsor_ov.get('size'), 0.30), 0.08, 0.90),
+        sponsor_opacity=_clamp(_number(sponsor_ov.get('opacity'), 1.0), 0.1, 1.0),
+        sponsor_blur=_clamp(_number(sponsor_ov.get('blur'), 0.0), 0.0, 25.0),
+        sponsor_loop=_flag(sponsor_ov.get('loop', True)),
     )
 
 
@@ -183,7 +235,9 @@ def _even(value: float) -> int:
 
 
 def frame_filter_graph(design: Design, width: int, height: int, *,
-                       caption_file: str | None = None) -> tuple[str, str]:
+                       caption_file: str | None = None,
+                       logo_input_idx: int | None = None,
+                       sponsor_input_idx: int | None = None) -> tuple[str, str]:
     """Filter graph turning ``[0:v]`` into the designed frame at width×height.
 
     Returns (filter_complex, output_label). The graph ends with the caption burn
@@ -249,6 +303,37 @@ def frame_filter_graph(design: Design, width: int, height: int, *,
             )
             chains.append(f'[bmain][bblur]overlay={box_x}:{box_y}[vbox]')
             final = '[vbox]'
+
+    # Logo image overlay (PNG/JPG/WebP): scaled by normalised width, optional clear<->blur + opacity.
+    if design.logo_enabled and logo_input_idx is not None:
+        logo_w = _even(design.logo_size * width)
+        logo_filters = [f'scale={logo_w}:-2', 'format=rgba']
+        if design.logo_blur > 0.01:
+            sigma = max(0.5, design.logo_blur * width / 720.0)
+            logo_filters.append(f'gblur=sigma={sigma:.2f}')
+        if design.logo_opacity < 0.999:
+            logo_filters.append(f'colorchannelmixer=aa={design.logo_opacity:.3f}')
+        lx = int(round(design.logo_x * width))
+        ly = int(round(design.logo_y * height))
+        chains.append(f'[{logo_input_idx}:v]{",".join(logo_filters)}[logo_ov]')
+        chains.append(f'{final}[logo_ov]overlay=x={lx}-w/2:y={ly}-h/2:format=auto[vlogo]')
+        final = '[vlogo]'
+
+    # Sponsor PiP video overlay: scaled by normalised width, optional clear<->blur + opacity.
+    if design.sponsor_enabled and sponsor_input_idx is not None:
+        sp_w = _even(design.sponsor_size * width)
+        sp_filters = [f'scale={sp_w}:-2', 'format=rgba']
+        if design.sponsor_blur > 0.01:
+            sigma = max(0.5, design.sponsor_blur * width / 720.0)
+            sp_filters.append(f'gblur=sigma={sigma:.2f}')
+        if design.sponsor_opacity < 0.999:
+            sp_filters.append(f'colorchannelmixer=aa={design.sponsor_opacity:.3f}')
+        sx = int(round(design.sponsor_x * width))
+        sy = int(round(design.sponsor_y * height))
+        sp_end = 'shortest=1' if design.sponsor_loop else 'eof_action=pass:shortest=0'
+        chains.append(f'[{sponsor_input_idx}:v]{",".join(sp_filters)}[sponsor_ov]')
+        chains.append(f'{final}[sponsor_ov]overlay=x={sx}-w/2:y={sy}-h/2:format=auto:{sp_end}[vsponsor]')
+        final = '[vsponsor]'
 
     chains.append(
         f'{final}format=yuv420p'
@@ -472,8 +557,21 @@ def _typewriter_ass_text(wrapped_text: str, duration_sec: float) -> str:
     return r'\N'.join(out_lines)
 
 
+def _hex_to_ass_bgr(hex_color: str, default: str = '&H00FFFFFF&') -> str:
+    clean = str(hex_color or '').strip().lstrip('#')
+    if len(clean) != 6:
+        return default
+    try:
+        r = int(clean[0:2], 16)
+        g = int(clean[2:4], 16)
+        b = int(clean[4:6], 16)
+        return _ass_bgr(r, g, b)
+    except ValueError:
+        return default
+
+
 def caption_ass(segments: Iterable[dict[str, Any]], width: int, height: int,
-                design: Design) -> str:
+                design: Design, *, include_captions: bool = True) -> str:
     """An ASS subtitle file placed exactly where the preview draws the caption.
 
     PlayRes is the final frame, so ``\\pos`` and the font size are the same
@@ -586,10 +684,46 @@ def caption_ass(segments: Iterable[dict[str, Any]], width: int, height: int,
         'BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, '
         'BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
         *style_lines,
+    ]
+
+    # Optional persistent custom brand/watermark text overlay (supports clear <-> blur + resize).
+    has_brand_text = bool(design.text_enabled and design.text_content.strip())
+    if has_brand_text:
+        brand_sea = _has_sea_script(design.text_content)
+        brand_font = 'Leelawadee UI' if brand_sea else 'Arial'
+        brand_css_px = max(8.0, design.text_size * height)
+        brand_fs = max(8, int(round(brand_css_px * (1.33 if brand_sea else 1.12))))
+        brand_outline = max(1, int(round(brand_css_px * 0.06)))
+        brand_color = _hex_to_ass_bgr(design.text_color)
+        lines.append(
+            f'Style: BrandText,{brand_font},{brand_fs},{brand_color},{brand_color},&H00000000,&H80000000,'
+            f'-1,0,0,0,100,100,0,0,1,{brand_outline},1,5,{margin_x},{margin_x},0,1'
+        )
+
+    lines.extend([
         '',
         '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
-    ]
+    ])
+
+    if has_brand_text:
+        bx = int(round(design.text_x * width))
+        by = int(round(design.text_y * height))
+        brand_alpha = max(0, min(255, int(round((1.0 - design.text_opacity) * 255))))
+        brand_blur_px = round(design.text_blur * width / 720.0, 2) if design.text_blur > 0.01 else 0.0
+        brand_tags = f'\\pos({bx},{by})'
+        if brand_alpha > 0:
+            brand_tags += f'\\alpha&H{brand_alpha:02X}&'
+        if brand_blur_px > 0:
+            brand_tags += f'\\blur{brand_blur_px}'
+        brand_sea = _has_sea_script(design.text_content)
+        brand_css_px = max(8.0, design.text_size * height)
+        brand_max_chars = max(10 if brand_sea else 18, int((width * 0.88) / max(1.0, brand_css_px * (0.62 if brand_sea else 0.48))))
+        brand_body = _wrap_ass_line(_ass_text(design.text_content), brand_max_chars)
+        lines.append(f'Dialogue: 5,0:00:00.00,9:59:59.00,BrandText,,0,0,0,,{{{brand_tags}}}{brand_body}')
+
+    if not include_captions:
+        return '\n'.join(lines) + '\n'
 
     effective_words = 1 if style_key == 'one_word' else design.caption_words
     depth_1 = max(2, int(round(font_size * 0.055)))

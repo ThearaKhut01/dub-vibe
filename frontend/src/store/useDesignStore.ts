@@ -126,6 +126,40 @@ interface DesignState {
     w: number;
     h: number;
   };
+  /** Custom brand/watermark text overlay (clear <-> blur + drag + resize). */
+  textOverlay: {
+    enabled: boolean;
+    text: string;
+    x: number;
+    y: number;
+    size: number;
+    color: string;
+    opacity: number;
+    blur: number;
+  };
+  /** Uploaded logo image overlay (clear <-> blur + drag + resize). */
+  logoOverlay: {
+    enabled: boolean;
+    filename: string;
+    url: string;
+    x: number;
+    y: number;
+    size: number;
+    opacity: number;
+    blur: number;
+  };
+  /** Uploaded sponsor PiP video overlay (clear <-> blur + drag + resize). */
+  sponsorOverlay: {
+    enabled: boolean;
+    filename: string;
+    url: string;
+    x: number;
+    y: number;
+    size: number;
+    opacity: number;
+    blur: number;
+    loop: boolean;
+  };
   safeZone: boolean;
 
   setPlatform: (platform: DesignPlatform) => void;
@@ -135,6 +169,9 @@ interface DesignState {
   setSubtitle: (update: Partial<DesignState['subtitle']>) => void;
   setBlurBox: (update: Partial<DesignState['blurBox']>) => void;
   setOcrBox: (update: Partial<DesignState['ocrBox']>) => void;
+  setTextOverlay: (update: Partial<DesignState['textOverlay']>) => void;
+  setLogoOverlay: (update: Partial<DesignState['logoOverlay']>) => void;
+  setSponsorOverlay: (update: Partial<DesignState['sponsorOverlay']>) => void;
   toggleSafeZone: () => void;
   reset: () => void;
 }
@@ -147,6 +184,37 @@ const DEFAULT_BLUR_BOX = { enabled: false, x: 0.05, y: 0.7, w: 0.9, h: 0.12, str
 // Taller than the blur strip: diacritics sit above and below the baseline, and
 // a clipped mark makes OCR read the wrong character.
 const DEFAULT_OCR_BOX = { enabled: false, x: 0.05, y: 0.7, w: 0.9, h: 0.22 };
+const DEFAULT_TEXT_OVERLAY = {
+  enabled: false,
+  text: '',
+  x: 0.5,
+  y: 0.1,
+  size: 0.045,
+  color: '#ffffff',
+  opacity: 1,
+  blur: 0,
+};
+const DEFAULT_LOGO_OVERLAY = {
+  enabled: false,
+  filename: '',
+  url: '',
+  x: 0.85,
+  y: 0.1,
+  size: 0.18,
+  opacity: 1,
+  blur: 0,
+};
+const DEFAULT_SPONSOR_OVERLAY = {
+  enabled: false,
+  filename: '',
+  url: '',
+  x: 0.78,
+  y: 0.24,
+  size: 0.3,
+  opacity: 1,
+  blur: 0,
+  loop: true,
+};
 const DEFAULT_BACKGROUND = {
   mode: 'blur' as BackgroundMode,
   blur: 20,
@@ -165,6 +233,9 @@ export const useDesignStore = create<DesignState>()(
       subtitle: { ...DEFAULT_SUBTITLE },
       blurBox: { ...DEFAULT_BLUR_BOX },
       ocrBox: { ...DEFAULT_OCR_BOX },
+      textOverlay: { ...DEFAULT_TEXT_OVERLAY },
+      logoOverlay: { ...DEFAULT_LOGO_OVERLAY },
+      sponsorOverlay: { ...DEFAULT_SPONSOR_OVERLAY },
       safeZone: false,
 
       setPlatform: (platform) => set({ platform }),
@@ -220,6 +291,39 @@ export const useDesignStore = create<DesignState>()(
         const h = clamp(merged.h, 0.02, 1 - y);
         return { ocrBox: { ...merged, x, y, w, h } };
       }),
+      setTextOverlay: (update) => set((state) => ({
+        textOverlay: {
+          ...state.textOverlay,
+          ...update,
+          ...(update.x !== undefined ? { x: clamp01(update.x) } : {}),
+          ...(update.y !== undefined ? { y: clamp01(update.y) } : {}),
+          ...(update.size !== undefined ? { size: clamp(update.size, 0.015, 0.18) } : {}),
+          ...(update.opacity !== undefined ? { opacity: clamp(update.opacity, 0.1, 1) } : {}),
+          ...(update.blur !== undefined ? { blur: clamp(update.blur, 0, 20) } : {}),
+        },
+      })),
+      setLogoOverlay: (update) => set((state) => ({
+        logoOverlay: {
+          ...state.logoOverlay,
+          ...update,
+          ...(update.x !== undefined ? { x: clamp01(update.x) } : {}),
+          ...(update.y !== undefined ? { y: clamp01(update.y) } : {}),
+          ...(update.size !== undefined ? { size: clamp(update.size, 0.05, 0.8) } : {}),
+          ...(update.opacity !== undefined ? { opacity: clamp(update.opacity, 0.1, 1) } : {}),
+          ...(update.blur !== undefined ? { blur: clamp(update.blur, 0, 25) } : {}),
+        },
+      })),
+      setSponsorOverlay: (update) => set((state) => ({
+        sponsorOverlay: {
+          ...state.sponsorOverlay,
+          ...update,
+          ...(update.x !== undefined ? { x: clamp01(update.x) } : {}),
+          ...(update.y !== undefined ? { y: clamp01(update.y) } : {}),
+          ...(update.size !== undefined ? { size: clamp(update.size, 0.08, 0.9) } : {}),
+          ...(update.opacity !== undefined ? { opacity: clamp(update.opacity, 0.1, 1) } : {}),
+          ...(update.blur !== undefined ? { blur: clamp(update.blur, 0, 25) } : {}),
+        },
+      })),
       toggleSafeZone: () => set((state) => ({ safeZone: !state.safeZone })),
       // Layout only: the platform and the blur keep their settings, because those
       // describe the output, not where the video sits inside it.
@@ -228,11 +332,23 @@ export const useDesignStore = create<DesignState>()(
         subtitle: { ...DEFAULT_SUBTITLE },
         blurBox: { ...DEFAULT_BLUR_BOX },
         ocrBox: { ...DEFAULT_OCR_BOX },
+        textOverlay: { ...DEFAULT_TEXT_OVERLAY },
+        logoOverlay: { ...DEFAULT_LOGO_OVERLAY },
+        sponsorOverlay: { ...DEFAULT_SPONSOR_OVERLAY },
       }),
     }),
     {
       name: 'dubvibe-design',
-      version: 1,
+      version: 2,
+      migrate: (persisted: unknown) => {
+        const s = (persisted && typeof persisted === 'object' ? persisted : {}) as Record<string, unknown>;
+        return {
+          ...s,
+          textOverlay: { ...DEFAULT_TEXT_OVERLAY, ...(s.textOverlay as object | undefined) },
+          logoOverlay: { ...DEFAULT_LOGO_OVERLAY, ...(s.logoOverlay as object | undefined) },
+          sponsorOverlay: { ...DEFAULT_SPONSOR_OVERLAY, ...(s.sponsorOverlay as object | undefined) },
+        };
+      },
       partialize: (state) => ({
         platform: state.platform,
         editing: state.editing,
@@ -241,6 +357,9 @@ export const useDesignStore = create<DesignState>()(
         subtitle: state.subtitle,
         blurBox: state.blurBox,
         ocrBox: state.ocrBox,
+        textOverlay: state.textOverlay,
+        logoOverlay: state.logoOverlay,
+        sponsorOverlay: state.sponsorOverlay,
         safeZone: state.safeZone,
       }),
     },
@@ -360,6 +479,9 @@ export function designPayload(state: DesignState): Record<string, unknown> {
     video: { ...state.video },
     subtitle: { ...state.subtitle },
     blur_box: { ...state.blurBox },
+    text_overlay: { ...state.textOverlay },
+    logo_overlay: { ...state.logoOverlay },
+    sponsor_overlay: { ...state.sponsorOverlay },
     safe_zone: state.safeZone,
   };
 }

@@ -2548,6 +2548,78 @@ async def get_project_media(project_id: str, request: Request):
     return _file_response_with_range(request, Path(media_path), media_type, project.get('media_name', 'source-video'))
 
 
+_LOGO_EXTENSIONS = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.gif'})
+_SPONSOR_EXTENSIONS = frozenset({'.mp4', '.mov', '.webm', '.mkv', '.m4v'})
+
+
+def _overlays_dir() -> Path:
+    directory = DATA_ROOT / '_overlays'
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _resolve_overlay_file(filename: str | None) -> Path | None:
+    raw = str(filename or '').strip()
+    if not raw or '/' in raw or '\\' in raw or '..' in raw:
+        return None
+    candidate = _overlays_dir() / raw
+    return candidate if candidate.is_file() else None
+
+
+@app.post('/api/overlays/upload')
+async def upload_overlay_asset(kind: str = 'logo', file: UploadFile = File(...)) -> dict[str, Any]:
+    clean_kind = str(kind or 'logo').strip().lower()
+    if clean_kind not in ('logo', 'sponsor'):
+        raise HTTPException(status_code=400, detail='Overlay kind must be "logo" or "sponsor".')
+    original_name = Path(file.filename or f'{clean_kind}.bin').name
+    suffix = Path(original_name).suffix.lower()
+    allowed = _LOGO_EXTENSIONS if clean_kind == 'logo' else _SPONSOR_EXTENSIONS
+    if suffix not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f'Unsupported {clean_kind} file type "{suffix or "unknown"}". Allowed: {", ".join(sorted(allowed))}',
+        )
+    dest_name = f'{clean_kind}_{uuid.uuid4().hex[:12]}{suffix}'
+    dest_path = _overlays_dir() / dest_name
+    total = 0
+    with dest_path.open('wb') as out:
+        while True:
+            chunk = await file.read(1024 * 512)
+            if not chunk:
+                break
+            out.write(chunk)
+            total += len(chunk)
+    if total == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail='Uploaded overlay file is empty.')
+    return {
+        'filename': dest_name,
+        'original_name': original_name,
+        'kind': clean_kind,
+        'size_bytes': total,
+        'url': f'/api/overlays/{dest_name}',
+    }
+
+
+@app.get('/api/overlays/{filename}')
+async def get_overlay_asset(filename: str, request: Request):
+    path = _resolve_overlay_file(filename)
+    if path is None:
+        raise HTTPException(status_code=404, detail='Overlay asset not found')
+    suffix = path.suffix.lower()
+    if suffix in _LOGO_EXTENSIONS:
+        img_types = {
+            '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+            '.webp': 'image/webp', '.gif': 'image/gif',
+        }
+        return FileResponse(str(path), media_type=img_types.get(suffix, 'image/png'), filename=path.name)
+    vid_types = {
+        '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm',
+        '.mkv': 'video/x-matroska', '.mov': 'video/quicktime',
+    }
+    return _file_response_with_range(request, path, vid_types.get(suffix, 'video/mp4'), path.name)
+
+
 # --- Timeline visuals -------------------------------------------------------
 # Real editors draw an audio waveform inside every audio clip and a filmstrip
 # inside the video clip. Both are derived from the imported media and cached
@@ -5567,13 +5639,32 @@ def _apply_platform_style(ffmpeg: str, source: str, dest: str, target_w: int, ta
     tpad_suffix = f',tpad=stop_mode=clone:stop_duration={pad_seconds:.3f}' if pad_seconds > 0.05 else ''
     if design is not None:
         caption = escape_filter_path(caption_file) if caption_file else None
+        extra_inputs: list[str] = []
+        next_idx = 1
+        logo_idx: int | None = None
+        sponsor_idx: int | None = None
+        if design.logo_enabled and design.logo_filename:
+            logo_path = _resolve_overlay_file(design.logo_filename)
+            if logo_path is not None:
+                extra_inputs.extend(['-i', str(logo_path)])
+                logo_idx = next_idx
+                next_idx += 1
+        if design.sponsor_enabled and design.sponsor_filename:
+            sponsor_path = _resolve_overlay_file(design.sponsor_filename)
+            if sponsor_path is not None:
+                if design.sponsor_loop:
+                    extra_inputs.extend(['-stream_loop', '-1'])
+                extra_inputs.extend(['-i', str(sponsor_path)])
+                sponsor_idx = next_idx
+                next_idx += 1
         graph, label = export_design.frame_filter_graph(
             design, target_w, target_h, caption_file=caption,
+            logo_input_idx=logo_idx, sponsor_input_idx=sponsor_idx,
         )
         if tpad_suffix:
             graph = f'{graph};{label}tpad=stop_mode=clone:stop_duration={pad_seconds:.3f}[vpad]'
             label = '[vpad]'
-        base_cmd = [ffmpeg, '-y', '-i', source, '-filter_complex', graph, '-map', label]
+        base_cmd = [ffmpeg, '-y', '-i', source, *extra_inputs, '-filter_complex', graph, '-map', label]
     elif fit == 'crop':
         vf = f'scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h},setsar=1{tpad_suffix}'
         base_cmd = [ffmpeg, '-y', '-i', source, '-vf', vf, '-map', '0:v:0']
@@ -5715,10 +5806,15 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                 )
             )
             caption_ass_path: Path | None = None
-            if design is not None and payload.burn_subtitles and design.caption and target_size:
+            want_ass_captions = bool(design is not None and payload.burn_subtitles and design.caption)
+            want_brand_text = bool(design is not None and design.text_enabled and design.text_content.strip())
+            if design is not None and target_size and (want_ass_captions or want_brand_text):
                 caption_ass_path = export_dir / 'dubbed-subtitles.ass'
                 caption_ass_path.write_text(
-                    export_design.caption_ass(export_segments, target_size[0], target_size[1], design),
+                    export_design.caption_ass(
+                        export_segments, target_size[0], target_size[1], design,
+                        include_captions=want_ass_captions,
+                    ),
                     encoding='utf-8',
                 )
             mode = payload.export_mode or 'single'
@@ -6139,11 +6235,15 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                     if not platform_skip and part_path.is_file():
                         styled_part = part_path.with_name(f'styled-{part_path.name}')
                         part_ass_path: Path | None = None
-                        if (design is not None and payload.burn_subtitles and design.caption
-                                and target_size and part_export_segments):
+                        part_want_caps = bool(design is not None and payload.burn_subtitles and design.caption and part_export_segments)
+                        part_want_brand = bool(design is not None and design.text_enabled and design.text_content.strip())
+                        if design is not None and target_size and (part_want_caps or part_want_brand):
                             part_ass_path = parts_dir / f'part_{chunk_index + 1:03d}.ass'
                             part_ass_path.write_text(
-                                export_design.caption_ass(part_export_segments, target_size[0], target_size[1], design),
+                                export_design.caption_ass(
+                                    part_export_segments, target_size[0], target_size[1], design,
+                                    include_captions=part_want_caps,
+                                ),
                                 encoding='utf-8',
                             )
                         try:

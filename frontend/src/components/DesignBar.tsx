@@ -1,20 +1,25 @@
+import { useRef, useState } from 'react';
 import {
   Blend,
   Captions,
   Droplets,
+  Film,
   FlipHorizontal,
   FlipVertical,
   Hand,
+  Image as ImageIcon,
   Layers,
   Monitor,
   Palette,
-  RotateCcw,
+  Repeat,
   RotateCw,
   Scan,
   ShieldCheck,
   Smartphone,
   Sparkles,
   Square,
+  Type,
+  Upload,
   WandSparkles,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
@@ -205,9 +210,45 @@ export function DesignBar({ onTestOcr, onExtractOcr, ocrBusy = false, ocrExtract
   ocrMessage?: string | null;
 } = {}) {
   const {
-    platform, editing, background, video, subtitle, blurBox, ocrBox, safeZone,
-    setPlatform, setEditing, setBackground, setVideo, setSubtitle, setBlurBox, setOcrBox, toggleSafeZone, reset,
+    platform, editing, background, video, subtitle, blurBox, ocrBox,
+    textOverlay, logoOverlay, sponsorOverlay, safeZone,
+    setPlatform, setEditing, setBackground, setVideo, setSubtitle, setBlurBox, setOcrBox,
+    setTextOverlay, setLogoOverlay, setSponsorOverlay, toggleSafeZone, reset,
   } = useDesignStore();
+
+  const apiBase = import.meta.env.DEV ? '' : 'http://127.0.0.1:8001';
+  const logoInputRef = useRef<HTMLInputElement>(null);
+  const sponsorInputRef = useRef<HTMLInputElement>(null);
+  const [uploadBusy, setUploadBusy] = useState<'logo' | 'sponsor' | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
+  const handleOverlayUpload = async (kind: 'logo' | 'sponsor', file: File | undefined) => {
+    if (!file) return;
+    setUploadBusy(kind);
+    setUploadError(null);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await fetch(`${apiBase}/api/overlays/upload?kind=${kind}`, {
+        method: 'POST',
+        body: form,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Upload failed (HTTP ${res.status})`);
+      }
+      const data = await res.json() as { filename: string; url: string };
+      if (kind === 'logo') {
+        setLogoOverlay({ enabled: true, filename: data.filename, url: data.url });
+      } else {
+        setSponsorOverlay({ enabled: true, filename: data.filename, url: data.url });
+      }
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : 'Upload failed.');
+    } finally {
+      setUploadBusy(null);
+    }
+  };
 
   return (
     <section className="rounded-2xl border border-white/10 bg-slate-900/70 p-3">
@@ -455,6 +496,233 @@ export function DesignBar({ onTestOcr, onExtractOcr, ocrBusy = false, ocrExtract
           </div>
         </Category>
       </div>
+
+      {/* Row 4 — Brand & Sponsor overlays: custom text, logo image, sponsor PiP video (all resizable + clear<->blur) */}
+      <div className="mt-2.5 flex flex-wrap items-stretch gap-2.5">
+        <Category label="Brand & Sponsor" icon={Sparkles} className="w-full">
+          {/* Hidden file pickers */}
+          <input
+            ref={logoInputRef}
+            type="file"
+            accept=".png,.jpg,.jpeg,.webp,.gif"
+            className="hidden"
+            onChange={(e) => {
+              void handleOverlayUpload('logo', e.target.files?.[0]);
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={sponsorInputRef}
+            type="file"
+            accept=".mp4,.mov,.webm,.mkv,.m4v"
+            className="hidden"
+            onChange={(e) => {
+              void handleOverlayUpload('sponsor', e.target.files?.[0]);
+              e.target.value = '';
+            }}
+          />
+
+          <div className="flex w-full flex-col gap-2">
+            {/* 1. Custom Text Overlay */}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-white/10 bg-slate-950/50 px-2.5 py-1.5">
+              <Switch
+                checked={textOverlay.enabled}
+                onChange={(value) => setTextOverlay({ enabled: value })}
+                label="Text"
+                icon={Type}
+                tone="amber"
+                title="Add custom text / watermark (draggable & resizable on preview)"
+              />
+              <input
+                type="text"
+                value={textOverlay.text}
+                onChange={(e) => setTextOverlay({ text: e.target.value, ...(e.target.value.trim() && !textOverlay.enabled ? { enabled: true } : {}) })}
+                placeholder="Type text / channel name (Khmer or English)…"
+                className="min-w-[180px] flex-1 rounded-lg border border-white/10 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-amber-400/50 focus:outline-none"
+              />
+              {textOverlay.enabled && (
+                <>
+                  <ColorSwatch
+                    value={textOverlay.color}
+                    onChange={(value) => setTextOverlay({ color: value })}
+                    label="Text colour"
+                  />
+                  <Range
+                    compact
+                    label="Size"
+                    value={Math.round(textOverlay.size * 100)}
+                    min={2}
+                    max={18}
+                    display={`${Math.round(textOverlay.size * 100)}%`}
+                    ariaLabel="Text overlay size"
+                    onChange={(value) => setTextOverlay({ size: value / 100 })}
+                  />
+                  <Range
+                    compact
+                    label="Blur"
+                    value={Math.round(textOverlay.blur)}
+                    min={0}
+                    max={20}
+                    display={textOverlay.blur <= 0 ? 'Clear' : Math.round(textOverlay.blur)}
+                    ariaLabel="Text overlay blur"
+                    title="0 = crystal clear, higher = blurred"
+                    onChange={(value) => setTextOverlay({ blur: value })}
+                  />
+                  <Range
+                    compact
+                    label="Opacity"
+                    value={Math.round(textOverlay.opacity * 100)}
+                    min={10}
+                    max={100}
+                    step={5}
+                    display={`${Math.round(textOverlay.opacity * 100)}%`}
+                    ariaLabel="Text overlay opacity"
+                    onChange={(value) => setTextOverlay({ opacity: value / 100 })}
+                  />
+                </>
+              )}
+            </div>
+
+            {/* 2. Logo Image Overlay */}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-white/10 bg-slate-950/50 px-2.5 py-1.5">
+              <Switch
+                checked={logoOverlay.enabled}
+                onChange={(value) => setLogoOverlay({ enabled: value })}
+                label="Logo"
+                icon={ImageIcon}
+                tone="sky"
+                title="Add PNG/JPG/WebP logo (draggable & resizable on preview)"
+              />
+              <button
+                type="button"
+                onClick={() => logoInputRef.current?.click()}
+                disabled={uploadBusy !== null}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
+              >
+                <Upload size={11} />
+                {uploadBusy === 'logo' ? 'Uploading…' : logoOverlay.filename ? 'Change logo' : 'Upload logo'}
+              </button>
+              {logoOverlay.filename && (
+                <span className="max-w-[140px] truncate font-mono text-[10px] text-slate-400" title={logoOverlay.filename}>
+                  {logoOverlay.filename}
+                </span>
+              )}
+              {logoOverlay.enabled && logoOverlay.url && (
+                <>
+                  <Range
+                    compact
+                    label="Size"
+                    value={Math.round(logoOverlay.size * 100)}
+                    min={5}
+                    max={80}
+                    display={`${Math.round(logoOverlay.size * 100)}%`}
+                    ariaLabel="Logo size"
+                    onChange={(value) => setLogoOverlay({ size: value / 100 })}
+                  />
+                  <Range
+                    compact
+                    label="Blur"
+                    value={Math.round(logoOverlay.blur)}
+                    min={0}
+                    max={25}
+                    display={logoOverlay.blur <= 0 ? 'Clear' : Math.round(logoOverlay.blur)}
+                    ariaLabel="Logo blur"
+                    title="0 = crystal clear, higher = blurred"
+                    onChange={(value) => setLogoOverlay({ blur: value })}
+                  />
+                  <Range
+                    compact
+                    label="Opacity"
+                    value={Math.round(logoOverlay.opacity * 100)}
+                    min={10}
+                    max={100}
+                    step={5}
+                    display={`${Math.round(logoOverlay.opacity * 100)}%`}
+                    ariaLabel="Logo opacity"
+                    onChange={(value) => setLogoOverlay({ opacity: value / 100 })}
+                  />
+                </>
+              )}
+            </div>
+
+            {/* 3. Sponsor PiP Video Overlay */}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-white/10 bg-slate-950/50 px-2.5 py-1.5">
+              <Switch
+                checked={sponsorOverlay.enabled}
+                onChange={(value) => setSponsorOverlay({ enabled: value })}
+                label="Sponsor video"
+                icon={Film}
+                tone="emerald"
+                title="Add Picture-in-Picture sponsor video (draggable & resizable on preview)"
+              />
+              <button
+                type="button"
+                onClick={() => sponsorInputRef.current?.click()}
+                disabled={uploadBusy !== null}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-50"
+              >
+                <Upload size={11} />
+                {uploadBusy === 'sponsor' ? 'Uploading…' : sponsorOverlay.filename ? 'Change video' : 'Upload sponsor'}
+              </button>
+              {sponsorOverlay.filename && (
+                <span className="max-w-[140px] truncate font-mono text-[10px] text-slate-400" title={sponsorOverlay.filename}>
+                  {sponsorOverlay.filename}
+                </span>
+              )}
+              {sponsorOverlay.enabled && sponsorOverlay.url && (
+                <>
+                  <Range
+                    compact
+                    label="Size"
+                    value={Math.round(sponsorOverlay.size * 100)}
+                    min={8}
+                    max={90}
+                    display={`${Math.round(sponsorOverlay.size * 100)}%`}
+                    ariaLabel="Sponsor video size"
+                    onChange={(value) => setSponsorOverlay({ size: value / 100 })}
+                  />
+                  <Range
+                    compact
+                    label="Blur"
+                    value={Math.round(sponsorOverlay.blur)}
+                    min={0}
+                    max={25}
+                    display={sponsorOverlay.blur <= 0 ? 'Clear' : Math.round(sponsorOverlay.blur)}
+                    ariaLabel="Sponsor video blur"
+                    title="0 = crystal clear, higher = blurred"
+                    onChange={(value) => setSponsorOverlay({ blur: value })}
+                  />
+                  <Range
+                    compact
+                    label="Opacity"
+                    value={Math.round(sponsorOverlay.opacity * 100)}
+                    min={10}
+                    max={100}
+                    step={5}
+                    display={`${Math.round(sponsorOverlay.opacity * 100)}%`}
+                    ariaLabel="Sponsor video opacity"
+                    onChange={(value) => setSponsorOverlay({ opacity: value / 100 })}
+                  />
+                  <Switch
+                    checked={sponsorOverlay.loop}
+                    onChange={(value) => setSponsorOverlay({ loop: value })}
+                    label="Loop"
+                    icon={Repeat}
+                    tone="emerald"
+                    title="Loop sponsor video until the main video ends"
+                  />
+                </>
+              )}
+            </div>
+          </div>
+        </Category>
+      </div>
+
+      {uploadError && (
+        <p className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
+          {uploadError}
+        </p>
+      )}
 
       {ocrMessage && (
         <p

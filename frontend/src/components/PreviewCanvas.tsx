@@ -300,9 +300,15 @@ export function PreviewCanvas({
   subtitleCueKey = 'preview',
   empty,
 }: PreviewCanvasProps) {
-  const { platform, editing, background, video, subtitle, blurBox, ocrBox, safeZone, setVideo, setBlurBox, setOcrBox } = useDesignStore();
+  const {
+    platform, editing, background, video, subtitle, blurBox, ocrBox,
+    textOverlay, logoOverlay, sponsorOverlay, safeZone,
+    setVideo, setBlurBox, setOcrBox, setTextOverlay, setLogoOverlay, setSponsorOverlay,
+  } = useDesignStore();
+  const apiBase = import.meta.env.DEV ? '' : 'http://127.0.0.1:8001';
   const containerRef = useRef<HTMLDivElement>(null);
   const backgroundRef = useRef<HTMLVideoElement>(null);
+  const sponsorRef = useRef<HTMLVideoElement>(null);
 
   const [box, setBox] = useState<{ width: number; height: number } | null>(null);
   const [guides, setGuides] = useState<{ x: boolean; y: boolean }>({ x: false, y: false });
@@ -335,8 +341,12 @@ export function PreviewCanvas({
   // main video so the bars never show a frozen or drifting picture.
   const syncBackground = (time: number) => {
     const element = backgroundRef.current;
-    if (!element) return;
-    if (Math.abs(element.currentTime - time) > 0.35) element.currentTime = time;
+    if (element && Math.abs(element.currentTime - time) > 0.35) element.currentTime = time;
+    const sponsorEl = sponsorRef.current;
+    if (sponsorEl && sponsorEl.duration && Number.isFinite(sponsorEl.duration) && sponsorEl.duration > 0) {
+      const target = sponsorOverlay.loop ? (time % sponsorEl.duration) : Math.min(time, sponsorEl.duration);
+      if (Math.abs(sponsorEl.currentTime - target) > 0.45) sponsorEl.currentTime = target;
+    }
   };
 
   useEffect(() => {
@@ -569,8 +579,78 @@ export function PreviewCanvas({
     if (target.hasPointerCapture?.(event.pointerId)) target.releasePointerCapture(event.pointerId);
   };
 
+  // --- Brand overlays: custom Text, Logo image, Sponsor PiP video -----------
+  const overlayDragRef = useRef<{
+    kind: 'text' | 'logo' | 'sponsor';
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const onOverlayDragDown = (kind: 'text' | 'logo' | 'sponsor') => (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!editing || !box) return;
+    event.preventDefault();
+    event.stopPropagation();
+    capture(event);
+    const cur = kind === 'text' ? textOverlay : kind === 'logo' ? logoOverlay : sponsorOverlay;
+    overlayDragRef.current = { kind, startX: event.clientX, startY: event.clientY, x: cur.x, y: cur.y };
+  };
+
+  const onOverlayDragMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const start = overlayDragRef.current;
+    if (!start || !box) return;
+    const nx = start.x + (event.clientX - start.startX) / box.width;
+    const ny = start.y + (event.clientY - start.startY) / box.height;
+    if (start.kind === 'text') setTextOverlay({ x: nx, y: ny });
+    else if (start.kind === 'logo') setLogoOverlay({ x: nx, y: ny });
+    else setSponsorOverlay({ x: nx, y: ny });
+  };
+
+  const endOverlayDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    overlayDragRef.current = null;
+    const target = event.currentTarget;
+    if (target.hasPointerCapture?.(event.pointerId)) target.releasePointerCapture(event.pointerId);
+  };
+
+  const overlayResizeRef = useRef<{
+    kind: 'text' | 'logo' | 'sponsor';
+    startX: number;
+    startY: number;
+    size: number;
+  } | null>(null);
+
+  const onOverlayResizeDown = (kind: 'text' | 'logo' | 'sponsor') => (event: React.PointerEvent<HTMLSpanElement>) => {
+    if (!editing || !box) return;
+    event.preventDefault();
+    event.stopPropagation();
+    capture(event);
+    const cur = kind === 'text' ? textOverlay : kind === 'logo' ? logoOverlay : sponsorOverlay;
+    overlayResizeRef.current = { kind, startX: event.clientX, startY: event.clientY, size: cur.size };
+  };
+
+  const onOverlayResizeMove = (event: React.PointerEvent<HTMLSpanElement>) => {
+    const start = overlayResizeRef.current;
+    if (!start || !box) return;
+    event.stopPropagation();
+    if (start.kind === 'text') {
+      setTextOverlay({ size: start.size + (event.clientY - start.startY) / box.height });
+    } else if (start.kind === 'logo') {
+      setLogoOverlay({ size: start.size + ((event.clientX - start.startX) * 2) / box.width });
+    } else {
+      setSponsorOverlay({ size: start.size + ((event.clientX - start.startX) * 2) / box.width });
+    }
+  };
+
+  const endOverlayResize = (event: React.PointerEvent<HTMLSpanElement>) => {
+    overlayResizeRef.current = null;
+    const target = event.currentTarget;
+    if (target.hasPointerCapture?.(event.pointerId)) target.releasePointerCapture(event.pointerId);
+  };
+
   // Same calibration as the background bars: 0–50 at a 720 px-wide frame.
   const blurPx = (blurBox.strength * (box?.width ?? BLUR_REFERENCE_WIDTH)) / BLUR_REFERENCE_WIDTH;
+  const overlayBlurScale = (box?.width ?? BLUR_REFERENCE_WIDTH) / BLUR_REFERENCE_WIDTH;
 
   // The video box in frame percentages: the frame is 100% × 100%, so the same
   // numbers the export uses describe it here.
@@ -645,10 +725,12 @@ export function PreviewCanvas({
               }}
               onPlay={() => {
                 void backgroundRef.current?.play().catch(() => { });
+                void sponsorRef.current?.play().catch(() => { });
                 onPlay?.();
               }}
               onPause={() => {
                 backgroundRef.current?.pause();
+                sponsorRef.current?.pause();
                 onPause?.();
               }}
               style={{
@@ -803,6 +885,120 @@ export function PreviewCanvas({
           <div className="pointer-events-none absolute inset-0">
             <div className="absolute inset-[5%] border border-dashed border-amber-300/50" />
             <div className="absolute inset-x-[5%] bottom-[5%] h-[18%] border border-dashed border-rose-300/40 bg-rose-500/5" />
+          </div>
+        )}
+
+        {/* Logo image overlay (clear <-> blur + drag + resize) */}
+        {src && logoOverlay.enabled && logoOverlay.url && (
+          <div
+            className={`absolute z-[32] -translate-x-1/2 -translate-y-1/2 select-none ${editing ? 'cursor-move rounded border border-dashed border-sky-400/70' : 'pointer-events-none'}`}
+            style={{
+              left: `${logoOverlay.x * 100}%`,
+              top: `${logoOverlay.y * 100}%`,
+              width: `${logoOverlay.size * 100}%`,
+            }}
+            onPointerDown={onOverlayDragDown('logo')}
+            onPointerMove={onOverlayDragMove}
+            onPointerUp={endOverlayDrag}
+            onPointerCancel={endOverlayDrag}
+            title={editing ? 'Drag to move logo' : undefined}
+          >
+            <img
+              src={`${apiBase}${logoOverlay.url}`}
+              alt="Logo overlay"
+              draggable={false}
+              className="block h-auto w-full rounded"
+              style={{
+                opacity: logoOverlay.opacity,
+                filter: logoOverlay.blur > 0.01 ? `blur(${(logoOverlay.blur * overlayBlurScale).toFixed(2)}px)` : undefined,
+              }}
+            />
+            {editing && (
+              <span
+                className="absolute -bottom-1.5 -right-1.5 h-3 w-3 cursor-nwse-resize rounded-sm border border-white bg-sky-400"
+                onPointerDown={onOverlayResizeDown('logo')}
+                onPointerMove={onOverlayResizeMove}
+                onPointerUp={endOverlayResize}
+                onPointerCancel={endOverlayResize}
+                title="Drag to resize logo"
+              />
+            )}
+          </div>
+        )}
+
+        {/* Sponsor PiP video overlay (clear <-> blur + drag + resize) */}
+        {src && sponsorOverlay.enabled && sponsorOverlay.url && (
+          <div
+            className={`absolute z-[34] -translate-x-1/2 -translate-y-1/2 select-none ${editing ? 'cursor-move rounded border border-dashed border-violet-400/70' : 'pointer-events-none'}`}
+            style={{
+              left: `${sponsorOverlay.x * 100}%`,
+              top: `${sponsorOverlay.y * 100}%`,
+              width: `${sponsorOverlay.size * 100}%`,
+            }}
+            onPointerDown={onOverlayDragDown('sponsor')}
+            onPointerMove={onOverlayDragMove}
+            onPointerUp={endOverlayDrag}
+            onPointerCancel={endOverlayDrag}
+            title={editing ? 'Drag to move sponsor video' : undefined}
+          >
+            <video
+              ref={sponsorRef}
+              src={`${apiBase}${sponsorOverlay.url}`}
+              muted
+              playsInline
+              loop={sponsorOverlay.loop}
+              className="block h-auto w-full rounded"
+              style={{
+                opacity: sponsorOverlay.opacity,
+                filter: sponsorOverlay.blur > 0.01 ? `blur(${(sponsorOverlay.blur * overlayBlurScale).toFixed(2)}px)` : undefined,
+              }}
+            />
+            {editing && (
+              <span
+                className="absolute -bottom-1.5 -right-1.5 h-3 w-3 cursor-nwse-resize rounded-sm border border-white bg-violet-400"
+                onPointerDown={onOverlayResizeDown('sponsor')}
+                onPointerMove={onOverlayResizeMove}
+                onPointerUp={endOverlayResize}
+                onPointerCancel={endOverlayResize}
+                title="Drag to resize sponsor video"
+              />
+            )}
+          </div>
+        )}
+
+        {/* Custom brand/watermark text overlay (clear <-> blur + drag + resize) */}
+        {src && textOverlay.enabled && textOverlay.text.trim() && (
+          <div
+            className={`absolute z-[36] w-max max-w-[90%] -translate-x-1/2 -translate-y-1/2 whitespace-pre-line break-words text-center font-bold leading-tight select-none ${editing ? 'cursor-move rounded border border-dashed border-amber-300/70 px-1.5 py-0.5' : 'pointer-events-none'}`}
+            style={{
+              left: `${textOverlay.x * 100}%`,
+              top: `${textOverlay.y * 100}%`,
+              fontSize: box ? `${Math.max(8, textOverlay.size * box.height)}px` : `${textOverlay.size * 100}%`,
+              fontFamily: SEA_SCRIPT_RE.test(textOverlay.text) ? '"Leelawadee UI", sans-serif' : 'Arial, sans-serif',
+              color: textOverlay.color,
+              opacity: textOverlay.opacity,
+              filter: textOverlay.blur > 0.01 ? `blur(${(textOverlay.blur * overlayBlurScale).toFixed(2)}px)` : undefined,
+              WebkitTextStroke: `${Math.max(1, (box ? textOverlay.size * box.height : 20) * 0.06).toFixed(1)}px #000000`,
+              paintOrder: 'stroke fill',
+              textShadow: '0 2px 4px rgba(0,0,0,0.85)',
+            }}
+            onPointerDown={onOverlayDragDown('text')}
+            onPointerMove={onOverlayDragMove}
+            onPointerUp={endOverlayDrag}
+            onPointerCancel={endOverlayDrag}
+            title={editing ? 'Drag to move text overlay' : undefined}
+          >
+            {textOverlay.text}
+            {editing && (
+              <span
+                className="absolute -bottom-1.5 -right-1.5 h-3 w-3 cursor-ns-resize rounded-sm border border-white bg-amber-400"
+                onPointerDown={onOverlayResizeDown('text')}
+                onPointerMove={onOverlayResizeMove}
+                onPointerUp={endOverlayResize}
+                onPointerCancel={endOverlayResize}
+                title="Drag to resize text overlay"
+              />
+            )}
           </div>
         )}
 
