@@ -247,17 +247,60 @@ export const useDesignStore = create<DesignState>()(
   ),
 );
 
-/** Cut a line into cues of at most `words` words (0 = the whole line). */
+/** Split text into visual grapheme clusters without tearing Khmer coeng subscripts. */
+function splitGraphemeClusters(text: string): string[] {
+  const clusters: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    let cluster = text[i++];
+    while (i < text.length) {
+      const code = text.charCodeAt(i);
+      if (code === 0x17d2) {
+        cluster += text[i++];
+        if (i < text.length) cluster += text[i++];
+        continue;
+      }
+      if ((code >= 0x17b4 && code <= 0x17dd) || (code >= 0x0300 && code <= 0x036f) || code === 0x200b || code === 0x200c || code === 0x200d) {
+        cluster += text[i++];
+        continue;
+      }
+      break;
+    }
+    clusters.push(cluster);
+  }
+  return clusters;
+}
+
+/**
+ * Cut a line into cues of at most `words` words (0 = the whole line).
+ * Matches backend `export_design._split_cue_words`: space-less scripts like Khmer
+ * split cleanly on safe grapheme-cluster boundaries (~5 clusters per word).
+ */
 export function splitCueWords(text: string, words: number): string[] {
   const body = String(text ?? '').trim();
   if (!body) return [];
   if (words <= 0) return [body];
   const parts = body.split(/\s+/);
-  const chunks: string[] = [];
-  for (let index = 0; index < parts.length; index += words) {
-    chunks.push(parts.slice(index, index + words).join(' '));
+  if (parts.length > 1) {
+    const chunks: string[] = [];
+    for (let index = 0; index < parts.length; index += words) {
+      chunks.push(parts.slice(index, index + words).join(' '));
+    }
+    return chunks;
   }
-  return chunks;
+  const clusters = splitGraphemeClusters(body);
+  const chunkSize = Math.max(5, words * 5);
+  const total = clusters.length;
+  if (total <= chunkSize + 3) return [body];
+  const numChunks = Math.max(2, Math.round(total / chunkSize));
+  const chunks: string[] = [];
+  for (let idx = 0; idx < numChunks; idx += 1) {
+    const start = Math.round((idx * total) / numChunks);
+    const end = Math.round(((idx + 1) * total) / numChunks);
+    const piece = clusters.slice(start, end).join('').trim();
+    if (piece) chunks.push(piece);
+  }
+  return chunks.length ? chunks : [body];
 }
 
 export interface ActiveCaptionCue {

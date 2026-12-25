@@ -5876,7 +5876,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                 # Avoid double video encoding: when _apply_platform_style runs next,
                 # stream-copy video in Pass 1 and apply tpad + design + captions in one pass.
                 pass1_enc_name, pass1_enc_args = _detect_video_encoder(ffmpeg)
-                if payload.burn_subtitles and caption_ass_path is None:
+                if payload.burn_subtitles and caption_ass_path is None and (design is None or design.caption):
                     srt_path = escape_filter_path(export_dir / 'dubbed-subtitles.srt')
                     vf_parts = [f"subtitles='{srt_path}'"]
                     if pad_seconds > 0.05 and platform_skip:
@@ -6118,7 +6118,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                             '-map', '0:v:0', '-map', '[dubbed]',
                         ])
                         part_srt_path: Path | None = None
-                        if payload.burn_subtitles and platform_skip and part_export_segments:
+                        if payload.burn_subtitles and platform_skip and part_export_segments and (design is None or design.caption):
                             part_srt_path = parts_dir / f'part_{chunk_index + 1:03d}.srt'
                             part_srt_path.write_text(build_srt(part_export_segments), encoding='utf-8')
                             part_command.extend([

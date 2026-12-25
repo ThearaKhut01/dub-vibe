@@ -114,7 +114,7 @@ def test_caption_ass_uses_the_same_normalised_position():
         1080, 1920, design(subtitle={'x': 0.5, 'y': 0.25, 'size': 0.1}),
     )
     assert 'PlayResX: 1080' in ass and 'PlayResY: 1920' in ass
-    assert 'Style: Default,Arial,192,' in ass            # 0.1 * 1920
+    assert 'Style: Default,Arial,215,' in ass            # 0.1 * 1920 * 1.12 (libass metric scale)
     assert '{\\pos(540,480)}Hello \\{world\\}' in ass     # 0.5 * 1080, 0.25 * 1920
     assert 'Dialogue: 0,0:00:01.00,0:00:02.50,Default' in ass
 

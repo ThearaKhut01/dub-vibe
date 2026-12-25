@@ -263,7 +263,10 @@ function App() {
   const [chunkSelection, setChunkSelection] = useState('2');
   const [apiAvailable, setApiAvailable] = useState<boolean | null>(null);
   const [subtitleSync, setSubtitleSync] = useState(() => localStorage.getItem('dubvibe-subtitle-sync') !== 'false');
-  const [burnSubtitles, setBurnSubtitles] = useState(() => localStorage.getItem('dubvibe-burn-subtitles') === 'true');
+  const [burnSubtitles, setBurnSubtitles] = useState(() => (
+    localStorage.getItem('dubvibe-subtitle-sync') !== 'false'
+    && useDesignStore.getState().subtitle.enabled
+  ));
   const [preserveOriginalAudio, setPreserveOriginalAudio] = useState(() => localStorage.getItem('dubvibe-preserve-audio') !== 'false');
   const [originalAudioVolume, setOriginalAudioVolume] = useState(() => {
     const saved = Number(localStorage.getItem('dubvibe-original-volume') ?? '0.25');
@@ -654,16 +657,44 @@ function App() {
 
   // The cue under the playhead: with a words-per-cue setting (or One Word style)
   // the line advances chunk by chunk while it plays, exactly as the burned ASS file does.
+  const captionEnabled = useDesignStore((state) => state.subtitle.enabled);
   const wordsPerCue = useDesignStore((state) => state.subtitle.wordsPerLine);
   const captionStyle = useDesignStore((state) => state.subtitle.style ?? 'default');
+  // Keep DesignBar's Caption switch and the Workflow "Burn captions into video"
+  // checkbox synchronized so toggling Caption (or picking a style like Karaoke)
+  // immediately takes effect on Export without hunting for a second checkbox.
+  const prevCaptionEnabledRef = useRef(captionEnabled);
+  useEffect(() => {
+    if (prevCaptionEnabledRef.current === captionEnabled) return;
+    prevCaptionEnabledRef.current = captionEnabled;
+    if (captionEnabled) {
+      setSubtitleSync(true);
+      localStorage.setItem('dubvibe-subtitle-sync', 'true');
+      setBurnSubtitles(true);
+      localStorage.setItem('dubvibe-burn-subtitles', 'true');
+    } else {
+      setBurnSubtitles(false);
+      localStorage.setItem('dubvibe-burn-subtitles', 'false');
+    }
+    setExportFiles(null);
+  }, [captionEnabled]);
   const activeCaptionCue = useMemo(() => {
-    const line = transcript.find((segment) => currentTime >= segment.start && currentTime < segment.end);
+    const dubById = new Map(dubAudioSegments.map((seg) => [seg.id, seg]));
+    const timed = transcript.map((segment) => {
+      const dub = dubById.get(segment.id);
+      return {
+        text: segment.translation || segment.text || '',
+        start: dub ? dub.start : segment.start,
+        end: dub ? dub.end : segment.end,
+      };
+    });
+    const line = timed.find((segment) => currentTime >= segment.start && currentTime < segment.end);
     if (!line) return { text: '', progress: 0, cueKey: 'none' };
     return captionCueAtTime(
-      line.translation || line.text || '',
+      line.text,
       wordsPerCue, captionStyle, currentTime, line.start, line.end,
     );
-  }, [transcript, currentTime, wordsPerCue, captionStyle]);
+  }, [transcript, dubAudioSegments, currentTime, wordsPerCue, captionStyle]);
   const activeTranslation = activeCaptionCue.text;
 
   // The canvas platform select is the frame the user sees, and therefore the
@@ -2597,6 +2628,7 @@ function App() {
                             if (!enabled) {
                               setBurnSubtitles(false);
                               localStorage.setItem('dubvibe-burn-subtitles', 'false');
+                              useDesignStore.getState().setSubtitle({ enabled: false });
                             }
                             setExportFiles(null);
                           }}
@@ -2612,8 +2644,10 @@ function App() {
                           checked={burnSubtitles}
                           disabled={!subtitleSync}
                           onChange={(event) => {
-                            setBurnSubtitles(event.target.checked);
-                            localStorage.setItem('dubvibe-burn-subtitles', String(event.target.checked));
+                            const checked = event.target.checked;
+                            setBurnSubtitles(checked);
+                            localStorage.setItem('dubvibe-burn-subtitles', String(checked));
+                            useDesignStore.getState().setSubtitle({ enabled: checked });
                             setExportFiles(null);
                           }}
                           className="h-3 w-3 accent-sky-500"

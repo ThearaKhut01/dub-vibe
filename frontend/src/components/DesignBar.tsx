@@ -333,7 +333,18 @@ export function DesignBar({ onTestOcr, onExtractOcr, ocrBusy = false, ocrExtract
             onChange={(value) => setSubtitle({ enabled: value })}
             label="Caption"
             icon={Captions}
-            title="Show translated subtitles on the preview"
+            title="Show captions on the preview and burn them into the exported video"
+          />
+          <Range
+            compact
+            label="Size"
+            value={Math.round(subtitle.size * 100)}
+            min={2}
+            max={20}
+            display={`${Math.round(subtitle.size * 100)}%`}
+            ariaLabel="Caption text size"
+            title="Caption font size as a percentage of video height (matches exported MP4)"
+            onChange={(value) => setSubtitle({ size: value / 100 })}
           />
           <Range
             compact

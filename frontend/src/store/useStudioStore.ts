@@ -1920,9 +1920,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           : { ...step, status: 'Skipped', detail: 'Subtitle sync disabled by user', progress: 0 }
         : step),
     }));
+    const exportBust = Date.now();
     return {
       vtt: payload.export?.payload ?? null,
-      videoUrl: payload.export?.video_url ? `${apiBase}${payload.export.video_url}` : null,
+      videoUrl: payload.export?.video_url
+        ? `${apiBase}${payload.export.video_url}${payload.export.video_url.includes('?') ? '&' : '?'}v=${exportBust}`
+        : null,
       parts,
       folder: payload.export?.folder ?? null,
       files: Array.isArray(payload.export?.files) ? payload.export.files : [],

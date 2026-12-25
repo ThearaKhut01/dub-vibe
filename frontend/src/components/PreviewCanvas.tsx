@@ -106,8 +106,20 @@ function StyledCaptionBody({
 
   if (style === 'karaoke') {
     const words = text.trim().split(/\s+/);
-    const tokens = words.length > 1 ? words : splitGraphemes(text);
-    const joiner = words.length > 1 ? ' ' : '';
+    const isSpaced = words.length > 1;
+    let tokens: string[];
+    if (isSpaced) {
+      tokens = words;
+    } else {
+      const clusters = splitGraphemes(text);
+      const step = Math.max(1, Math.min(3, clusters.length));
+      tokens = [];
+      for (let i = 0; i < clusters.length; i += step) {
+        tokens.push(clusters.slice(i, i + step).join(''));
+      }
+      if (!tokens.length) tokens = [text];
+    }
+    const joiner = isSpaced ? ' ' : '';
     const activeIndex = Math.min(tokens.length - 1, Math.floor(Math.min(0.999, Math.max(0, progress)) * tokens.length));
     return (
       <span
@@ -124,10 +136,10 @@ function StyledCaptionBody({
           return (
             <span key={`${idx}-${tok}`}>
               <span
-                className="inline-block transition-transform duration-100"
+                className={isSpaced ? 'inline-block transition-transform duration-100' : 'transition-colors duration-100'}
                 style={{
                   color: spoken ? '#FFE600' : '#FFFFFF',
-                  transform: isCurrent ? 'scale(1.08)' : 'scale(1)',
+                  transform: isSpaced && isCurrent ? 'scale(1.08)' : undefined,
                 }}
               >
                 {tok}
@@ -796,11 +808,12 @@ export function PreviewCanvas({
 
         {src && subtitle.enabled && (
           <div
-            className={`absolute z-40 max-w-[92%] -translate-x-1/2 -translate-y-1/2 whitespace-pre-line text-center leading-tight ${editing ? 'cursor-move rounded border border-dashed border-white/40 px-1' : 'pointer-events-none'}`}
+            className={`absolute z-40 w-max max-w-[90%] -translate-x-1/2 -translate-y-1/2 whitespace-pre-line break-words text-center leading-tight ${editing ? 'cursor-move rounded border border-dashed border-white/40 px-1' : 'pointer-events-none'}`}
             style={{
               left: `${subtitle.x * 100}%`,
               top: `${subtitle.y * 100}%`,
               fontSize: box ? `${Math.max(8, subtitle.size * box.height)}px` : `${subtitle.size * 100}%`,
+              fontFamily: SEA_SCRIPT_RE.test(subtitleText || '') ? '"Leelawadee UI", sans-serif' : 'Arial, sans-serif',
             }}
             onPointerDown={onCaptionPointerDown}
             onPointerMove={onCaptionPointerMove}

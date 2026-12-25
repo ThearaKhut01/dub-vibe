@@ -365,7 +365,8 @@ def _split_cue_words(text: str, words: int) -> list[str]:
     """The cue's text cut into pieces of at most `words` words (0 = one piece).
 
     Space-less scripts like Khmer have no word spaces; when `words > 0` and the
-    line has no spaces, split into balanced grapheme-cluster chunks (~5 clusters per word).
+    line has no spaces, split into balanced grapheme-cluster chunks (~5 clusters
+    per word) so we never leave a 1-2 character orphan like "យ" or "ទ".
     """
     body = str(text or '').strip()
     if not body:
@@ -377,11 +378,18 @@ def _split_cue_words(text: str, words: int) -> list[str]:
         return [' '.join(parts[index:index + words]) for index in range(0, len(parts), words)]
     clusters = _grapheme_clusters(body)
     chunk_size = max(5, words * 5)
-    if len(clusters) <= chunk_size:
+    total = len(clusters)
+    if total <= chunk_size + 3:
         return [body]
-    return [''.join(clusters[index:index + chunk_size]).strip()
-            for index in range(0, len(clusters), chunk_size)
-            if ''.join(clusters[index:index + chunk_size]).strip()]
+    num_chunks = max(2, round(total / chunk_size))
+    chunks: list[str] = []
+    for idx in range(num_chunks):
+        start = round(idx * total / num_chunks)
+        end = round((idx + 1) * total / num_chunks)
+        piece = ''.join(clusters[start:end]).strip()
+        if piece:
+            chunks.append(piece)
+    return chunks or [body]
 
 
 def _ass_bgr(r: int, g: int, b: int) -> str:
@@ -473,18 +481,29 @@ def caption_ass(segments: Iterable[dict[str, Any]], width: int, height: int,
     """
     segment_list = list(segments)
     style_key = design.caption_style if design.caption_style in CAPTION_STYLES else 'default'
-    font_size = max(8, int(round(design.caption_size * height)))
-    pos_x = int(round(design.caption_x * width))
-    pos_y = int(round(design.caption_y * height))
-    outline = max(1, int(round(height / 360)))
-    margin_x = max(24, int(round(width * 0.06)))
     all_text = ' '.join(str(seg.get('text') or seg.get('translation') or '') for seg in segment_list)
     sea_script = _has_sea_script(all_text)
     font_name = 'Leelawadee UI' if sea_script else 'Arial'
+    # CSS `font-size` sizes the em-square (unitsPerEm), whereas libass `Fontsize`
+    # sizes (winAscent + winDescent). Compensate by the exact font metric ratio
+    # (Leelawadee UI: 2724/2048 = 1.330, Arial: 2288/2048 = 1.117) so exported
+    # captions match the preview pixel-for-pixel instead of shrinking ~33%.
+    css_font_px = max(8.0, design.caption_size * height)
+    libass_metric_scale = 1.33 if sea_script else 1.12
+    font_size = max(8, int(round(css_font_px * libass_metric_scale)))
+    pos_x = int(round(design.caption_x * width))
+    pos_y = int(round(design.caption_y * height))
+    # Scale stroke proportionally with caption font size (matching PreviewCanvas
+    # `fontPx * 0.08` stroke) so tiny captions don't get buried and huge captions stay crisp.
+    outline = max(1, int(round(css_font_px * 0.055)))
+    margin_x = max(24, int(round(width * 0.06)))
     # Non-zero ASS Spacing disables HarfBuzz cluster shaping in libass and breaks
     # Khmer coeng subscripts / split vowels into dotted circles.
     letter_spacing = 0 if sea_script else 1
-    max_chars = max(18, int((width * 0.90) / max(1.0, font_size * 0.45)))
+    # Khmer glyphs in Leelawadee UI average ~0.62 * css_font_px wide (vs ~0.48 for Latin).
+    char_width_factor = 0.62 if sea_script else 0.48
+    min_chars = 10 if sea_script else 18
+    max_chars = max(min_chars, int((width * 0.88) / max(1.0, css_font_px * char_width_factor)))
 
     # Style definitions per preset. Keep 'default' byte-identical to the original style.
     if style_key == 'bold_pop':
