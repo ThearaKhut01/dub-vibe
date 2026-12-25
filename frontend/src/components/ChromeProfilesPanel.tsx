@@ -137,64 +137,91 @@ export default function ChromeProfilesPanel() {
   const withGoogle = profiles.filter((profile) => profile.has_google_account);
 
   return (
-    <section className="rounded-xl border border-white/10 bg-slate-900/40 p-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <p className="flex items-center gap-1.5 text-sm font-medium text-slate-200">
-            <Chrome size={13} /> Chrome profiles (Gemini web)
-          </p>
-          <p className="mt-0.5 text-[10px] leading-4 text-slate-500">
-            Reuses a profile you are already signed in to. Only Chrome&apos;s own metadata is read —
-            no cookie, password or token file — and nothing is uploaded.
-          </p>
+    <div className="space-y-4">
+      {/* Top Toolbar & Active Profile Card */}
+      <div className="rounded-xl border border-white/10 bg-slate-900/75 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <Chrome size={15} className="shrink-0 text-sky-400" />
+              <p className="text-sm font-semibold text-slate-100">
+                {selected ? profileLabel(selected) : 'No Chrome profile selected'}
+              </p>
+            </div>
+            <p className="mt-1 text-xs leading-5 text-slate-400">
+              {selected
+                ? chromeProfiles?.session_account
+                  ? `Active Gemini session: ${maskEmail(chromeProfiles.session_account)} (isolated tool profile).`
+                  : `${selected.display_name || selected.profile_folder} · Ready for Gemini web automation.`
+                : 'Pick a signed-in Chrome profile below to enable Gemini web translation.'}
+            </p>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleChats()}
+              disabled={busy !== null || !selected}
+              className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800 disabled:opacity-40"
+              title="Read this profile's Gemini chat list"
+            >
+              <History size={13} className={busy === 'chats' ? 'animate-spin' : ''} />
+              {busy === 'chats' ? 'Reading…' : 'Recent chats'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void run('refresh', refreshChromeProfiles)}
+              disabled={busy !== null}
+              className="flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+              title="Rescan %LOCALAPPDATA%\\Google\\Chrome\\User Data"
+            >
+              <RefreshCw size={13} className={busy === 'refresh' ? 'animate-spin' : ''} />
+              {busy === 'refresh' ? 'Scanning…' : 'Refresh Profiles'}
+            </button>
+          </div>
         </div>
-        <button
-          onClick={() => void handleChats()}
-          disabled={busy !== null || !selected}
-          className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition hover:bg-slate-800 disabled:opacity-40"
-          title="Read this profile's Gemini chat list"
-        >
-          <History size={12} className={busy === 'chats' ? 'animate-spin' : ''} />
-          {busy === 'chats' ? 'Reading…' : 'Recent chats'}
-        </button>
-        <button
-          onClick={() => void run('refresh', refreshChromeProfiles)}
-          disabled={busy !== null}
-          className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-40"
-          title="Rescan %LOCALAPPDATA%\\Google\\Chrome\\User Data"
-        >
-          <RefreshCw size={12} className={busy === 'refresh' ? 'animate-spin' : ''} />
-          {busy === 'refresh' ? 'Scanning…' : 'Refresh Profiles'}
-        </button>
+
+        {/* Shared Window Toggle */}
+        <div className="mt-3.5 flex items-center justify-between gap-4 rounded-xl border border-white/10 bg-slate-950/80 px-3.5 py-2.5">
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-slate-200">Shared Chrome window</p>
+            <p className="mt-0.5 text-[11px] leading-4 text-slate-500">
+              Keep one Chrome window open so you can browse in your tabs while DubVibe works in its own tab.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(chromeProfiles?.shared_window)}
+            disabled={busy !== null}
+            onClick={() => void handleSharedWindow(!chromeProfiles?.shared_window)}
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition disabled:opacity-40 ${
+              chromeProfiles?.shared_window
+                ? 'border-sky-400/50 bg-sky-500/40'
+                : 'border-white/10 bg-slate-800'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                chromeProfiles?.shared_window ? 'translate-x-5' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
       </div>
 
-      <label className="mt-2 flex items-start gap-2 rounded-lg border border-white/10 bg-slate-950/60 px-2 py-1.5">
-        <input
-          type="checkbox"
-          className="mt-0.5"
-          checked={Boolean(chromeProfiles?.shared_window)}
-          disabled={busy !== null}
-          onChange={(event) => void handleSharedWindow(event.target.checked)}
-        />
-        <span className="min-w-0">
-          <span className="text-[11px] text-slate-200">Shared window</span>
-          <span className="mt-0.5 block text-[9px] leading-4 text-slate-500">
-            Keep one Chrome window open: you browse in your tabs while the tool chats in its own tab. Closing the
-            tool's tab mid-run stops that run; turning this off closes nothing.
-          </span>
-        </span>
-      </label>
-
       {chats && (
-        <div className="mt-2 rounded-lg border border-white/10 bg-slate-950/60 p-2">
-          <p className="text-[9px] uppercase tracking-wide text-slate-500">Gemini chats in this profile</p>
+        <div className="rounded-xl border border-white/10 bg-slate-900/70 p-3.5">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Recent Gemini chats in this profile
+          </p>
           {chats.length === 0 ? (
-            <p className="mt-1 text-[10px] text-slate-500">None yet — translate something first.</p>
+            <p className="mt-1.5 text-xs text-slate-500">None yet — translate something first.</p>
           ) : (
-            <ol className="mt-1 space-y-0.5">
+            <ol className="mt-2 space-y-1">
               {chats.map((title, index) => (
-                <li key={`${index}-${title}`} className="truncate text-[10px] text-slate-300">
-                  {index + 1}. {title}
+                <li key={`${index}-${title}`} className="truncate text-xs text-slate-300">
+                  <span className="mr-1.5 font-mono text-[10px] text-slate-500">{index + 1}.</span>
+                  {title}
                 </li>
               ))}
             </ol>
@@ -202,59 +229,52 @@ export default function ChromeProfilesPanel() {
         </div>
       )}
 
-      {selected && (
-        <p className="mt-2 rounded-lg border border-sky-500/25 bg-sky-500/10 px-2 py-1.5 text-[11px] text-sky-100">
-          Selected profile: <span className="font-medium">{profileLabel(selected)}</span>
-          {selected.display_name && selected.display_name !== selected.profile_folder && (
-            <span className="text-sky-300/80"> · {selected.display_name}</span>
-          )}
-          {chromeProfiles?.session_account && (
-            <span className="block text-[9px] text-sky-300/70">
-              Gemini account in the tool's browser: {maskEmail(chromeProfiles.session_account)} — chats belong to
-              this Google account, not to your other Chrome window.
-            </span>
-          )}
-        </p>
+      {message && (
+        <div className={`rounded-xl border px-3.5 py-2.5 text-xs ${TONE_CLASS[messageTone]}`}>
+          {message}
+        </div>
       )}
+
       {!selected && chromeProfiles?.selected_missing && (
-        <p className="mt-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-200">
+        <p className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
           The saved profile ({chromeProfiles.last_selected_profile_folder || 'unknown'}) is no longer on this PC.
           Pick a profile again.
         </p>
       )}
 
       {chromeProfiles && !chromeProfiles.chrome_path && (
-        <p className="mt-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-200">
+        <p className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
           Google Chrome was not found. Install Chrome, or set <span className="font-mono">DUBVIBE_CHROME_PATH</span> to
           chrome.exe.
         </p>
       )}
+
       {chromeProfiles && !chromeProfiles.playwright_ready && (
-        <p className="mt-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-200">
+        <p className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
           Playwright is not installed in the backend&apos;s Python environment, so Validate and Gemini web cannot
-          open a browser. Run <span className="font-mono">pip install playwright</span> (the app drives your
-          installed Chrome, so no browser download is needed).
+          open a browser. Run <span className="font-mono">pip install playwright</span>.
         </p>
       )}
 
       {!chromeProfiles && (
-        <p className="mt-2 text-[10px] text-slate-500">Reading Chrome&apos;s profile list…</p>
+        <p className="text-xs text-slate-500">Reading Chrome&apos;s profile list…</p>
       )}
 
       {chromeProfiles && profiles.length === 0 && (
-        <p className="mt-2 text-[10px] leading-4 text-slate-500">
+        <div className="rounded-xl border border-white/10 bg-slate-900/50 p-4 text-xs leading-5 text-slate-400">
           No Chrome profiles with Google account metadata found. Open Chrome and sign in manually first.
-        </p>
+        </div>
       )}
 
       {chromeProfiles && profiles.length > 0 && withGoogle.length === 0 && (
-        <p className="mt-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2 py-1.5 text-[11px] leading-4 text-amber-200">
-          Chrome profiles were found, but none carries a Google account yet. Sign in inside Chrome (Open manual
+        <p className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-5 text-amber-200">
+          Chrome profiles were found, but none carries a Google account yet. Sign in inside Chrome (Manual
           login), then refresh.
         </p>
       )}
 
-      <div className="mt-2 space-y-2">
+      {/* Profile List */}
+      <div className="space-y-2.5">
         {profiles.map((profile) => {
           const validation = results[profile.id];
           const statusKey: StatusKey = profile.tool_window_open
@@ -270,98 +290,115 @@ export default function ChromeProfilesPanel() {
           return (
             <div
               key={profile.id}
-              className={`rounded-xl border p-2.5 ${isSelected ? 'border-sky-500/50 bg-sky-500/5 ring-1 ring-sky-500/30' : 'border-white/10 bg-slate-950/60'}`}
+              className={`rounded-xl border p-3.5 transition ${
+                isSelected
+                  ? 'border-sky-500/45 bg-sky-500/[0.07] ring-1 ring-sky-500/25'
+                  : 'border-white/10 bg-slate-900/70 hover:border-white/20'
+              }`}
             >
-              <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <p className="truncate text-xs font-medium text-slate-100">{profile.display_name}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="truncate text-sm font-semibold text-slate-100">{profile.display_name}</p>
                     <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${TONE_CLASS[status.tone]}`}>
                       {status.label}
                     </span>
                     {isSelected && (
-                      <span className="rounded-full border border-sky-500/25 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-200">
-                        selected
+                      <span className="rounded-full border border-sky-500/30 bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-200">
+                        Active
                       </span>
                     )}
-                    {profile.is_last_used && <span className="text-[9px] text-slate-500">last used</span>}
+                    {profile.is_last_used && (
+                      <span className="rounded-md bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                        last used
+                      </span>
+                    )}
                     {!profile.has_google_account && (
-                      <span className="rounded-full border border-white/10 bg-slate-700/40 px-2 py-0.5 text-[10px] text-slate-400">
-                        no Google account
+                      <span className="rounded-full border border-white/10 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400">
+                        No Google account
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 font-mono text-[9px] leading-4 text-slate-500">
+                  <p className="mt-1 font-mono text-[11px] text-slate-400">
                     {profile.profile_folder} · {profile.root_channel}
                     {' · '}
                     {email ? maskEmail(email) : 'no account e-mail in Chrome metadata'}
                   </p>
                   {selected?.id === profile.id && profile.session_ready === false && (
-                    <p className="mt-1 text-[10px] leading-4 text-amber-200">
-                      First run for this profile: press <span className="font-medium">Open manual login</span>, sign in
-                      to Gemini in the Chrome window that opens, then Validate.
+                    <p className="mt-1.5 text-[11px] leading-4 text-amber-200">
+                      First run: click <span className="font-semibold">Manual login</span>, sign in to Gemini in the
+                      window that opens, then click <span className="font-semibold">Validate Gemini</span>.
                     </p>
                   )}
                   {profile.is_locked && (
-                    <p className="mt-1 text-[10px] leading-4 text-slate-500">
-                      Chrome has this profile open. That is fine — the tool works on its own copy of it.
+                    <p className="mt-1 text-[11px] leading-4 text-slate-500">
+                      Chrome currently has this profile open — DubVibe safely uses its own isolated copy.
                     </p>
                   )}
                   {profile.tool_window_open && (
-                    <p className="mt-1 text-[10px] leading-4 text-rose-300">
+                    <p className="mt-1 text-[11px] leading-4 text-rose-300">
                       {lockedText(profile.profile_folder)}
                     </p>
                   )}
                   {validation && (
                     <p
-                      className={`mt-1 break-words rounded border px-2 py-1 text-[10px] leading-4 ${
+                      className={`mt-2 break-words rounded-lg border px-2.5 py-1.5 text-[11px] leading-4 ${
                         validation.status === 'ready'
-                          ? 'border-emerald-500/20 bg-emerald-500/5 text-emerald-200'
+                          ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-200'
                           : validation.status === 'locked'
-                            ? 'border-rose-500/20 bg-rose-500/5 text-rose-300'
-                            : 'border-amber-500/20 bg-amber-500/5 text-amber-200'
+                            ? 'border-rose-500/25 bg-rose-500/10 text-rose-300'
+                            : 'border-amber-500/25 bg-amber-500/10 text-amber-200'
                       }`}
                     >
                       {validation.message}
-                      {validation.via === 'session_profile' ? ' (checked in the tool\'s own Chrome profile)' : ''}
+                      {validation.via === 'session_profile' ? " (checked in the tool's own Chrome profile)" : ''}
                     </p>
                   )}
                   {profile.warnings.length > 0 && (
-                    <p className="mt-1 text-[9px] leading-4 text-slate-600">{profile.warnings.join(' · ')}</p>
+                    <p className="mt-1 text-[10px] leading-4 text-slate-500">{profile.warnings.join(' · ')}</p>
                   )}
                 </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-1">
+
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                   <button
+                    type="button"
                     onClick={() => void handleSelect(profile)}
                     disabled={busy !== null || isSelected}
-                    className="flex items-center gap-1 rounded-md border border-white/10 bg-slate-800 px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-40"
+                    className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                      isSelected
+                        ? 'border-sky-500/40 bg-sky-500/20 text-sky-200'
+                        : 'border-white/15 bg-slate-800 text-slate-100 hover:bg-slate-700'
+                    }`}
                     title="Use this profile for Gemini web automation"
                   >
-                    <Check size={11} /> {busy === `select-${profile.id}` ? 'Saving…' : isSelected ? 'Selected' : 'Select'}
+                    <Check size={12} /> {busy === `select-${profile.id}` ? 'Saving…' : isSelected ? 'Selected' : 'Select'}
                   </button>
                   <button
+                    type="button"
                     onClick={() => void handleValidate(profile)}
                     disabled={busy !== null}
-                    className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[10px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+                    className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
                     title="Open this profile on gemini.google.com and check whether it is signed in"
                   >
                     {busy === `validate-${profile.id}` ? 'Checking…' : 'Validate Gemini'}
                   </button>
                   <button
+                    type="button"
                     onClick={() => void handleChooseAccount(profile)}
                     disabled={busy !== null}
-                    className="flex items-center gap-1 rounded-md border border-violet-500/30 bg-violet-500/10 px-2 py-1 text-[10px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:opacity-40"
+                    className="flex items-center gap-1 rounded-lg border border-violet-500/30 bg-violet-500/10 px-2.5 py-1.5 text-[11px] font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:opacity-40"
                     title="Open Google's account picker in the tool's own Chrome window"
                   >
-                    <UserRoundPlus size={11} /> {busy === `choose-${profile.id}` ? 'Opening…' : 'Choose account'}
+                    <UserRoundPlus size={12} /> {busy === `choose-${profile.id}` ? 'Opening…' : 'Account'}
                   </button>
                   <button
+                    type="button"
                     onClick={() => void handleManual(profile)}
                     disabled={busy !== null}
-                    className="flex items-center gap-1 rounded-md border border-white/10 bg-slate-900 px-2 py-1 text-[10px] font-medium text-slate-300 transition hover:bg-slate-800 disabled:opacity-40"
+                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-950 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition hover:bg-slate-800 disabled:opacity-40"
                     title="Open this profile in normal Chrome so you can sign in yourself"
                   >
-                    <LogIn size={11} /> {busy === `manual-${profile.id}` ? 'Opening…' : 'Open manual login'}
+                    <LogIn size={12} /> {busy === `manual-${profile.id}` ? 'Opening…' : 'Manual login'}
                   </button>
                 </div>
               </div>
@@ -371,24 +408,18 @@ export default function ChromeProfilesPanel() {
       </div>
 
       {(chromeProfiles?.errors.length ?? 0) > 0 && (
-        <div className="mt-2 space-y-1">
+        <div className="space-y-1.5">
           {chromeProfiles?.errors.map((error) => (
-            <p key={error} className="break-words rounded border border-amber-500/20 bg-amber-500/5 px-2 py-1 text-[10px] leading-4 text-amber-200">
+            <p key={error} className="break-words rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
               {error}
             </p>
           ))}
         </div>
       )}
 
-      {message && (
-        <p className={`mt-2 rounded-lg border px-3 py-2 text-[11px] ${TONE_CLASS[messageTone]}`}>{message}</p>
-      )}
-
-      <p className="mt-2 text-[9px] leading-4 text-slate-600">
-        The app keeps its own Chrome profile per detection (<span className="font-mono">data\chrome-profile-sessions</span>):
-        sign in once in that window and the session is reused for every check and prompt. It is a separate profile
-        from your normal Chrome, so your browsing session is never touched — and this app never decrypts a cookie.
+      <p className="text-[11px] leading-4 text-slate-500">
+        DubVibe keeps an isolated profile copy under <span className="font-mono text-slate-400">data\chrome-profile-sessions</span> — your main Chrome browsing session is untouched and cookies are never decrypted.
       </p>
-    </section>
+    </div>
   );
 }

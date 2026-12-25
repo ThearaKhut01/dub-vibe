@@ -34,6 +34,10 @@ import {
   Layers,
   ChevronDown,
   Loader2,
+  KeyRound,
+  Globe,
+  Activity,
+  X,
 } from 'lucide-react';
 import { fetchWithTimeout, useStudioStore, type LocalPickedVideo } from './store/useStudioStore';
 import type { QualityReport } from './types';
@@ -229,6 +233,7 @@ function App() {
     deleteSegment,
     providerKeys,
     customApi,
+    chromeProfiles,
     voiceCapabilities,
     refreshVoiceConfig,
     setProviderKey,
@@ -4053,386 +4058,633 @@ function App() {
         </div>
       )}
 
-      {showApiKeys && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setShowApiKeys(false)}>
+      {showApiKeys && (() => {
+        const geminiCount = providerKeys.gemini?.key_count ?? providerKeys.gemini?.keys?.length ?? (providerKeys.gemini?.has_key ? 1 : 0);
+        const openaiCount = providerKeys.openai?.key_count ?? providerKeys.openai?.keys?.length ?? (providerKeys.openai?.has_key ? 1 : 0);
+        const codecraftCount = providerKeys.codecraft?.key_count ?? providerKeys.codecraft?.keys?.length ?? (providerKeys.codecraft?.has_key ? 1 : 0);
+        const customCount = providerKeys.custom?.key_count ?? providerKeys.custom?.keys?.length ?? (customApi?.has_key ? 1 : 0);
+        const configuredProvidersCount =
+          (geminiCount > 0 ? 1 : 0) +
+          (openaiCount > 0 ? 1 : 0) +
+          (codecraftCount > 0 ? 1 : 0) +
+          (customApi?.configured ? 1 : 0);
+        const totalKeysStored = geminiCount + openaiCount + codecraftCount + customCount;
+        const selectedChrome = chromeProfiles?.selected ?? null;
+
+        const navItems = [
+          {
+            id: 'keys' as const,
+            label: 'Keys & endpoints',
+            subtitle: 'API keys & fallback chain',
+            icon: KeyRound,
+            accentActive: 'border-orange-500/40 bg-orange-500/12 text-orange-100',
+            iconActive: 'bg-orange-500/20 text-orange-300',
+            badge: configuredProvidersCount > 0 ? `${configuredProvidersCount}/4 ready` : 'Setup',
+            badgeClass: configuredProvidersCount > 0
+              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25'
+              : 'bg-slate-800 text-slate-400 border-white/10',
+          },
+          {
+            id: 'chrome' as const,
+            label: 'Chrome Profiles',
+            subtitle: 'Gemini web browser session',
+            icon: Globe,
+            accentActive: 'border-sky-500/40 bg-sky-500/12 text-sky-100',
+            iconActive: 'bg-sky-500/20 text-sky-300',
+            badge: selectedChrome ? selectedChrome.profile_folder : 'Not set',
+            badgeClass: selectedChrome
+              ? 'bg-sky-500/15 text-sky-200 border-sky-500/25'
+              : 'bg-slate-800 text-slate-400 border-white/10',
+          },
+          {
+            id: 'live' as const,
+            label: 'Live',
+            subtitle: 'Router graph, quotas & logs',
+            icon: Activity,
+            accentActive: 'border-emerald-500/40 bg-emerald-500/12 text-emerald-100',
+            iconActive: 'bg-emerald-500/20 text-emerald-300',
+            badge: 'Live',
+            badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25',
+            liveDot: true,
+          },
+        ];
+
+        const activePageMeta =
+          apiSettingsTab === 'chrome'
+            ? {
+                title: 'Chrome Profiles',
+                desc: 'Choose a local Chrome profile for Gemini web translation — metadata stays strictly on this PC.',
+                icon: Globe,
+                iconTone: 'bg-sky-500/15 text-sky-300 border-sky-500/25',
+              }
+            : apiSettingsTab === 'live'
+              ? {
+                  title: 'Live Monitor',
+                  desc: 'Real-time request routing, token usage, cooldown timers, and cost estimates over the local socket.',
+                  icon: Activity,
+                  iconTone: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25',
+                }
+              : {
+                  title: 'Keys & endpoints',
+                  desc: 'Manage API keys and custom OpenAI-compatible endpoints stored securely in Windows Credential Manager.',
+                  icon: KeyRound,
+                  iconTone: 'bg-orange-500/15 text-orange-300 border-orange-500/25',
+                };
+        const ActivePageIcon = activePageMeta.icon;
+
+        return (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-5"
+          onClick={() => setShowApiKeys(false)}
+        >
           <div
-            className={`flex max-h-[85vh] w-full flex-col overflow-hidden rounded-2xl border border-white/10 bg-slate-950 shadow-2xl ${apiSettingsTab === 'live' ? 'max-w-5xl' : apiSettingsTab === 'chrome' ? 'max-w-3xl' : 'max-w-4xl'}`}
+            className="flex h-[85vh] max-h-[840px] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-slate-950 shadow-2xl md:flex-row"
             onClick={(event) => event.stopPropagation()}
           >
-            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-slate-950 px-4 py-4 sm:px-5">
-              <div className="flex min-w-0 items-center gap-3">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-orange-500/15 text-orange-300">
-                  <Cpu size={16} />
+            {/* Left Sidebar Navigation (Desktop) */}
+            <aside className="hidden w-52 shrink-0 flex-col border-r border-white/10 bg-slate-900/50 p-3.5 md:flex">
+              <div className="flex items-center gap-2.5 px-1 pb-4">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-orange-500/25 bg-gradient-to-br from-orange-500/20 to-amber-500/10 text-orange-300 shadow-inner">
+                  <Cpu size={17} />
                 </span>
                 <div className="min-w-0">
-                  <h2 className="text-[15px] font-medium tracking-tight text-slate-100">Online AI Providers</h2>
-                  <p className="mt-0.5 text-[11px] leading-4 text-slate-500">
-                  {apiSettingsTab === 'chrome' ? (
-                    <>
-                      Pick the Chrome profile the tool may drive for Gemini web. Only Chrome's own metadata is
-                      read, and nothing leaves this PC.
-                    </>
-                  ) : apiSettingsTab === 'live' ? (
-                    <>
-                      Live token usage, reset countdowns and cost estimates per provider — Chrome profile
-                      and saved API keys. Updated over the local socket; no credentials leave this PC.
-                    </>
-                  ) : (
-                    <>
-                      Keys are stored in Windows Credential Manager — never in the browser. Gemini and OpenAI keys enable
-                      <span className="text-slate-300"> dubbing (TTS)</span> and
-                      <span className="text-slate-300"> translation</span> (batched, up to 60 lines per request, using the
-                      selected Gemini model); the CodeCraft key adds
-                      <span className="text-slate-300"> free-tier translation</span>, and a custom endpoint adds
-                      <span className="text-slate-300"> your own OpenAI-compatible API</span>.
-                    </>
-                  )}
-                  </p>
+                  <h2 className="truncate text-sm font-semibold tracking-tight text-slate-100">
+                    Online AI Providers
+                  </h2>
+                  <p className="text-[11px] text-slate-500">Credentials &amp; Routing</p>
                 </div>
               </div>
-              <button
-                onClick={() => setShowApiKeys(false)}
-                aria-label="Close"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[13px] text-slate-500 transition hover:bg-white/5 hover:text-slate-100"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="flex shrink-0 gap-1 overflow-x-auto overflow-y-hidden border-b border-white/10 bg-slate-950/60 px-4 py-2 sm:px-5">
-              {([
-                { id: 'keys', label: 'Keys & endpoints' },
-                { id: 'chrome', label: 'Chrome Profiles' },
-                { id: 'live', label: 'Live' },
-              ] as const).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  aria-pressed={apiSettingsTab === tab.id}
-                  onClick={() => setApiSettingsTab(tab.id)}
-                  className={`inline-flex h-8 shrink-0 items-center whitespace-nowrap rounded-lg border px-3 font-sans text-[11px] font-medium not-italic leading-none transition ${
-                    apiSettingsTab === tab.id
-                      ? 'border-orange-500/40 bg-orange-500/10 text-orange-200'
-                      : 'border-transparent text-slate-400 hover:border-white/10 hover:bg-white/5 hover:text-slate-200'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-            <div className={`flex-1 overflow-y-auto px-4 py-4 sm:px-5 ${apiSettingsTab === 'keys' ? '' : 'hidden'}`}>
-              <div className="grid gap-4 sm:grid-cols-2">
-                {([
-                {
-                  id: 'gemini', label: 'Google Gemini',
-                  placeholder: 'Paste your Google AI API key (AI Studio)',
-                  value: geminiKeyInput, setValue: setGeminiKeyInput,
-                },
-                {
-                  id: 'openai', label: 'OpenAI',
-                  placeholder: 'Paste your OpenAI API key (sk-...)',
-                  value: openaiKeyInput, setValue: setOpenaiKeyInput,
-                },
-                {
-                  id: 'codecraft', label: 'CodeCraft',
-                  placeholder: 'Paste your CodeCraft API key (cc_...)',
-                  value: codecraftKeyInput, setValue: setCodecraftKeyInput,
-                },
-              ] as const).map(({ id: provider, label, placeholder, value, setValue }) => {
-                const status = providerKeys[provider];
-                const storedKeys = status?.keys ?? [];
-                const keyCount = status?.key_count ?? storedKeys.length ?? (status?.has_key ? 1 : 0);
-                const configured = Boolean(status?.has_key) || keyCount > 0;
-                return (
-                  <div key={provider} className="rounded-xl border border-white/10 bg-slate-900/80 p-3">
-                    <div className="mb-2 flex items-center justify-between gap-2">
-                      <p className="text-sm font-medium text-slate-200">{label}</p>
-                      <span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${configured ? 'bg-emerald-500/20 text-emerald-200' : 'bg-slate-700/60 text-slate-300'}`}>
-                        {configured
-                          ? `● ${keyCount} ${keyCount === 1 ? 'key' : 'keys'} stored`
-                          : '○ Not configured'}
+
+              <nav className="mt-1 flex-1 space-y-1.5" aria-label="Online AI Providers sections">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  const active = apiSettingsTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={active ? 'page' : undefined}
+                      onClick={() => setApiSettingsTab(item.id)}
+                      className={`group flex w-full items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition ${
+                        active
+                          ? item.accentActive
+                          : 'border-transparent text-slate-400 hover:border-white/10 hover:bg-white/[0.04] hover:text-slate-200'
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition ${
+                          active
+                            ? item.iconActive
+                            : 'bg-slate-800/80 text-slate-400 group-hover:text-slate-200'
+                        }`}
+                      >
+                        <Icon size={14} />
                       </span>
-                    </div>
-                    {storedKeys.length > 0 && (
-                      <div className="mb-2 space-y-1.5">
-                        {storedKeys.map((item, idx) => (
-                          <div
-                            key={item.id}
-                            className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-slate-950/90 px-2.5 py-1.5 text-[11px]"
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate text-xs font-semibold leading-tight">
+                            {item.label}
+                          </span>
+                          <span
+                            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9px] font-medium leading-none ${item.badgeClass}`}
                           >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="font-mono text-[10px] text-slate-500">#{idx + 1}</span>
-                              <span className="truncate font-mono text-slate-200">{item.hint}</span>
-                              {item.cooling_down ? (
-                                <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200">
-                                  Cooldown {item.cooldown_seconds ?? 0}s
-                                </span>
-                              ) : item.active ? (
-                                <span className="shrink-0 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-200">
-                                  Active
-                                </span>
-                              ) : (
-                                <span className="shrink-0 rounded-full bg-slate-700/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
-                                  Fallback
-                                </span>
-                              )}
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => void handleTestKey(provider, item.id)}
-                                disabled={keyBusy !== null}
-                                className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                                title="Test this key"
-                              >
-                                {keyBusy === `${provider}:${item.id}` ? '…' : 'Test'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleRemoveKey(provider, item.id)}
-                                disabled={keyBusy !== null}
-                                className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                                title="Remove this key"
-                              >
-                                ×
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="password"
-                        value={value}
-                        onChange={(event) => setValue(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter' && value.trim() && keyBusy === null) {
-                            event.preventDefault();
-                            void handleAddKey(provider, value, () => setValue(''));
-                          }
-                        }}
-                        placeholder={configured ? `Add backup ${label} API key` : placeholder}
-                        spellCheck={false}
-                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-200"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleAddKey(provider, value, () => setValue(''))}
-                        disabled={keyBusy !== null || !value.trim()}
-                        className="shrink-0 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 transition disabled:opacity-40"
-                      >
-                        {keyBusy === provider ? 'Adding…' : '+ Add key'}
-                      </button>
-                    </div>
-                    <div className="mt-2 flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleTestKey(provider)}
-                        disabled={keyBusy !== null || !configured}
-                        className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                      >
-                        {keyBusy === provider ? 'Testing…' : keyCount > 1 ? `Test all ${keyCount} keys` : 'Test connection'}
-                      </button>
-                      {configured && (
-                        <button
-                          type="button"
-                          onClick={() => { setValue(''); void handleRemoveKey(provider); }}
-                          disabled={keyBusy !== null}
-                          className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                        >
-                          {keyCount > 1 ? 'Remove all' : 'Remove'}
-                        </button>
-                      )}
-                    </div>
-                    {provider === 'gemini' && (
-                      <p className="mt-1.5 text-[10px] leading-4 text-slate-500">
-                        Get keys at aistudio.google.com/apikey. Add as many keys as you want — on 429/quota/auth errors,
-                        the next key takes over automatically. Translation into any app language (Khmer included) works;
-                        Gemini <span className="text-slate-400">TTS</span> falls back to Edge TTS for Khmer.
-                      </p>
-                    )}
-                    {provider === 'openai' && (
-                      <p className="mt-1.5 text-[10px] leading-4 text-slate-500">
-                        OpenAI <span className="text-slate-400">API</span> keys from platform.openai.com — your ChatGPT subscription is not used here.
-                        Add backup keys for automatic fallback across dubbing, translation, acting analysis, and review.
-                      </p>
-                    )}
-                    {provider === 'codecraft' && (
-                      <p className="mt-1.5 text-[10px] leading-4 text-slate-500">
-                        Get keys at codecraftapi.com — free tier includes 1M tokens/month. Add multiple keys for automatic
-                        fallback on rate limits or quota exhaustion (translation only).
-                      </p>
-                    )}
-                  </div>
-                );
-              })}
-              {(() => {
-                const customStatus = providerKeys.custom;
-                const customStoredKeys = customStatus?.keys ?? [];
-                const customKeyCount = customStatus?.key_count ?? customStoredKeys.length ?? (customApi?.has_key ? 1 : 0);
-                return (
-              <div className="rounded-xl border border-violet-500/25 bg-slate-900/80 p-3">
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <p className="text-sm font-medium text-slate-200">Custom API (OpenAI-compatible)</p>
-                  <span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${customApi?.configured ? 'bg-emerald-500/20 text-emerald-200' : 'bg-slate-700/60 text-slate-300'}`}>
-                    {customApi?.configured
-                      ? customKeyCount > 0
-                        ? `● Configured · ${customKeyCount} ${customKeyCount === 1 ? 'key' : 'keys'}`
-                        : '● Configured'
-                      : '○ Not configured'}
-                  </span>
-                </div>
-                <div className="space-y-2">
-                  <input
-                    value={customBaseUrl}
-                    onChange={(event) => setCustomBaseUrl(event.target.value)}
-                    placeholder="Base URL — e.g. https://openrouter.ai/api/v1 or http://localhost:11434/v1"
-                    spellCheck={false}
-                    className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-200"
-                  />
-                  <input
-                    value={customModel}
-                    onChange={(event) => setCustomModel(event.target.value)}
-                    placeholder="Model — e.g. mistralai/mistral-large-2512, qwen/qwen3.8-omni-flash:free"
-                    spellCheck={false}
-                    className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-200"
-                  />
-                  {customStoredKeys.length > 0 && (
-                    <div className="space-y-1.5">
-                      {customStoredKeys.map((item, idx) => (
-                        <div
-                          key={item.id}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-slate-950/90 px-2.5 py-1.5 text-[11px]"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span className="font-mono text-[10px] text-slate-500">#{idx + 1}</span>
-                            <span className="truncate font-mono text-slate-200">{item.hint}</span>
-                            {item.cooling_down ? (
-                              <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200">
-                                Cooldown {item.cooldown_seconds ?? 0}s
-                              </span>
-                            ) : item.active ? (
-                              <span className="shrink-0 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-200">
-                                Active
-                              </span>
-                            ) : (
-                              <span className="shrink-0 rounded-full bg-slate-700/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
-                                Fallback
-                              </span>
+                            {item.liveDot && (
+                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
                             )}
+                            <span className="max-w-[64px] truncate">{item.badge}</span>
+                          </span>
+                        </div>
+                        <p className="mt-0.5 truncate text-[10px] text-slate-500">
+                          {item.subtitle}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </nav>
+
+              <div className="mt-4 rounded-xl border border-white/10 bg-slate-950/70 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-300">
+                  <ShieldCheck size={13} className="shrink-0 text-emerald-400" />
+                  <span>Local-first security</span>
+                </div>
+                <p className="mt-1 text-[10px] leading-4 text-slate-500">
+                  Keys stay in Windows Credential Manager and Chrome metadata never leaves this PC.
+                </p>
+              </div>
+            </aside>
+
+            {/* Right Content Shell (Unified Header + Active Page) */}
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {/* Mobile Top Header & Segmented Switcher */}
+              <div className="flex shrink-0 flex-col gap-2.5 border-b border-white/10 bg-slate-900/60 px-4 py-3 md:hidden">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-orange-500/15 text-orange-300">
+                      <Cpu size={14} />
+                    </span>
+                    <span className="text-sm font-semibold text-slate-100">Online AI Providers</span>
+                  </div>
+                  <button
+                    onClick={() => setShowApiKeys(false)}
+                    aria-label="Close"
+                    className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/5 hover:text-white"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/10 bg-slate-950 p-1">
+                  {navItems.map((item) => {
+                    const Icon = item.icon;
+                    const active = apiSettingsTab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setApiSettingsTab(item.id)}
+                        className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                          active
+                            ? 'bg-slate-800 text-white shadow-sm'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Icon size={12} />
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Consistent Page Header (Desktop) */}
+              <header className="hidden shrink-0 items-center justify-between gap-4 border-b border-white/10 bg-slate-950/90 px-6 py-4 md:flex">
+                <div className="flex min-w-0 items-center gap-3">
+                  <span
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${activePageMeta.iconTone}`}
+                  >
+                    <ActivePageIcon size={16} />
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="truncate text-[15px] font-semibold tracking-tight text-slate-100">
+                      {activePageMeta.title}
+                    </h3>
+                    <p className="mt-0.5 truncate text-xs text-slate-400">
+                      {activePageMeta.desc}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setShowApiKeys(false)}
+                  aria-label="Close"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-transparent text-slate-400 transition hover:border-white/10 hover:bg-white/5 hover:text-white"
+                >
+                  <X size={16} />
+                </button>
+              </header>
+
+              {/* Page 1: Keys & endpoints */}
+              <div className={`flex-1 overflow-y-auto px-5 py-5 sm:px-6 ${apiSettingsTab === 'keys' ? '' : 'hidden'}`}>
+                <div className="mb-4 grid grid-cols-3 gap-2.5">
+                  <div className="rounded-xl border border-white/10 bg-slate-900/60 px-3.5 py-2.5">
+                    <p className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                      Active Providers
+                    </p>
+                    <p className="mt-0.5 text-base font-semibold text-slate-100">
+                      {configuredProvidersCount} <span className="text-xs font-normal text-slate-500">/ 4</span>
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-slate-900/60 px-3.5 py-2.5">
+                    <p className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                      Stored Keys
+                    </p>
+                    <p className="mt-0.5 text-base font-semibold text-slate-100">
+                      {totalKeysStored} <span className="text-xs font-normal text-slate-500">auto-failover</span>
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-slate-900/60 px-3.5 py-2.5">
+                    <p className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                      Vault Storage
+                    </p>
+                    <p className="mt-0.5 flex items-center gap-1.5 text-xs font-medium text-emerald-300">
+                      <ShieldCheck size={13} className="shrink-0" />
+                      <span className="truncate">Credential Manager</span>
+                    </p>
+                  </div>
+                </div>
+
+                {keyTestMessage && (
+                  <div
+                    className={`mb-4 rounded-xl border px-3.5 py-2.5 text-xs ${
+                      keyTestMessage.includes('connected')
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                        : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                    }`}
+                  >
+                    {keyTestMessage}
+                  </div>
+                )}
+
+                <div className="grid gap-4 lg:grid-cols-2">
+                  {([
+                    {
+                      id: 'gemini',
+                      label: 'Google Gemini',
+                      badges: ['Translate', 'TTS'],
+                      accentBorder: 'border-sky-500/25 hover:border-sky-500/40',
+                      accentDot: 'bg-sky-400',
+                      placeholder: 'Paste Google AI Studio key (AIza...)',
+                      helper:
+                        'aistudio.google.com/apikey · Batched translation (up to 60 lines/req) with automatic key failover on 429/quota. Khmer TTS auto-uses Edge TTS.',
+                      value: geminiKeyInput,
+                      setValue: setGeminiKeyInput,
+                    },
+                    {
+                      id: 'openai',
+                      label: 'OpenAI',
+                      badges: ['Translate', 'TTS', 'Review'],
+                      accentBorder: 'border-emerald-500/25 hover:border-emerald-500/40',
+                      accentDot: 'bg-emerald-400',
+                      placeholder: 'Paste OpenAI API key (sk-...)',
+                      helper:
+                        'platform.openai.com · API keys only (not ChatGPT Plus). Add backup keys for automatic fallback across dubbing, translation, and review.',
+                      value: openaiKeyInput,
+                      setValue: setOpenaiKeyInput,
+                    },
+                    {
+                      id: 'codecraft',
+                      label: 'CodeCraft',
+                      badges: ['Free-tier Translate'],
+                      accentBorder: 'border-amber-500/25 hover:border-amber-500/40',
+                      accentDot: 'bg-amber-400',
+                      placeholder: 'Paste CodeCraft API key (cc_...)',
+                      helper:
+                        'codecraftapi.com · Free tier includes 1M tokens/month. Add multiple keys for automatic fallback on rate limits (translation only).',
+                      value: codecraftKeyInput,
+                      setValue: setCodecraftKeyInput,
+                    },
+                  ] as const).map(({ id: provider, label, badges, accentBorder, accentDot, placeholder, helper, value, setValue }) => {
+                    const status = providerKeys[provider];
+                    const storedKeys = status?.keys ?? [];
+                    const keyCount = status?.key_count ?? storedKeys.length ?? (status?.has_key ? 1 : 0);
+                    const configured = Boolean(status?.has_key) || keyCount > 0;
+                    return (
+                      <div
+                        key={provider}
+                        className={`flex flex-col rounded-xl border bg-slate-900/75 p-4 transition ${accentBorder}`}
+                      >
+                        <div className="mb-3 flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className={`h-2 w-2 shrink-0 rounded-full ${configured ? accentDot : 'bg-slate-600'}`} />
+                              <p className="text-sm font-semibold text-slate-100">{label}</p>
+                            </div>
+                            <div className="mt-1.5 flex flex-wrap gap-1">
+                              {badges.map((b) => (
+                                <span
+                                  key={b}
+                                  className="rounded-md border border-white/10 bg-slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-400"
+                                >
+                                  {b}
+                                </span>
+                              ))}
+                            </div>
                           </div>
-                          <div className="flex shrink-0 items-center gap-1">
+                          <span
+                            className={`shrink-0 rounded-full border px-2.5 py-1 text-[10px] font-semibold ${
+                              configured
+                                ? 'border-emerald-500/25 bg-emerald-500/15 text-emerald-200'
+                                : 'border-white/10 bg-slate-800/80 text-slate-400'
+                            }`}
+                          >
+                            {configured
+                              ? `${keyCount} ${keyCount === 1 ? 'key' : 'keys'} ready`
+                              : 'Not configured'}
+                          </span>
+                        </div>
+
+                        {storedKeys.length > 0 && (
+                          <div className="mb-3 space-y-1.5">
+                            {storedKeys.map((item, idx) => (
+                              <div
+                                key={item.id}
+                                className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-slate-950/90 px-2.5 py-1.5 text-[11px]"
+                              >
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <span className="font-mono text-[10px] text-slate-500">#{idx + 1}</span>
+                                  <span className="truncate font-mono text-slate-200">{item.hint}</span>
+                                  {item.cooling_down ? (
+                                    <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200">
+                                      Cooldown {item.cooldown_seconds ?? 0}s
+                                    </span>
+                                  ) : item.active ? (
+                                    <span className="shrink-0 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-200">
+                                      Active
+                                    </span>
+                                  ) : (
+                                    <span className="shrink-0 rounded-full bg-slate-700/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
+                                      Fallback
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleTestKey(provider, item.id)}
+                                    disabled={keyBusy !== null}
+                                    className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+                                    title="Test this key"
+                                  >
+                                    {keyBusy === `${provider}:${item.id}` ? '…' : 'Test'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRemoveKey(provider, item.id)}
+                                    disabled={keyBusy !== null}
+                                    className="rounded-md border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
+                                    title="Remove this key"
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="password"
+                            value={value}
+                            onChange={(event) => setValue(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter' && value.trim() && keyBusy === null) {
+                                event.preventDefault();
+                                void handleAddKey(provider, value, () => setValue(''));
+                              }
+                            }}
+                            placeholder={configured ? `Add backup ${label} key` : placeholder}
+                            spellCheck={false}
+                            className="min-w-0 flex-1 rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-sky-500/50 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleAddKey(provider, value, () => setValue(''))}
+                            disabled={keyBusy !== null || !value.trim()}
+                            className="shrink-0 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-40"
+                          >
+                            {keyBusy === provider ? 'Adding…' : '+ Add'}
+                          </button>
+                        </div>
+
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleTestKey(provider)}
+                            disabled={keyBusy !== null || !configured}
+                            className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+                          >
+                            {keyBusy === provider ? 'Testing…' : keyCount > 1 ? `Test all (${keyCount})` : 'Test connection'}
+                          </button>
+                          {configured && (
                             <button
                               type="button"
-                              onClick={() => void handleTestKey('custom', item.id)}
-                              disabled={keyBusy !== null || !customApi?.configured}
-                              className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                              title="Test this key"
-                            >
-                              {keyBusy === `custom:${item.id}` ? '…' : 'Test'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleRemoveKey('custom', item.id)}
+                              onClick={() => { setValue(''); void handleRemoveKey(provider); }}
                               disabled={keyBusy !== null}
-                              className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                              title="Remove this key"
+                              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
                             >
-                              ×
+                              {keyCount > 1 ? 'Remove all' : 'Remove'}
+                            </button>
+                          )}
+                        </div>
+
+                        <p className="mt-auto pt-3 text-[11px] leading-4 text-slate-500">{helper}</p>
+                      </div>
+                    );
+                  })}
+
+                  {(() => {
+                    const customStatus = providerKeys.custom;
+                    const customStoredKeys = customStatus?.keys ?? [];
+                    const customKeyCount = customStatus?.key_count ?? customStoredKeys.length ?? (customApi?.has_key ? 1 : 0);
+                    return (
+                      <div className="flex flex-col rounded-xl border border-violet-500/25 bg-slate-900/75 p-4 transition hover:border-violet-500/40">
+                        <div className="mb-3 flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className={`h-2 w-2 shrink-0 rounded-full ${customApi?.configured ? 'bg-violet-400' : 'bg-slate-600'}`} />
+                              <p className="text-sm font-semibold text-slate-100">Custom API (OpenAI-compatible)</p>
+                            </div>
+                            <div className="mt-1.5 flex flex-wrap gap-1">
+                              {['OpenRouter', 'DeepSeek', 'Ollama / LM Studio'].map((b) => (
+                                <span
+                                  key={b}
+                                  className="rounded-md border border-white/10 bg-slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-400"
+                                >
+                                  {b}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-full border px-2.5 py-1 text-[10px] font-semibold ${
+                              customApi?.configured
+                                ? 'border-emerald-500/25 bg-emerald-500/15 text-emerald-200'
+                                : 'border-white/10 bg-slate-800/80 text-slate-400'
+                            }`}
+                          >
+                            {customApi?.configured
+                              ? customKeyCount > 0
+                                ? `Ready · ${customKeyCount} ${customKeyCount === 1 ? 'key' : 'keys'}`
+                                : 'Endpoint ready'
+                              : 'Not configured'}
+                          </span>
+                        </div>
+
+                        <div className="space-y-2">
+                          <input
+                            value={customBaseUrl}
+                            onChange={(event) => setCustomBaseUrl(event.target.value)}
+                            placeholder="Base URL — e.g. https://openrouter.ai/api/v1"
+                            spellCheck={false}
+                            className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-violet-500/50 focus:outline-none"
+                          />
+                          <input
+                            value={customModel}
+                            onChange={(event) => setCustomModel(event.target.value)}
+                            placeholder="Model(s) — comma-separated for fallback"
+                            spellCheck={false}
+                            className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-violet-500/50 focus:outline-none"
+                          />
+                          {customStoredKeys.length > 0 && (
+                            <div className="space-y-1.5">
+                              {customStoredKeys.map((item, idx) => (
+                                <div
+                                  key={item.id}
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-slate-950/90 px-2.5 py-1.5 text-[11px]"
+                                >
+                                  <div className="flex min-w-0 items-center gap-2">
+                                    <span className="font-mono text-[10px] text-slate-500">#{idx + 1}</span>
+                                    <span className="truncate font-mono text-slate-200">{item.hint}</span>
+                                    {item.cooling_down ? (
+                                      <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200">
+                                        Cooldown {item.cooldown_seconds ?? 0}s
+                                      </span>
+                                    ) : item.active ? (
+                                      <span className="shrink-0 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-200">
+                                        Active
+                                      </span>
+                                    ) : (
+                                      <span className="shrink-0 rounded-full bg-slate-700/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
+                                        Fallback
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleTestKey('custom', item.id)}
+                                      disabled={keyBusy !== null || !customApi?.configured}
+                                      className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+                                      title="Test this key"
+                                    >
+                                      {keyBusy === `custom:${item.id}` ? '…' : 'Test'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleRemoveKey('custom', item.id)}
+                                      disabled={keyBusy !== null}
+                                      className="rounded-md border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
+                                      title="Remove this key"
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="password"
+                              value={customKeyInput}
+                              onChange={(event) => setCustomKeyInput(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter' && customKeyInput.trim() && keyBusy === null) {
+                                  event.preventDefault();
+                                  void handleAddKey('custom', customKeyInput, () => setCustomKeyInput(''));
+                                }
+                              }}
+                              placeholder={customKeyCount > 0 ? 'Add backup API key' : 'API key (optional for local servers)'}
+                              spellCheck={false}
+                              className="min-w-0 flex-1 rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-violet-500/50 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handleAddKey('custom', customKeyInput, () => setCustomKeyInput(''))}
+                              disabled={keyBusy !== null || !customKeyInput.trim()}
+                              className="shrink-0 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-40"
+                            >
+                              {keyBusy === 'custom' ? 'Adding…' : '+ Add'}
                             </button>
                           </div>
                         </div>
-                      ))}
-                    </div>
-                  )}
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="password"
-                      value={customKeyInput}
-                      onChange={(event) => setCustomKeyInput(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter' && customKeyInput.trim() && keyBusy === null) {
-                          event.preventDefault();
-                          void handleAddKey('custom', customKeyInput, () => setCustomKeyInput(''));
-                        }
-                      }}
-                      placeholder={customKeyCount > 0 ? 'Add backup API key' : 'API key (optional — local servers usually need none)'}
-                      spellCheck={false}
-                      className="min-w-0 flex-1 rounded-lg border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-200"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void handleAddKey('custom', customKeyInput, () => setCustomKeyInput(''))}
-                      disabled={keyBusy !== null || !customKeyInput.trim()}
-                      className="shrink-0 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 transition disabled:opacity-40"
-                    >
-                      {keyBusy === 'custom' ? 'Adding…' : '+ Add key'}
-                    </button>
-                  </div>
+
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveCustom()}
+                            disabled={keyBusy !== null}
+                            className="rounded-lg border border-violet-500/30 bg-violet-500/15 px-3 py-1.5 text-xs font-medium text-violet-200 transition hover:bg-violet-500/25 disabled:opacity-40"
+                          >
+                            {keyBusy === 'custom' ? 'Saving…' : 'Save endpoint'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleTestKey('custom')}
+                            disabled={keyBusy !== null || !customApi?.configured}
+                            className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+                          >
+                            {keyBusy === 'custom' ? 'Testing…' : customKeyCount > 1 ? `Test all (${customKeyCount})` : 'Test connection'}
+                          </button>
+                          {customKeyCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => { setCustomKeyInput(''); void handleRemoveKey('custom'); }}
+                              disabled={keyBusy !== null}
+                              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-40"
+                            >
+                              {customKeyCount > 1 ? 'Remove all' : 'Remove key'}
+                            </button>
+                          )}
+                        </div>
+
+                        <p className="mt-auto pt-3 text-[11px] leading-4 text-slate-500">
+                          Supports any <span className="font-mono text-slate-400">POST /chat/completions</span> API for translation. Separate models with commas and add multiple keys for automatic 429/401/5xx failover.
+                        </p>
+                      </div>
+                    );
+                  })()}
                 </div>
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void handleSaveCustom()}
-                    disabled={keyBusy !== null}
-                    className="rounded-lg border border-white/10 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition disabled:opacity-40"
-                  >
-                    {keyBusy === 'custom' ? 'Saving…' : 'Save endpoint'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleTestKey('custom')}
-                    disabled={keyBusy !== null || !customApi?.configured}
-                    className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                  >
-                    {keyBusy === 'custom' ? 'Testing…' : customKeyCount > 1 ? `Test all ${customKeyCount} keys` : 'Test connection'}
-                  </button>
-                  {customKeyCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => { setCustomKeyInput(''); void handleRemoveKey('custom'); }}
-                      disabled={keyBusy !== null}
-                      className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                    >
-                      {customKeyCount > 1 ? 'Remove all keys' : 'Remove key'}
-                    </button>
-                  )}
+              </div>
+
+              {/* Page 2: Chrome Profiles */}
+              {apiSettingsTab === 'chrome' && (
+                <div className="flex-1 overflow-y-auto px-5 py-5 sm:px-6">
+                  <ChromeProfilesPanel />
                 </div>
-                <p className="mt-1.5 text-[10px] leading-4 text-slate-500">
-                  Any endpoint that implements <span className="text-slate-400">POST /chat/completions</span> with the
-                  OpenAI request shape (OpenRouter, DeepSeek, Groq, a company gateway, LM Studio, vLLM, Ollama /v1).
-                  Used for <span className="text-slate-400">translation only</span>, and only when you pick it in the
-                  Translation engine list. A bare host gets <span className="text-slate-400">/v1</span> appended.
-                </p>
-                <p className="mt-1 text-[10px] leading-4 text-slate-500">
-                  Separate models with commas and add multiple API keys to build a full fallback chain. On
-                  <span className="text-slate-400"> 429</span>, <span className="text-slate-400">402</span>,
-                  <span className="text-slate-400"> 401</span>, or <span className="text-slate-400">5xx</span>,
-                  the next key or model takes over automatically.
-                </p>
-              </div>
-                );
-              })()}
-              </div>
-              {keyTestMessage && (
-                <p className={`rounded-lg border px-3 py-2 text-xs ${keyTestMessage.includes('connected') ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200' : 'border-amber-500/30 bg-amber-500/10 text-amber-200'}`}>
-                  {keyTestMessage}
-                </p>
+              )}
+
+              {/* Page 3: Live Monitor */}
+              {apiSettingsTab === 'live' && (
+                <div className="flex-1 overflow-y-auto px-5 py-5 sm:px-6">
+                  <ApiLiveView />
+                </div>
               )}
             </div>
-            {apiSettingsTab === 'live' && (
-              <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">
-                <ApiLiveView />
-              </div>
-            )}
-            {apiSettingsTab === 'chrome' && (
-              <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">
-                <ChromeProfilesPanel />
-              </div>
-            )}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {deleteTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setDeleteTarget(null)}>

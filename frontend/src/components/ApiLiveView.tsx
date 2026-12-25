@@ -332,19 +332,21 @@ export default function ApiLiveView() {
     return nodes.filter((node) => (node.tier ?? 'cheap') === tierFilter);
   }, [nodes, tierFilter]);
 
-  // Tightened radial geometry around DubVibe Router: compact, readable, zero wasted void.
+  // Spacious radial geometry around DubVibe Router: guarantees zero overlap between
+  // provider cards and the center router hub across all desktop widths.
   const geometry = useMemo(() => {
     const cx = size.w / 2;
     const cy = size.h / 2;
     const count = visibleNodes.length;
-    const nodeW = size.w < 520 ? 156 : 192;
-    const rx = Math.max(96, Math.min(size.w * 0.34, (size.w - nodeW - 24) / 2, 260));
-    const ry = Math.max(76, Math.min(size.h * 0.34, 138));
+    const nodeW = size.w < 640 ? 156 : 184;
+    const nodeH = 88;
+    const rx = Math.max(135, Math.min(size.w * 0.36, (size.w - nodeW - 28) / 2, 320));
+    const ry = Math.max(108, Math.min(size.h * 0.37, (size.h - nodeH - 20) / 2, 146));
     const points = visibleNodes.map((_, index) => {
       const angle = -Math.PI / 2 + (index * 2 * Math.PI) / Math.max(count, 1);
       return { x: cx + Math.cos(angle) * rx, y: cy + Math.sin(angle) * ry };
     });
-    return { cx, cy, points };
+    return { cx, cy, points, nodeW };
   }, [visibleNodes, size.w, size.h]);
 
   const visibleIndex = useMemo(() => {
@@ -811,11 +813,11 @@ export default function ApiLiveView() {
         </div>
       </div>
 
-      {/* Primary single view: Node Graph + Right-Side Detail Drawer */}
-      <div className={`grid gap-3 ${selectedNode ? 'lg:grid-cols-[minmax(0,1fr)_340px]' : 'grid-cols-1'}`}>
+      {/* Primary view: Full-width Node Graph + Clean Horizontal Detail Panel below (prevents graph squeeze/overlap) */}
+      <div className="space-y-3">
         <div
           ref={boxRef}
-          className="relative h-[340px] overflow-hidden rounded-xl border border-white/10 bg-slate-950/75 sm:h-[380px]"
+          className="relative h-[380px] overflow-hidden rounded-xl border border-white/10 bg-slate-950/75 sm:h-[400px]"
         >
           <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden>
             {geometry.points.map((point, index) => {
@@ -839,7 +841,7 @@ export default function ApiLiveView() {
 
           {/* Center DubVibe Router node */}
           <div
-            className="absolute z-10 flex w-[144px] flex-col items-center justify-center rounded-xl border border-orange-500/50 bg-slate-900/95 px-3 py-2.5 text-center shadow-lg shadow-orange-950/30"
+            className="absolute z-10 flex w-[144px] flex-col items-center justify-center rounded-xl border border-orange-500/50 bg-slate-900/95 px-3 py-2 text-center shadow-lg shadow-orange-950/30"
             style={{ left: geometry.cx, top: geometry.cy, transform: 'translate(-50%,-50%)' }}
           >
             <span className="flex h-6 w-6 items-center justify-center rounded-md bg-orange-500/20 text-orange-300">
@@ -898,42 +900,40 @@ export default function ApiLiveView() {
                 key={node.id}
                 type="button"
                 onClick={() => setSelectedNodeId(node.id)}
-                className={`absolute w-[156px] rounded-xl border px-2.5 py-2 text-left transition sm:w-[192px] ${style.border} ${
+                className={`absolute rounded-xl border px-2.5 py-2 text-left transition ${style.border} ${
                   vState === 'busy' ? 'api-busy' : ''
-                } ${isSelected ? 'ring-2 ring-orange-400/70' : 'hover:border-white/30'}`}
-                style={{ left: point.x, top: point.y, transform: 'translate(-50%,-50%)' }}
+                } ${isSelected ? 'z-20 ring-2 ring-orange-400/70' : 'z-10 hover:border-white/30'}`}
+                style={{ left: point.x, top: point.y, width: geometry.nodeW, transform: 'translate(-50%,-50%)' }}
                 title={node.last_error || displayTitle(node)}
               >
-                <div className="flex items-start justify-between gap-1.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${
-                        isWeb ? 'bg-orange-500/20 text-orange-200' : 'bg-sky-500/20 text-sky-200'
-                      }`}>
-                        {isWeb ? <Globe size={9} /> : <KeyRound size={9} />}
-                        {isWeb ? 'Web' : 'API'}
-                      </span>
-                      <span className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`} />
-                    </div>
-                    <p className="mt-1 text-[11px] font-medium leading-snug text-slate-100">
-                      {displayTitle(node)}
-                    </p>
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${
+                      isWeb ? 'bg-orange-500/20 text-orange-200' : 'bg-sky-500/20 text-sky-200'
+                    }`}>
+                      {isWeb ? <Globe size={9} /> : <KeyRound size={9} />}
+                      {isWeb ? 'Web' : 'API'}
+                    </span>
+                    <span className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`} />
                   </div>
+                  <span className="shrink-0 text-[10px] font-medium text-slate-300">{node.requests} req</span>
                 </div>
-                <div className="mt-1.5 flex items-center justify-between border-t border-white/10 pt-1 text-[10px] text-slate-300">
-                  <span className="truncate text-slate-400">{shortSubtitle(node)}</span>
-                  <span className="shrink-0 font-medium">{node.requests} req</span>
+                <p className="mt-1 truncate text-[11px] font-semibold leading-snug text-slate-100">
+                  {displayTitle(node)}
+                </p>
+                <div className="mt-1 flex items-center justify-between gap-1.5 border-t border-white/10 pt-1 text-[10px] text-slate-400">
+                  <span className="truncate">{shortSubtitle(node)}</span>
+                  {isWeb && pool && (
+                    <span className="shrink-0 text-slate-300">
+                      {pool.configured_count}/{pool.max_pool_size}
+                    </span>
+                  )}
+                  {nodeCoolSec > 0 && (
+                    <span className="inline-flex shrink-0 items-center gap-0.5 text-amber-300">
+                      <Timer size={9} /> {formatMmSs(nodeCoolSec)}
+                    </span>
+                  )}
                 </div>
-                {isWeb && pool && (
-                  <p className="mt-0.5 text-[10px] text-slate-300">
-                    Pool: {pool.configured_count}/{pool.max_pool_size} · {livePoolCounts.ready} ready
-                  </p>
-                )}
-                {nodeCoolSec > 0 && (
-                  <p className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-amber-300">
-                    <Timer size={10} /> {formatMmSs(nodeCoolSec)}
-                  </p>
-                )}
               </button>
             );
           })}
@@ -945,7 +945,7 @@ export default function ApiLiveView() {
           )}
         </div>
 
-        {/* Right-side Detail Drawer */}
+        {/* Selected Node Inspector (clean 2-column horizontal panel) */}
         {selectedNode && (() => {
           const vState = resolveVisualState(selectedNode);
           const style = STATUS_STYLE[vState];
@@ -955,135 +955,132 @@ export default function ApiLiveView() {
             : (selectedNode.quota_reset_in ?? 0);
 
           return (
-            <div className="flex flex-col rounded-xl border border-white/10 bg-slate-950/85 p-3">
-              <div className="flex items-start justify-between gap-2 border-b border-white/10 pb-2.5">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
-                      isWeb ? 'bg-orange-500/20 text-orange-200' : 'bg-sky-500/20 text-sky-200'
-                    }`}>
-                      {isWeb ? <Globe size={10} /> : <KeyRound size={10} />}
-                      {isWeb ? 'Web' : 'API'}
-                    </span>
-                    <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${style.pill}`}>
-                      <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
-                      {style.label}
-                    </span>
-                  </div>
-                  <p className="mt-1.5 text-[12px] font-semibold text-slate-100">{displayTitle(selectedNode)}</p>
-                  <p className="text-[11px] text-slate-400">{selectedNode.model || selectedNode.provider}</p>
+            <div className="rounded-xl border border-white/10 bg-slate-900/75 p-3.5">
+              <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-2.5">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
+                    isWeb ? 'bg-orange-500/20 text-orange-200' : 'bg-sky-500/20 text-sky-200'
+                  }`}>
+                    {isWeb ? <Globe size={10} /> : <KeyRound size={10} />}
+                    {isWeb ? 'Web' : 'API'}
+                  </span>
+                  <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${style.pill}`}>
+                    <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
+                    {style.label}
+                  </span>
+                  <p className="truncate text-xs font-semibold text-slate-100">{displayTitle(selectedNode)}</p>
+                  <span className="truncate font-mono text-[11px] text-slate-400">
+                    {selectedNode.model || selectedNode.provider}
+                  </span>
                 </div>
                 <button
                   type="button"
                   onClick={() => setSelectedNodeId(null)}
-                  className="rounded-md p-1 text-slate-400 transition hover:bg-white/5 hover:text-slate-200"
-                  title="Close detail drawer"
+                  className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-white/5 hover:text-slate-200"
+                  title="Close inspector"
                 >
                   <X size={13} />
                 </button>
               </div>
 
-              {/* High-contrast metrics grid */}
-              <div className="mt-2.5 grid grid-cols-2 gap-2 text-[11px]">
-                <div className="rounded-lg border border-white/10 bg-slate-900/80 px-2.5 py-1.5">
-                  <p className="text-[10px] text-slate-400">Requests</p>
-                  <p className="font-medium text-slate-100">{selectedNode.requests} ({selectedNode.successes} ok)</p>
-                </div>
-                <div className="rounded-lg border border-white/10 bg-slate-900/80 px-2.5 py-1.5">
-                  <p className="text-[10px] text-slate-400">Tokens</p>
-                  <p className="font-medium text-slate-100">{formatTokens(selectedNode.tokens_total)}</p>
-                </div>
-                <div className="rounded-lg border border-white/10 bg-slate-900/80 px-2.5 py-1.5">
-                  <p className="text-[10px] text-slate-400">Est. cost</p>
-                  <p className="font-medium text-slate-100">{formatCost(selectedNode.cost_estimate ?? 0)}</p>
-                </div>
-                <div className="rounded-lg border border-white/10 bg-slate-900/80 px-2.5 py-1.5">
-                  <p className="text-[10px] text-slate-400">Cooldown / Reset</p>
-                  <p className="inline-flex items-center gap-1 font-medium text-slate-100">
-                    <Timer size={11} className="text-amber-300" />
-                    {nodeCoolSec > 0 ? formatMmSs(nodeCoolSec) : 'ready'}
-                  </p>
-                </div>
-              </div>
-
-              {/* Expanded 9-account Gemini Web router pool */}
-              {isWeb && (
-                <div className="mt-3 flex-1 border-t border-white/10 pt-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-1">
-                    <p className="text-[11px] font-semibold text-slate-200">
-                      Gemini Web Pool ({pool?.configured_count ?? 0} of {pool?.max_pool_size ?? 9} configured)
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => void loadPool()}
-                      className="text-[10px] text-slate-400 hover:text-orange-300"
-                    >
-                      Refresh
-                    </button>
+              <div className="mt-3 grid gap-3 lg:grid-cols-2">
+                {/* Left: Metrics grid */}
+                <div className="grid grid-cols-2 gap-2 text-[11px]">
+                  <div className="rounded-lg border border-white/10 bg-slate-950/75 px-3 py-2">
+                    <p className="text-[10px] text-slate-400">Requests</p>
+                    <p className="mt-0.5 font-semibold text-slate-100">{selectedNode.requests} ({selectedNode.successes} ok)</p>
                   </div>
-                  <p className="mt-0.5 text-[10px] text-slate-300">
-                    Pool: {livePoolCounts.ready} ready · {livePoolCounts.busy} busy · {livePoolCounts.cooldown} cooldown · {livePoolCounts.banned} banned · window {pool?.rate_window_min ?? 30}m
-                  </p>
+                  <div className="rounded-lg border border-white/10 bg-slate-950/75 px-3 py-2">
+                    <p className="text-[10px] text-slate-400">Tokens</p>
+                    <p className="mt-0.5 font-semibold text-slate-100">{formatTokens(selectedNode.tokens_total)}</p>
+                  </div>
+                  <div className="rounded-lg border border-white/10 bg-slate-950/75 px-3 py-2">
+                    <p className="text-[10px] text-slate-400">Est. cost</p>
+                    <p className="mt-0.5 font-semibold text-slate-100">{formatCost(selectedNode.cost_estimate ?? 0)}</p>
+                  </div>
+                  <div className="rounded-lg border border-white/10 bg-slate-950/75 px-3 py-2">
+                    <p className="text-[10px] text-slate-400">Cooldown / Reset</p>
+                    <p className="mt-0.5 inline-flex items-center gap-1 font-semibold text-slate-100">
+                      <Timer size={11} className="text-amber-300" />
+                      {nodeCoolSec > 0 ? formatMmSs(nodeCoolSec) : 'ready'}
+                    </p>
+                  </div>
+                </div>
 
-                  <div className="mt-2 max-h-[200px] space-y-1.5 overflow-y-auto pr-0.5">
-                    {(!pool || pool.accounts.length === 0) && (
-                      <p className="rounded-lg border border-white/10 bg-slate-900/60 px-2.5 py-2 text-[11px] text-slate-400">
-                        No Chrome profiles configured in pool yet. Select a profile in Chrome Profiles to add it.
+                {/* Right: Gemini Web pool or API details */}
+                {isWeb ? (
+                  <div className="flex flex-col rounded-lg border border-white/10 bg-slate-950/75 p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <p className="text-[11px] font-semibold text-slate-200">
+                        Gemini Web Pool ({pool?.configured_count ?? 0}/{pool?.max_pool_size ?? 9})
                       </p>
-                    )}
-                    {pool?.accounts.map((acct) => {
-                      const rem = acct.cooldown_until > 0 ? Math.max(0, acct.cooldown_until - nowMs / 1000) : 0;
-                      const isActive = acct.profile_id === activeAccountId || acct.state === 'busy';
-                      const acctState: NodeVisualState = isActive ? 'busy'
-                        : (acct.banned || acct.state === 'banned') && rem > 0 ? 'banned'
-                          : acct.state === 'cooldown' && rem > 0 ? 'cooldown'
-                            : 'ready';
-                      const aStyle = STATUS_STYLE[acctState];
-                      return (
-                        <div
-                          key={acct.profile_id}
-                          className={`rounded-lg border px-2.5 py-1.5 text-[10px] transition ${
-                            isActive ? 'border-sky-400/70 bg-sky-500/15 api-busy' : 'border-white/10 bg-slate-900/75'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <p className="truncate font-medium text-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => void loadPool()}
+                        className="text-[10px] text-slate-400 hover:text-orange-300"
+                      >
+                        Refresh
+                      </button>
+                    </div>
+                    <p className="mt-0.5 text-[10px] text-slate-400">
+                      {livePoolCounts.ready} ready · {livePoolCounts.busy} busy · {livePoolCounts.cooldown} cooldown · {livePoolCounts.banned} banned · window {pool?.rate_window_min ?? 30}m
+                    </p>
+                    <div className="mt-2 max-h-[120px] space-y-1.5 overflow-y-auto pr-0.5">
+                      {(!pool || pool.accounts.length === 0) && (
+                        <p className="text-[11px] text-slate-400">
+                          No Chrome profiles configured in pool yet. Select a profile in Chrome Profiles.
+                        </p>
+                      )}
+                      {pool?.accounts.map((acct) => {
+                        const rem = acct.cooldown_until > 0 ? Math.max(0, acct.cooldown_until - nowMs / 1000) : 0;
+                        const isActive = acct.profile_id === activeAccountId || acct.state === 'busy';
+                        const acctState: NodeVisualState = isActive ? 'busy'
+                          : (acct.banned || acct.state === 'banned') && rem > 0 ? 'banned'
+                            : acct.state === 'cooldown' && rem > 0 ? 'cooldown'
+                              : 'ready';
+                        const aStyle = STATUS_STYLE[acctState];
+                        return (
+                          <div
+                            key={acct.profile_id}
+                            className={`rounded-lg border px-2.5 py-1.5 text-[10px] transition ${
+                              isActive ? 'border-sky-400/70 bg-sky-500/15 api-busy' : 'border-white/10 bg-slate-900/75'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="min-w-0 truncate font-medium text-slate-100">
                                 {acct.label}{acct.email ? ` · ${acct.email}` : ''}
                               </p>
+                              <span className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9px] font-medium ${aStyle.pill}`}>
+                                <span className={`h-1.5 w-1.5 rounded-full ${aStyle.dot}`} />
+                                {acctState}
+                              </span>
                             </div>
-                            <span className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9px] font-medium ${aStyle.pill}`}>
-                              <span className={`h-1.5 w-1.5 rounded-full ${aStyle.dot}`} />
-                              {acctState}
-                            </span>
+                            <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-slate-400">
+                              <span>Turns: {acct.turns_in_window}/{acct.max_turns}</span>
+                              <span>{rem > 0 ? `CD ${formatMmSs(rem)}` : 'CD —'}</span>
+                              <span>{formatRelative(acct.last_used, nowMs)}</span>
+                            </div>
+                            {acct.fail_reason && rem > 0 && (
+                              <p className="mt-0.5 text-[9px] text-amber-300">reason: {acct.fail_reason}</p>
+                            )}
                           </div>
-                          <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-slate-300">
-                            <span>Turns: {acct.turns_in_window}/{acct.max_turns}</span>
-                            <span>{rem > 0 ? `CD ${formatMmSs(rem)}` : 'CD —'}</span>
-                            <span className="text-slate-400">{formatRelative(acct.last_used, nowMs)}</span>
-                          </div>
-                          {acct.fail_reason && rem > 0 && (
-                            <p className="mt-0.5 text-[9px] text-amber-300">reason: {acct.fail_reason}</p>
-                          )}
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              )}
-
-              {!isWeb && (
-                <div className="mt-3 space-y-1.5 border-t border-white/10 pt-2.5 text-[11px] text-slate-300">
-                  <p>Endpoint / Provider: <span className="text-slate-100">{selectedNode.provider}</span></p>
-                  <p>Key: <span className="text-slate-100">{selectedNode.key_hint || 'Not configured'}</span></p>
-                  <p>Last latency: <span className="text-slate-100">{selectedNode.last_latency_ms ? `${selectedNode.last_latency_ms} ms` : '—'}</span></p>
-                  {selectedNode.last_error && (
-                    <p className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
-                      {selectedNode.last_error}
-                    </p>
-                  )}
-                </div>
-              )}
+                ) : (
+                  <div className="flex flex-col justify-center space-y-1.5 rounded-lg border border-white/10 bg-slate-950/75 px-3 py-2.5 text-[11px] text-slate-300">
+                    <p>Provider: <span className="font-medium text-slate-100">{selectedNode.provider}</span></p>
+                    <p>Key: <span className="font-mono text-slate-100">{selectedNode.key_hint || 'Not configured'}</span></p>
+                    <p>Last latency: <span className="text-slate-100">{selectedNode.last_latency_ms ? `${selectedNode.last_latency_ms} ms` : '—'}</span></p>
+                    {selectedNode.last_error && (
+                      <p className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
+                        {selectedNode.last_error}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           );
         })()}
@@ -1125,14 +1122,14 @@ export default function ApiLiveView() {
                 : row.status === 'retry' || row.status === 'failover' ? 'text-amber-300'
                   : 'text-rose-300';
             return (
-              <div key={`${row.at}-${index}`} className="flex gap-3 whitespace-nowrap">
-                <span className="text-slate-400">{new Date(row.at).toLocaleTimeString()}</span>
-                <span className="w-44 truncate text-slate-200">{label}</span>
-                <span className="w-32 truncate text-slate-400">{row.model || '—'}</span>
-                <span className="w-12 text-slate-300">{row.lines ? `${row.lines} ln` : ''}</span>
-                <span className="w-16 text-slate-300">{row.latency_ms ? `${row.latency_ms} ms` : '—'}</span>
-                <span className="w-16 text-slate-300">{row.tokens ? `${formatTokens(row.tokens)} tok` : ''}</span>
-                <span className={tone}>
+              <div key={`${row.at}-${index}`} className="flex items-center gap-3 whitespace-nowrap">
+                <span className="w-20 shrink-0 text-slate-400">{new Date(row.at).toLocaleTimeString()}</span>
+                <span className="w-44 shrink-0 truncate text-slate-200">{label}</span>
+                <span className="w-32 shrink-0 truncate text-slate-400">{row.model || '—'}</span>
+                <span className="w-12 shrink-0 text-slate-300">{row.lines ? `${row.lines} ln` : ''}</span>
+                <span className="w-16 shrink-0 text-slate-300">{row.latency_ms ? `${row.latency_ms} ms` : '—'}</span>
+                <span className="w-16 shrink-0 text-slate-300">{row.tokens ? `${formatTokens(row.tokens)} tok` : ''}</span>
+                <span className={`shrink-0 ${tone}`}>
                   {row.status}{row.http_status ? ` ${row.http_status}` : ''}
                   {row.error_short ? ` · ${row.error_short}` : ''}
                 </span>
