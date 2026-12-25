@@ -256,13 +256,34 @@ def _voice_language(voice: str) -> str:
     return 'en-US'
 
 
+def _format_voice(voice: str) -> str:
+    """Convert short Edge voice IDs to the full SSML name Microsoft expects.
+
+    Microsoft's Edge read-aloud endpoint returns 0 bytes (NoAudioReceived) for
+    voices such as ``km-KH-SreymomNeural`` when sent the bare short ID instead
+    of ``Microsoft Server Speech Text to Speech Voice (<locale>, <name>)``.
+    """
+    raw = str(voice or '').strip()
+    if raw.startswith('Microsoft Server Speech'):
+        return raw
+    match = _SHORT_VOICE_RE.match(raw)
+    if match:
+        lang, region, name = match.groups()
+        if '-' in name:
+            subregion, short_name = name.rsplit('-', 1)
+            region = f'{region}-{subregion}'
+            name = short_name
+        return f'Microsoft Server Speech Text to Speech Voice ({lang}-{region}, {name})'
+    return raw
+
+
 def _build_ssml(text: str, voice: str, *, rate: str, pitch: str, volume: str = '+0%') -> str:
     cleaned = _XML_CONTROL_RE.sub(' ', text)
     escaped = _saxutils.escape(cleaned)
-    lang = _voice_language(voice)
+    full_voice = _format_voice(voice)
     return (
-        f"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{lang}'>"
-        f"<voice name='{voice}'>"
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
+        f"<voice name='{full_voice}'>"
         f"<prosody pitch='{pitch}' rate='{rate}' volume='{volume}'>"
         f'{escaped}'
         '</prosody>'
@@ -386,6 +407,7 @@ async def _synthesize_once(
     sentences: list[tuple[int, int, str]] = []
     words: list[tuple[int, int, str]] = []
     close_error: Exception | None = None
+    saw_turn_end = False
     try:
         async with asyncio.timeout(timeout):
             headers = dict(_EDGE_WSS_DEFAULT_HEADERS)
@@ -420,6 +442,7 @@ async def _synthesize_once(
                     if path == 'audio.metadata' and body:
                         _parse_metadata(body, words, sentences)
                     elif path == 'turn.end':
+                        saw_turn_end = True
                         break
                 elif msg.type in (
                     aiohttp.WSMsgType.CLOSE,
@@ -451,6 +474,15 @@ async def _synthesize_once(
                 pass
     if close_error is not None:
         raise close_error
+    if not saw_turn_end:
+        # aiohttp's `async for msg in ws` stops with StopAsyncIteration on
+        # CLOSE/CLOSED without yielding a CLOSE message; a socket that ends
+        # before `turn.end` is a transient 1006 drop (retryable), never a
+        # permanent text/voice NoAudio verdict.
+        code = getattr(ws, 'close_code', None) or 1006
+        raise EdgeFastClosedError(
+            f'Edge WebSocket closed before turn.end (code {code})', close_code=code,
+        )
     if len(audio) <= FAST_EDGE_MIN_AUDIO_BYTES:
         raise EdgeFastNoAudio(f'No audio was received from Edge TTS ({len(audio)} bytes).')
     return bytes(audio), sentences, words

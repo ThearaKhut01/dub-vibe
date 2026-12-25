@@ -134,6 +134,26 @@ def test_synthesize_fast_parses_audio_and_metadata(monkeypatch: pytest.MonkeyPat
     assert '"wordBoundaryEnabled":"true"' in config
     ssml = next(frame for frame in ws.sent if 'Path:ssml' in frame)
     assert 'audio-24k' not in ssml and 'Hello.' in ssml
+    assert "xml:lang='en-US'" in ssml
+    assert "Microsoft Server Speech Text to Speech Voice (en-US, AriaNeural)" in ssml
+
+
+def test_format_voice_expands_khmer_and_regional_short_names():
+    assert (
+        edge_fast._format_voice('km-KH-SreymomNeural')
+        == 'Microsoft Server Speech Text to Speech Voice (km-KH, SreymomNeural)'
+    )
+    assert (
+        edge_fast._format_voice('km-KH-PisethNeural')
+        == 'Microsoft Server Speech Text to Speech Voice (km-KH, PisethNeural)'
+    )
+    assert (
+        edge_fast._format_voice('zh-CN-liaoning-XiaobeiNeural')
+        == 'Microsoft Server Speech Text to Speech Voice (zh-CN-liaoning, XiaobeiNeural)'
+    )
+    ssml = edge_fast._build_ssml('សួស្តី', 'km-KH-SreymomNeural', rate='+0%', pitch='+0Hz')
+    assert "xml:lang='en-US'" in ssml
+    assert "Microsoft Server Speech Text to Speech Voice (km-KH, SreymomNeural)" in ssml
 
 
 def test_synthesize_fast_retries_and_drops_prosody_on_late_attempts(monkeypatch: pytest.MonkeyPatch):
@@ -172,6 +192,33 @@ def test_synthesize_fast_handles_empty_audio_without_retrying(monkeypatch: pytes
     with pytest.raises(edge_fast.EdgeFastNoAudio):
         asyncio.run(edge_fast.synthesize_fast('...', 'en-US-AriaNeural'))
     assert connects == 1
+
+
+def test_synthesize_fast_retries_silent_aiohttp_eof_before_turn_end(monkeypatch: pytest.MonkeyPatch):
+    """aiohttp stops `async for msg in ws` with StopAsyncIteration on 1006 close without yielding CLOSE."""
+    monkeypatch.setattr(edge_fast, 'FAST_EDGE_BACKOFF_BASE', 0.0)
+    connects = 0
+
+    class _SilentDropWS(_FakeEdgeWS):
+        async def send_str(self, data: str) -> None:
+            self.sent.append(data)
+            if 'Path:ssml' in data:
+                self.closed = True
+                self.close_code = 1006
+                await self._queue.put(_FakeWSMsg(aiohttp.WSMsgType.CLOSED, None))
+
+    async def fake_connect(url: str, headers: dict[str, str], *, timeout: float, proxy: str | None):
+        nonlocal connects
+        connects += 1
+        ws = _SilentDropWS() if connects == 1 else _FakeEdgeWS()
+        return ws, None
+
+    monkeypatch.setattr(edge_fast, 'connect_turn', fake_connect)
+
+    result = asyncio.run(edge_fast.synthesize_fast('សួស្តី', 'km-KH-SreymomNeural'))
+    assert result['audio'] == _frame() * 5
+    assert result['attempts'] == 2
+    assert connects == 2
 
 
 def test_synthesize_batch_preserves_order_and_bounds_batch_workers(monkeypatch: pytest.MonkeyPatch):
