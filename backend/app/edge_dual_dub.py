@@ -29,12 +29,14 @@ import shutil
 import subprocess
 import time
 import uuid
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 from xml.sax import saxutils as _saxutils
 
 import aiohttp
+import numpy as np
 
 from .providers import (
     StrictVoiceLock,
@@ -60,6 +62,13 @@ BATCH_MAX_CHARS = 350
 BATCH_SEPARATOR = '។ '
 BATCH_SEMAPHORE_LIMIT = 12
 BATCH_PACING_MS = 20.0
+
+# Silence-based batch audio splitter defaults
+SPLIT_WAV_SAMPLE_RATE = 44100
+SILENCE_THRESHOLD_DB = -42.0
+SILENCE_MIN_DURATION_S = 0.40
+CLIP_PADDING_MS = 25.0
+CLIP_MIN_PEAK = 100
 
 _TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4'
 _EDGE_WSS_URL = (
@@ -755,6 +764,153 @@ class DualVoiceBatchSynthesizer:
         results.sort(key=lambda r: r.batch.batch_index)
         return job_dir, results
 
+    async def synthesize_batches_with_split(
+        self,
+        locked_segments: Sequence[LockedSegment],
+        work_root: Path,
+        *,
+        video_id: str | None = None,
+        target_lines: int = BATCH_TARGET_LINES,
+        min_lines: int = BATCH_MIN_LINES,
+        max_lines: int = BATCH_MAX_LINES,
+        max_chars: int = BATCH_MAX_CHARS,
+        max_concurrency: int = BATCH_SEMAPHORE_LIMIT,
+        pacing_ms: float = BATCH_PACING_MS,
+        silence_db: float = SILENCE_THRESHOLD_DB,
+        min_silence_s: float = SILENCE_MIN_DURATION_S,
+        padding_ms: float = CLIP_PADDING_MS,
+        min_peak: int = CLIP_MIN_PEAK,
+        output_ext: str = '.wav',
+        ffmpeg_bin: str | None = None,
+    ) -> tuple[Path, list[SynthesizedClip], dict[str, int]]:
+        """Plan Dual Voice batches, synthesize, split MP3->WAV 44.1kHz on silence, and fallback 1-by-1.
+
+        If ``len(clips) != len(batch.segments)``, the batch MP3 is deleted immediately
+        and every line in that batch is re-synthesized 1-by-1 using the exact same
+        ``StrictVoiceLock`` (never swapping genders).
+        Returns ``(job_dir, clips_in_segment_order, stats)``.
+        """
+        if not locked_segments:
+            raise ValueError('locked_segments must not be empty')
+
+        safe_id = re.sub(r'[^A-Za-z0-9_-]+', '_', str(video_id or 'video')).strip('_') or 'video'
+        job_dir = Path(work_root) / f'{safe_id}_{uuid.uuid4().hex[:10]}'
+        job_dir.mkdir(parents=True, exist_ok=True)
+        ext = output_ext if output_ext.startswith('.') else f'.{output_ext}'
+
+        batches = plan_dual_voice_batches(
+            locked_segments,
+            target_lines=target_lines,
+            min_lines=min_lines,
+            max_lines=max_lines,
+            max_chars=max_chars,
+        )
+        gate = PacedSemaphore(limit=max_concurrency, pacing_ms=pacing_ms)
+        stats = {'batches_total': len(batches), 'batches_split_ok': 0, 'batches_fallback_1by1': 0}
+
+        connector = aiohttp.TCPConnector(limit=max(1, int(max_concurrency)) * 2, ttl_dns_cache=300)
+        timeout = aiohttp.ClientTimeout(
+            total=None, sock_connect=self.client.timeout, sock_read=self.client.timeout,
+        )
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+
+            async def _synth_bytes_with_retry(text: str, lock: StrictVoiceLock, label: str) -> tuple[bytes, int]:
+                max_attempts = len(self.retry_backoffs) + 1
+                last_error: Exception | None = None
+                for attempt in range(1, max_attempts + 1):
+                    try:
+                        async with gate:
+                            data = await self.client.synthesize_bytes(text, lock, session=session)
+                        return data, attempt
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as err:  # noqa: BLE001
+                        last_error = err
+                        if attempt < max_attempts:
+                            delay = self.retry_backoffs[attempt - 1]
+                            logger.warning(
+                                '[dual_ws] %s voice=%s attempt %d/%d failed (%s); retrying in %.1fs with same lock',
+                                label, lock.voice_id, attempt, max_attempts, err, delay,
+                            )
+                            await asyncio.sleep(delay)
+                raise EdgeDirectWSError(
+                    f'{label} failed after {max_attempts} attempts with locked voice {lock.voice_id}: {last_error}'
+                ) from last_error
+
+            async def _synth_single_segment(seg: LockedSegment) -> SynthesizedClip:
+                mp3_path = job_dir / f'seg_{seg.index:04d}_{seg.voice_lock.role}.mp3'
+                data, attempts = await _synth_bytes_with_retry(seg.text, seg.voice_lock, f'seg={seg.segment_id}')
+                tmp = mp3_path.with_name(f'{mp3_path.name}.part')
+                tmp.write_bytes(data)
+                os.replace(tmp, mp3_path)
+                if ext.lower() == '.wav':
+                    wav_path = job_dir / f'seg_{seg.index:04d}_{seg.voice_lock.role}.wav'
+                    await asyncio.to_thread(mp3_to_wav_44k1, mp3_path, wav_path, ffmpeg_bin)
+                    mp3_path.unlink(missing_ok=True)
+                    final_path = wav_path
+                else:
+                    final_path = mp3_path
+                return SynthesizedClip(
+                    segment=seg, path=final_path, size_bytes=final_path.stat().st_size, attempts=attempts,
+                )
+
+            async def _run_batch_or_fallback(batch: PlannedBatch) -> list[SynthesizedClip]:
+                if len(batch.segments) == 1:
+                    return [await _synth_single_segment(batch.segments[0])]
+
+                batch_mp3 = job_dir / f'batch_{batch.batch_index:04d}_{batch.voice_lock.role}.mp3'
+                data, attempts = await _synth_bytes_with_retry(
+                    batch.joined_text, batch.voice_lock, f'batch={batch.batch_index}',
+                )
+                tmp = batch_mp3.with_name(f'{batch_mp3.name}.part')
+                tmp.write_bytes(data)
+                os.replace(tmp, batch_mp3)
+
+                seg_outputs = [
+                    job_dir / f'seg_{seg.index:04d}_{seg.voice_lock.role}{ext}'
+                    for seg in batch.segments
+                ]
+                cut_paths = await asyncio.to_thread(
+                    split_batch_mp3_to_clips,
+                    batch_mp3,
+                    len(batch.segments),
+                    seg_outputs,
+                    silence_db=silence_db,
+                    min_silence_s=min_silence_s,
+                    padding_ms=padding_ms,
+                    min_peak=min_peak,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                if cut_paths is not None:
+                    batch_mp3.unlink(missing_ok=True)
+                    stats['batches_split_ok'] += 1
+                    return [
+                        SynthesizedClip(
+                            segment=seg, path=path, size_bytes=path.stat().st_size, attempts=attempts,
+                        )
+                        for seg, path in zip(batch.segments, cut_paths)
+                    ]
+
+                # len(clips) != len(lines): batch MP3 was deleted by split_batch_mp3_to_clips;
+                # fall back immediately to true 1-by-1 sequential synthesis using each segment's
+                # exact StrictVoiceLock (avoids burst 1006 drops on Microsoft's Khmer pool).
+                stats['batches_fallback_1by1'] += 1
+                logger.warning(
+                    '[dual_ws] batch=%d (%d lines, voice=%s) split count mismatch; '
+                    'deleted batch MP3 and falling back to 1-by-1 synthesis.',
+                    batch.batch_index, len(batch.segments), batch.voice_lock.voice_id,
+                )
+                fallback_clips: list[SynthesizedClip] = []
+                for seg in batch.segments:
+                    fallback_clips.append(await _synth_single_segment(seg))
+                return fallback_clips
+
+            nested = list(await asyncio.gather(*(_run_batch_or_fallback(b) for b in batches)))
+
+        all_clips = [clip for group in nested for clip in group]
+        all_clips.sort(key=lambda c: c.segment.index)
+        return job_dir, all_clips, stats
+
 
 def _find_ffmpeg(ffmpeg_bin: str | None = None) -> str:
     if ffmpeg_bin and Path(ffmpeg_bin).is_file():
@@ -768,6 +924,199 @@ def _find_ffmpeg(ffmpeg_bin: str | None = None) -> str:
     if local_bundled.is_file():
         return str(local_bundled)
     raise FileNotFoundError('FFmpeg was not found on PATH or in tools/ffmpeg/bin.')
+
+
+def mp3_to_wav_44k1(
+    mp3_path: Path | str,
+    wav_path: Path | str,
+    ffmpeg_bin: str | None = None,
+    *,
+    sample_rate: int = SPLIT_WAV_SAMPLE_RATE,
+) -> Path:
+    """Convert an MP3 clip to 44.1kHz mono 16-bit PCM WAV via FFmpeg."""
+    src = Path(mp3_path)
+    dst = Path(wav_path)
+    if not src.is_file() or src.stat().st_size == 0:
+        raise FileNotFoundError(f'Source MP3 missing or empty: {src}')
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = _find_ffmpeg(ffmpeg_bin)
+    subprocess.run(
+        [
+            ffmpeg, '-y', '-hide_banner', '-loglevel', 'error',
+            '-i', str(src),
+            '-ar', str(int(sample_rate)),
+            '-ac', '1',
+            '-c:a', 'pcm_s16le',
+            str(dst),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    if not dst.is_file() or dst.stat().st_size <= 44:
+        raise RuntimeError(f'FFmpeg produced an empty WAV file: {dst}')
+    return dst
+
+
+def detect_speech_clips_from_wav(
+    wav_path: Path | str,
+    *,
+    silence_db: float = SILENCE_THRESHOLD_DB,
+    min_silence_s: float = SILENCE_MIN_DURATION_S,
+    padding_ms: float = CLIP_PADDING_MS,
+    min_peak: int = CLIP_MIN_PEAK,
+    frame_ms: float = 10.0,
+) -> tuple[int, list[np.ndarray]]:
+    """Find silence gaps (<= -42 dB for >= 0.40s) in a 44.1kHz WAV and cut speech clips.
+
+    Applies +25ms padding on both boundaries and keeps only clips with peak >= 100.
+    Returns ``(sample_rate, list_of_int16_arrays)``.
+    """
+    with wave.open(str(wav_path), 'rb') as wf:
+        sr = wf.getframerate()
+        nch = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        raw = wf.readframes(wf.getnframes())
+    if sampwidth != 2:
+        raise ValueError(f'Expected 16-bit PCM WAV, got sample width {sampwidth}')
+    samples = np.frombuffer(raw, dtype=np.int16)
+    if nch > 1:
+        samples = samples.reshape(-1, nch).mean(axis=1).astype(np.int16)
+    total = len(samples)
+    if total == 0:
+        return sr, []
+
+    frame_len = max(1, int(round(sr * frame_ms / 1000.0)))
+    n_frames = (total + frame_len - 1) // frame_len
+    padded = np.zeros(n_frames * frame_len, dtype=np.float64)
+    padded[:total] = samples.astype(np.float64)
+    frames = padded.reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    # Threshold in linear int16 units corresponding to silence_db (e.g. -42 dBFS).
+    thresh = 32768.0 * (10.0 ** (float(silence_db) / 20.0))
+    is_silent = rms <= thresh
+
+    min_silent_frames = max(1, int(round(float(min_silence_s) * 1000.0 / frame_ms)))
+
+    # Locate every contiguous silent run with duration >= min_silence_s.
+    silence_runs: list[tuple[int, int]] = []
+    run_start: int | None = None
+    for i, silent in enumerate(is_silent):
+        if silent and run_start is None:
+            run_start = i
+        elif not silent and run_start is not None:
+            if i - run_start >= min_silent_frames:
+                silence_runs.append((run_start * frame_len, min(total, i * frame_len)))
+            run_start = None
+    if run_start is not None and n_frames - run_start >= min_silent_frames:
+        silence_runs.append((run_start * frame_len, total))
+
+    # Speech regions are the segments between those >=0.40s silence gaps.
+    speech_ranges: list[tuple[int, int]] = []
+    cursor = 0
+    for s_start, s_end in silence_runs:
+        if s_start > cursor:
+            speech_ranges.append((cursor, s_start))
+        cursor = s_end
+    if cursor < total:
+        speech_ranges.append((cursor, total))
+
+    pad_samples = max(0, int(round(sr * float(padding_ms) / 1000.0)))
+    clips: list[np.ndarray] = []
+    for start_idx, end_idx in speech_ranges:
+        # Trim sub-threshold trailing/leading frame slack before applying exact +25ms padding.
+        sub = samples[start_idx:end_idx]
+        active = np.flatnonzero(np.abs(sub.astype(np.int32)) >= int(min_peak))
+        if active.size == 0:
+            continue
+        tight_start = start_idx + int(active[0])
+        tight_end = start_idx + int(active[-1]) + 1
+        cut_start = max(0, tight_start - pad_samples)
+        cut_end = min(total, tight_end + pad_samples)
+        segment_pcm = samples[cut_start:cut_end]
+        if segment_pcm.size == 0:
+            continue
+        peak = int(np.max(np.abs(segment_pcm.astype(np.int32))))
+        if peak >= int(min_peak):
+            clips.append(segment_pcm)
+    return sr, clips
+
+
+def split_batch_mp3_to_clips(
+    batch_mp3: Path | str,
+    expected_count: int,
+    output_paths: Sequence[Path | str],
+    *,
+    sample_rate: int = SPLIT_WAV_SAMPLE_RATE,
+    silence_db: float = SILENCE_THRESHOLD_DB,
+    min_silence_s: float = SILENCE_MIN_DURATION_S,
+    padding_ms: float = CLIP_PADDING_MS,
+    min_peak: int = CLIP_MIN_PEAK,
+    ffmpeg_bin: str | None = None,
+) -> list[Path] | None:
+    """Convert batch MP3 -> WAV 44.1kHz, split on silence (-42dB, >=0.40s) + 25ms pad + peak>=100.
+
+    If ``len(clips) != expected_count``, deletes ``batch_mp3`` immediately and returns ``None``
+    so the caller falls back to 1-by-1 synthesis!
+    """
+    mp3 = Path(batch_mp3)
+    if len(output_paths) != expected_count:
+        raise ValueError(f'output_paths length ({len(output_paths)}) != expected_count ({expected_count})')
+
+    temp_wav = mp3.with_name(f'.split_{mp3.stem}_{uuid.uuid4().hex[:6]}.wav')
+    written: list[Path] = []
+    try:
+        mp3_to_wav_44k1(mp3, temp_wav, ffmpeg_bin=ffmpeg_bin, sample_rate=sample_rate)
+        sr, pcm_clips = detect_speech_clips_from_wav(
+            temp_wav,
+            silence_db=silence_db,
+            min_silence_s=min_silence_s,
+            padding_ms=padding_ms,
+            min_peak=min_peak,
+        )
+        if len(pcm_clips) != expected_count:
+            # Strict mismatch rule: delete the batch MP3 immediately and trigger 1-by-1 fallback.
+            mp3.unlink(missing_ok=True)
+            return None
+
+        ffmpeg = _find_ffmpeg(ffmpeg_bin)
+        for pcm, out_raw in zip(pcm_clips, output_paths):
+            out = Path(out_raw)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if out.suffix.lower() == '.wav':
+                with wave.open(str(out), 'wb') as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(pcm.tobytes())
+            else:
+                clip_wav = out.with_name(f'.tmp_{out.stem}.wav')
+                try:
+                    with wave.open(str(clip_wav), 'wb') as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sr)
+                        wf.writeframes(pcm.tobytes())
+                    subprocess.run(
+                        [
+                            ffmpeg, '-y', '-hide_banner', '-loglevel', 'error',
+                            '-i', str(clip_wav), '-c:a', 'libmp3lame', '-b:a', '48k', str(out),
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                finally:
+                    clip_wav.unlink(missing_ok=True)
+            if not out.is_file() or out.stat().st_size == 0:
+                raise RuntimeError(f'Failed to write split clip: {out}')
+            written.append(out)
+        return written
+    except Exception:
+        for path in written:
+            path.unlink(missing_ok=True)
+        mp3.unlink(missing_ok=True)
+        raise
+    finally:
+        temp_wav.unlink(missing_ok=True)
 
 
 def merge_dual_voice_video(
