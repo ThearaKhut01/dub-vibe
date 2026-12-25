@@ -300,11 +300,15 @@ class SenseVoiceProvider(SpeechToTextProvider):
                     cancelled = True
                     return
                 seg = vad.front
+                # IMPORTANT: copy samples & start BEFORE vad.pop() — sherpa-onnx's
+                # vad.front is a C++ reference invalidated immediately on pop().
+                seg_start = int(seg.start)
+                seg_samples = np.array(seg.samples, dtype=np.float32, copy=True)
                 vad.pop()
-                seg_samples = np.asarray(seg.samples, dtype=np.float32)
                 if seg_samples.size < int(sr * 0.12):
                     continue
-                start_s = float(seg.start) / float(sr)
+                np.clip(seg_samples, -1.0, 1.0, out=seg_samples)
+                start_s = float(seg_start) / float(sr)
                 end_s = start_s + (len(seg_samples) / float(sr))
 
                 stream = recognizer.create_stream()
@@ -318,7 +322,7 @@ class SenseVoiceProvider(SpeechToTextProvider):
                 )
                 if detected and detected != 'auto':
                     lang_votes[detected] = lang_votes.get(detected, 0) + 1
-                if not text:
+                if not text or not re.search(r'[^\W_]', text):
                     continue
                 results.append({
                     'id': f'seg_{len(results) + 1}',

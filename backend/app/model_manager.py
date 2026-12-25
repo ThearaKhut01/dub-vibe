@@ -864,6 +864,8 @@ def load_sensevoice() -> dict:
 
     if not sensevoice_local.is_installed():
         raise ValueError('SenseVoiceSmall is not installed. Download it first.')
+    # Unload Faster-Whisper first so only one STT model sits in RAM at a time.
+    unload()
     sensevoice_local.get_recognizer('auto')
     save_settings({'stt_engine': 'sensevoice'})
     return {'status': 'loaded', 'id': SENSEVOICE_JOB_ID, 'device': 'cpu', 'compute': 'int8-onnx'}
@@ -1146,9 +1148,13 @@ def load_model(model_id: str) -> dict:
         raise ValueError(f'Unknown model: {model_id}')
     if not is_installed(model_id):
         raise ValueError(f'{WHISPER_CATALOG[model_id]["name"]} is not installed. Download it first.')
+    from . import sensevoice_local
+
+    # Unload SenseVoiceSmall so only one STT engine holds RAM.
+    sensevoice_local.unload()
     with _STATE_LOCK:
         if _LOADED and _LOADED.get('id') == model_id:
-            save_settings({'selected_whisper_model': model_id})
+            save_settings({'selected_whisper_model': model_id, 'stt_engine': 'faster-whisper'})
             return {'status': 'loaded', 'id': model_id}
         _unload_locked()
         from faster_whisper import WhisperModel
@@ -1164,7 +1170,7 @@ def load_model(model_id: str) -> dict:
             else:
                 raise RuntimeError(f'Model failed to load: {error}') from error
         _LOADED = {'id': model_id, 'model': model}
-        save_settings({'selected_whisper_model': model_id})
+        save_settings({'selected_whisper_model': model_id, 'stt_engine': 'faster-whisper'})
         return {'status': 'loaded', 'id': model_id, 'device': device, 'compute': compute}
 
 

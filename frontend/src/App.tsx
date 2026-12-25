@@ -293,6 +293,13 @@ function App() {
     const saved = localStorage.getItem('dubvibe-stt-provider');
     return saved === 'sensevoice' ? 'sensevoice' : 'faster-whisper';
   });
+  // Keep local STT selection in sync with the backend's shared AI Model Manager setting.
+  useEffect(() => {
+    if (!sensevoiceModel) return;
+    const active: 'faster-whisper' | 'sensevoice' = sensevoiceModel.selected ? 'sensevoice' : 'faster-whisper';
+    setSttProvider((prev) => (prev === active ? prev : active));
+    localStorage.setItem('dubvibe-stt-provider', active);
+  }, [sensevoiceModel?.selected]);
   const [transcribeLanguage, setTranscribeLanguage] = useState(() => localStorage.getItem('dubvibe-transcribe-language') ?? '');
   const [beamSize, setBeamSize] = useState(() => Number(localStorage.getItem('dubvibe-beam-size') ?? 5));
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
@@ -3470,29 +3477,6 @@ function App() {
                 {selectedVoice === 'mixed' && (
                   <p className="mt-1 text-[10px] text-slate-500">Alternates male and female voices at conversation pauses. For exact per-person voices, run Detect speakers.</p>
                 )}
-              </div>
-              <div>
-                <label className="mb-1 block text-xs uppercase tracking-[0.18em] text-slate-500">Speech-to-Text engine</label>
-                <select
-                  value={sttProvider}
-                  onChange={(event) => {
-                    const next = event.target.value === 'sensevoice' ? 'sensevoice' : 'faster-whisper';
-                    setSttProvider(next);
-                    localStorage.setItem('dubvibe-stt-provider', next);
-                    void setSttEngine(next).catch(() => undefined);
-                  }}
-                  className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 text-sm text-slate-200"
-                >
-                  <option value="faster-whisper">Faster-Whisper (local · all languages)</option>
-                  <option value="sensevoice">
-                    SenseVoiceSmall (Fast ONNX CPU · CN/EN/JA/KO){sensevoiceModel?.installed ? '' : ' — auto-downloads ~230 MB'}
-                  </option>
-                </select>
-                <p className="mt-1 text-[10px] leading-4 text-slate-500">
-                  {sttProvider === 'sensevoice'
-                    ? 'SenseVoiceSmall ONNX runs ~5× faster on CPU and excels at Chinese, English, Japanese, and Korean dialogue.'
-                    : 'Faster-Whisper supports all languages with word-level timestamps.'}
-                </p>
               </div>
               <div>
                 <label className="mb-1 block text-xs uppercase tracking-[0.18em] text-slate-500">Translation engine</label>
