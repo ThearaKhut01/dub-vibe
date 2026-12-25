@@ -52,6 +52,15 @@ DIRECT_WS_TIMEOUT = 20.0
 DEFAULT_SEMAPHORE_LIMIT = 3
 DEFAULT_RETRY_BACKOFFS: tuple[float, ...] = (1.0, 2.0, 4.0)
 
+# Batch Planner & Paced Dispatch defaults (Dual Voice Khmer)
+BATCH_TARGET_LINES = 4
+BATCH_MIN_LINES = 3
+BATCH_MAX_LINES = 5
+BATCH_MAX_CHARS = 350
+BATCH_SEPARATOR = '។ '
+BATCH_SEMAPHORE_LIMIT = 12
+BATCH_PACING_MS = 20.0
+
 _TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4'
 _EDGE_WSS_URL = (
     'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
@@ -102,6 +111,150 @@ class SynthesizedClip:
     path: Path
     size_bytes: int
     attempts: int
+
+
+@dataclass(frozen=True)
+class PlannedBatch:
+    """One same-voice request planned from 3-5 consecutive segments (<=350 chars)."""
+
+    batch_index: int
+    segments: tuple[LockedSegment, ...]
+    voice_lock: StrictVoiceLock
+    joined_text: str
+    char_count: int
+
+
+@dataclass(frozen=True)
+class SynthesizedBatch:
+    """Verified 24kHz mono MP3 output for one PlannedBatch."""
+
+    batch: PlannedBatch
+    path: Path
+    size_bytes: int
+    attempts: int
+
+
+def join_batch_lines(texts: Sequence[str], separator: str = BATCH_SEPARATOR) -> str:
+    """Join lines using Khmer sentence separator ``។`` without doubling trailing ``។``."""
+    parts: list[str] = []
+    for raw in texts:
+        cleaned = ' '.join(str(raw or '').split()).strip()
+        if not cleaned:
+            continue
+        parts.append(cleaned.rstrip('។').rstrip())
+    return separator.join(part for part in parts if part)
+
+
+def plan_dual_voice_batches(
+    locked_segments: Sequence[LockedSegment],
+    *,
+    target_lines: int = BATCH_TARGET_LINES,
+    min_lines: int = BATCH_MIN_LINES,
+    max_lines: int = BATCH_MAX_LINES,
+    max_chars: int = BATCH_MAX_CHARS,
+    separator: str = BATCH_SEPARATOR,
+) -> list[PlannedBatch]:
+    """Plan Edge TTS batches: 4 lines/request (3-5), joined by ``។``.
+
+    Always splits BEFORE adding a segment when:
+      1. The locked voice changes (Dual Voice male <-> female boundary),
+      2. Joining the next line would exceed ``max_chars`` (default 350), or
+      3. The current batch has reached ``target_lines`` (default 4, within 3..5).
+
+    If a same-voice run ends with a tiny 1-line remainder that fits into the
+    previous same-voice batch within ``max_lines`` (5) and ``max_chars`` (350),
+    it is absorbed so batches stay balanced inside 3-5 lines.
+    """
+    if not locked_segments:
+        return []
+    lo = max(1, int(min_lines))
+    hi = max(lo, int(max_lines))
+    target = max(lo, min(hi, int(target_lines)))
+    char_limit = max(1, int(max_chars))
+
+    raw_groups: list[list[LockedSegment]] = []
+    current: list[LockedSegment] = []
+
+    for seg in locked_segments:
+        if not current:
+            current = [seg]
+            continue
+
+        same_voice = seg.voice_lock.voice_id == current[0].voice_lock.voice_id
+        candidate_text = join_batch_lines([s.text for s in current] + [seg.text], separator=separator)
+        within_chars = len(candidate_text) <= char_limit
+        within_target = len(current) < target
+
+        if same_voice and within_chars and within_target:
+            current.append(seg)
+        else:
+            raw_groups.append(current)
+            current = [seg]
+
+    if current:
+        raw_groups.append(current)
+
+    # Absorb a stray 1-line same-voice tail into the preceding batch if it stays
+    # within max_lines (5) and max_chars (350) — never crosses a voice boundary.
+    balanced: list[list[LockedSegment]] = []
+    for grp in raw_groups:
+        if (
+            balanced
+            and len(grp) == 1
+            and grp[0].voice_lock.voice_id == balanced[-1][0].voice_lock.voice_id
+            and len(balanced[-1]) + 1 <= hi
+        ):
+            merged_text = join_batch_lines([s.text for s in balanced[-1]] + [grp[0].text], separator=separator)
+            if len(merged_text) <= char_limit:
+                balanced[-1].append(grp[0])
+                continue
+        balanced.append(grp)
+
+    planned: list[PlannedBatch] = []
+    for idx, grp in enumerate(balanced, start=1):
+        joined = join_batch_lines([s.text for s in grp], separator=separator)
+        planned.append(PlannedBatch(
+            batch_index=idx,
+            segments=tuple(grp),
+            voice_lock=grp[0].voice_lock,
+            joined_text=joined,
+            char_count=len(joined),
+        ))
+    return planned
+
+
+class PacedSemaphore:
+    """Concurrency gate combining ``asyncio.Semaphore(limit)`` with start pacing (ms).
+
+    Default: ``Semaphore(12)`` + ``20ms`` minimum gap between request starts.
+    """
+
+    def __init__(self, limit: int = BATCH_SEMAPHORE_LIMIT, pacing_ms: float = BATCH_PACING_MS) -> None:
+        self.limit = max(1, int(limit))
+        self.pacing_seconds = max(0.0, float(pacing_ms) / 1000.0)
+        self._sem = asyncio.Semaphore(self.limit)
+        self._pace_lock = asyncio.Lock()
+        self._last_start = 0.0
+
+    async def __aenter__(self) -> 'PacedSemaphore':
+        await self._sem.acquire()
+        try:
+            if self.pacing_seconds > 0.0:
+                async with self._pace_lock:
+                    loop = asyncio.get_running_loop()
+                    now = loop.time()
+                    wait = self._last_start + self.pacing_seconds - now
+                    if wait > 0.0:
+                        await asyncio.sleep(wait)
+                        now = loop.time()
+                    self._last_start = now
+        except BaseException:
+            self._sem.release()
+            raise
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._sem.release()
 
 
 def _timestamp() -> str:
@@ -517,6 +670,90 @@ class DualVoiceBatchSynthesizer:
 
         clips.sort(key=lambda c: c.segment.index)
         return job_dir, clips
+
+    async def synthesize_planned_batches(
+        self,
+        batches: Sequence[PlannedBatch],
+        work_root: Path,
+        *,
+        video_id: str | None = None,
+        max_concurrency: int = BATCH_SEMAPHORE_LIMIT,
+        pacing_ms: float = BATCH_PACING_MS,
+        on_batch_done: Callable[[SynthesizedBatch, int, int], None] | None = None,
+    ) -> tuple[Path, list[SynthesizedBatch]]:
+        """Synthesize planned same-voice batches using Semaphore(12) + 20ms pacing.
+
+        Each batch keeps its immutable ``batch.voice_lock`` across retries (1s, 2s, 4s).
+        """
+        if not batches:
+            raise ValueError('batches must not be empty')
+
+        safe_id = re.sub(r'[^A-Za-z0-9_-]+', '_', str(video_id or 'video')).strip('_') or 'video'
+        job_dir = Path(work_root) / f'{safe_id}_{uuid.uuid4().hex[:10]}'
+        job_dir.mkdir(parents=True, exist_ok=True)
+
+        gate = PacedSemaphore(limit=max_concurrency, pacing_ms=pacing_ms)
+        total = len(batches)
+        completed = 0
+
+        connector = aiohttp.TCPConnector(limit=max(1, int(max_concurrency)) * 2, ttl_dns_cache=300)
+        timeout = aiohttp.ClientTimeout(
+            total=None, sock_connect=self.client.timeout, sock_read=self.client.timeout,
+        )
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+
+            async def _run_batch(batch: PlannedBatch) -> SynthesizedBatch:
+                nonlocal completed
+                out_path = job_dir / f'batch_{batch.batch_index:04d}_{batch.voice_lock.role}.mp3'
+                max_attempts = len(self.retry_backoffs) + 1
+                last_error: Exception | None = None
+
+                for attempt in range(1, max_attempts + 1):
+                    try:
+                        async with gate:
+                            audio_bytes = await self.client.synthesize_bytes(
+                                batch.joined_text, batch.voice_lock, session=session,
+                            )
+                        tmp_path = out_path.with_name(f'{out_path.name}.part')
+                        tmp_path.write_bytes(audio_bytes)
+                        os.replace(tmp_path, out_path)
+                        size = out_path.stat().st_size
+                        if size <= self.client.min_audio_bytes:
+                            out_path.unlink(missing_ok=True)
+                            raise EdgeDirectWSError(
+                                f'Written batch clip too small ({size} B) for batch {batch.batch_index} ({batch.voice_lock.voice_id})',
+                                audio_bytes=size,
+                            )
+                        done = SynthesizedBatch(
+                            batch=batch, path=out_path, size_bytes=size, attempts=attempt,
+                        )
+                        completed += 1
+                        if on_batch_done is not None:
+                            on_batch_done(done, completed, total)
+                        return done
+                    except asyncio.CancelledError:
+                        out_path.unlink(missing_ok=True)
+                        raise
+                    except Exception as err:  # noqa: BLE001
+                        last_error = err
+                        out_path.unlink(missing_ok=True)
+                        if attempt < max_attempts:
+                            delay = self.retry_backoffs[attempt - 1]
+                            logger.warning(
+                                '[dual_ws] batch=%d voice=%s attempt %d/%d failed (%s); retrying in %.1fs with same lock',
+                                batch.batch_index, batch.voice_lock.voice_id, attempt, max_attempts, err, delay,
+                            )
+                            await asyncio.sleep(delay)
+
+                raise EdgeDirectWSError(
+                    f'Batch {batch.batch_index} failed after {max_attempts} attempts '
+                    f'with locked voice {batch.voice_lock.voice_id} (no gender swap): {last_error}'
+                ) from last_error
+
+            results = list(await asyncio.gather(*(_run_batch(b) for b in batches)))
+
+        results.sort(key=lambda r: r.batch.batch_index)
+        return job_dir, results
 
 
 def _find_ffmpeg(ffmpeg_bin: str | None = None) -> str:
