@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import re
 import secrets
 import shutil
@@ -70,6 +71,18 @@ SILENCE_MIN_DURATION_S = 0.40
 CLIP_PADDING_MS = 25.0
 CLIP_MIN_PEAK = 100
 
+# SRT slot tempo fitting rules
+SLOT_BASE_SPEED_MIN = 1.05
+SLOT_BASE_SPEED_MAX = 1.15
+SLOT_BASE_SPEED_DEFAULT = 1.10
+SLOT_MAX_ATEMPO = 1.6
+
+# Error classification, batch timeout, failover retry, and pre-mux verification gate
+BATCH_TIMEOUT_SECONDS = 8.0
+FAILOVER_MAX_RETRIES = 2
+FAILOVER_JITTER_RANGE: tuple[float, float] = (0.15, 0.45)
+PRE_MUX_MIN_COVERAGE = 0.95
+
 _TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4'
 _EDGE_WSS_URL = (
     'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
@@ -98,6 +111,125 @@ class EdgeDirectWSError(RuntimeError):
         super().__init__(message)
         self.close_code = close_code
         self.audio_bytes = audio_bytes
+
+
+class MuxVerificationError(RuntimeError):
+    """Raised when synthesized clip coverage falls below the >=95% pre-mux threshold."""
+
+
+@dataclass(frozen=True)
+class MuxVerificationReport:
+    """Pre-mux verification summary confirming >=95% of subtitle segments have valid audio."""
+
+    total_segments: int
+    valid_clips: int
+    coverage_ratio: float
+    min_ratio: float
+    passed: bool
+    missing_segment_ids: tuple[str, ...] = ()
+
+
+def classify_tts_error(error: BaseException) -> str:
+    """Classify an Edge TTS error into one of four canonical categories.
+
+    Returns:
+      - ``'rate_limit'``       : HTTP 429 / 503 or explicit rate-limit / service unavailable
+      - ``'handshake'``        : HTTP 401 / 403 or WebSocket auth/handshake refusal
+      - ``'incomplete_audio'`` : missing ``Path:turn.end``, <=100 B, empty/no audio
+      - ``'connection'``       : timeouts, socket drops (1006), DNS/TCP/TLS errors
+    """
+    status = getattr(error, 'status', None)
+    if status is None:
+        cause = getattr(error, '__cause__', None)
+        if cause is not None:
+            status = getattr(cause, 'status', None)
+    close_code = getattr(error, 'close_code', None)
+    text = f'{type(error).__name__}: {error}'.lower()
+    if getattr(error, '__cause__', None) is not None:
+        text += f' {type(error.__cause__).__name__}: {error.__cause__}'.lower()
+
+    if status in (429, 503) or close_code in (429, 503) or any(
+        tok in text for tok in ('429', '503', 'too many requests', 'service unavailable', 'rate limit', 'rate_limit')
+    ):
+        return 'rate_limit'
+
+    if status in (401, 403) or close_code in (401, 403) or any(
+        tok in text for tok in ('401', '403', 'unauthorized', 'forbidden', 'handshake', 'invalid response status')
+    ):
+        return 'handshake'
+
+    if any(
+        tok in text for tok in (
+            'turn.end', 'too small', 'no audio', '0 bytes', '0 b', 'empty', 'incomplete', 'noaudioreceived',
+        )
+    ):
+        return 'incomplete_audio'
+
+    return 'connection'
+
+
+def failover_retry_delay(
+    attempt: int,
+    error_kind: str,
+    *,
+    jitter_range: tuple[float, float] = FAILOVER_JITTER_RANGE,
+) -> float:
+    """Compute failover retry delay with random jitter based on error category."""
+    step = max(1, int(attempt))
+    lo, hi = jitter_range
+    jitter = random.uniform(min(lo, hi), max(lo, hi))
+    if error_kind == 'rate_limit':
+        base = 2.0 * step
+    elif error_kind == 'handshake':
+        base = 1.5 * step
+    else:
+        base = 0.75 * (2 ** (step - 1))
+    return round(base + jitter, 3)
+
+
+def verify_clips_before_mux(
+    clips: Sequence[SynthesizedClip],
+    total_segments: int,
+    *,
+    expected_segment_ids: Sequence[str] | None = None,
+    min_ratio: float = PRE_MUX_MIN_COVERAGE,
+    min_audio_bytes: int = DIRECT_WS_MIN_AUDIO_BYTES,
+) -> MuxVerificationReport:
+    """Verify >=95% of subtitle segments have valid non-empty audio clips before FFmpeg mux.
+
+    Raises ``MuxVerificationError`` when coverage is below ``min_ratio`` (default 0.95).
+    """
+    total = int(total_segments)
+    if total <= 0:
+        raise MuxVerificationError('Cannot mux: total_segments must be > 0.')
+
+    valid_ids: set[str] = set()
+    valid_count = 0
+    for clip in clips:
+        if clip.path.is_file() and clip.path.stat().st_size > int(min_audio_bytes):
+            valid_count += 1
+            valid_ids.add(clip.segment.segment_id)
+
+    missing_ids = tuple(
+        sid for sid in (expected_segment_ids or ()) if sid not in valid_ids
+    )
+    ratio = valid_count / float(total)
+    passed = ratio >= float(min_ratio)
+    report = MuxVerificationReport(
+        total_segments=total,
+        valid_clips=valid_count,
+        coverage_ratio=round(ratio, 4),
+        min_ratio=float(min_ratio),
+        passed=passed,
+        missing_segment_ids=missing_ids,
+    )
+    if not passed:
+        raise MuxVerificationError(
+            f'Pre-mux verification failed: {valid_count}/{total} valid clips '
+            f'({ratio * 100:.1f}% < {min_ratio * 100:.1f}% required). '
+            f'Missing: {list(missing_ids[:10])}'
+        )
+    return report
 
 
 @dataclass(frozen=True)
@@ -911,6 +1043,198 @@ class DualVoiceBatchSynthesizer:
         all_clips.sort(key=lambda c: c.segment.index)
         return job_dir, all_clips, stats
 
+    async def synthesize_with_failover(
+        self,
+        locked_segments: Sequence[LockedSegment],
+        work_root: Path,
+        *,
+        video_id: str | None = None,
+        batch_timeout_s: float = BATCH_TIMEOUT_SECONDS,
+        failover_retries: int = FAILOVER_MAX_RETRIES,
+        min_mux_coverage: float = PRE_MUX_MIN_COVERAGE,
+        target_lines: int = BATCH_TARGET_LINES,
+        min_lines: int = BATCH_MIN_LINES,
+        max_lines: int = BATCH_MAX_LINES,
+        max_chars: int = BATCH_MAX_CHARS,
+        max_concurrency: int = BATCH_SEMAPHORE_LIMIT,
+        pacing_ms: float = BATCH_PACING_MS,
+        output_ext: str = '.wav',
+        ffmpeg_bin: str | None = None,
+    ) -> tuple[Path, list[SynthesizedClip], MuxVerificationReport, dict[str, Any]]:
+        """Full Dual Voice synthesis with 8s batch timeout, 2x failover retry + jitter, and >=95% gate.
+
+        - Batch synthesis enforces an 8s timeout (``batch_timeout_s``).
+        - Every error is classified via ``classify_tts_error()`` and retried up to
+          ``failover_retries`` (2) times with random jitter using the EXACT same
+          ``StrictVoiceLock`` (zero gender swapping).
+        - Failed or split-mismatched batches fall back to 1-by-1 synthesis (also up to
+          2 failover retries + jitter per line).
+        - Runs ``verify_clips_before_mux(..., min_ratio=0.95)`` before returning so
+          incomplete runs never proceed to FFmpeg muxing.
+        """
+        if not locked_segments:
+            raise ValueError('locked_segments must not be empty')
+
+        safe_id = re.sub(r'[^A-Za-z0-9_-]+', '_', str(video_id or 'video')).strip('_') or 'video'
+        job_dir = Path(work_root) / f'{safe_id}_{uuid.uuid4().hex[:10]}'
+        job_dir.mkdir(parents=True, exist_ok=True)
+        ext = output_ext if output_ext.startswith('.') else f'.{output_ext}'
+        retries = max(0, int(failover_retries))
+
+        batches = plan_dual_voice_batches(
+            locked_segments,
+            target_lines=target_lines,
+            min_lines=min_lines,
+            max_lines=max_lines,
+            max_chars=max_chars,
+        )
+        gate = PacedSemaphore(limit=max_concurrency, pacing_ms=pacing_ms)
+        error_counts: dict[str, int] = {
+            'rate_limit': 0, 'handshake': 0, 'connection': 0, 'incomplete_audio': 0,
+        }
+        stats: dict[str, Any] = {
+            'batches_total': len(batches),
+            'batches_split_ok': 0,
+            'batches_fallback_1by1': 0,
+            'error_counts': error_counts,
+            'failed_segments': [],
+        }
+
+        connector = aiohttp.TCPConnector(limit=max(1, int(max_concurrency)) * 2, ttl_dns_cache=300)
+        timeout = aiohttp.ClientTimeout(
+            total=None, sock_connect=self.client.timeout, sock_read=self.client.timeout,
+        )
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+
+            async def _call_with_failover(
+                text: str, lock: StrictVoiceLock, label: str, *, timeout_s: float,
+            ) -> tuple[bytes, int]:
+                max_attempts = retries + 1
+                last_err: Exception | None = None
+                for attempt in range(1, max_attempts + 1):
+                    try:
+                        async with gate:
+                            data = await asyncio.wait_for(
+                                self.client.synthesize_bytes(text, lock, session=session),
+                                timeout=timeout_s,
+                            )
+                        return data, attempt
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as err:  # noqa: BLE001
+                        last_err = err
+                        kind = classify_tts_error(err)
+                        error_counts[kind] = error_counts.get(kind, 0) + 1
+                        if attempt < max_attempts:
+                            delay = failover_retry_delay(attempt, kind)
+                            logger.warning(
+                                '[dual_ws] %s voice=%s kind=%s attempt %d/%d failed (%s); '
+                                'failover retry in %.2fs with same lock',
+                                label, lock.voice_id, kind, attempt, max_attempts, err, delay,
+                            )
+                            await asyncio.sleep(delay)
+                assert last_err is not None
+                raise last_err
+
+            async def _synth_one(seg: LockedSegment) -> SynthesizedClip | None:
+                mp3_path = job_dir / f'seg_{seg.index:04d}_{seg.voice_lock.role}.mp3'
+                try:
+                    data, attempts = await _call_with_failover(
+                        seg.text, seg.voice_lock, f'seg={seg.segment_id}', timeout_s=batch_timeout_s,
+                    )
+                    tmp = mp3_path.with_name(f'{mp3_path.name}.part')
+                    tmp.write_bytes(data)
+                    os.replace(tmp, mp3_path)
+                    if ext.lower() == '.wav':
+                        wav_path = job_dir / f'seg_{seg.index:04d}_{seg.voice_lock.role}.wav'
+                        await asyncio.to_thread(mp3_to_wav_44k1, mp3_path, wav_path, ffmpeg_bin)
+                        mp3_path.unlink(missing_ok=True)
+                        final_path = wav_path
+                    else:
+                        final_path = mp3_path
+                    return SynthesizedClip(
+                        segment=seg, path=final_path, size_bytes=final_path.stat().st_size, attempts=attempts,
+                    )
+                except asyncio.CancelledError:
+                    mp3_path.unlink(missing_ok=True)
+                    raise
+                except Exception as err:  # noqa: BLE001
+                    mp3_path.unlink(missing_ok=True)
+                    stats['failed_segments'].append({
+                        'id': seg.segment_id,
+                        'voice': seg.voice_lock.voice_id,
+                        'error_kind': classify_tts_error(err),
+                        'error': str(err),
+                    })
+                    return None
+
+            async def _run_batch(batch: PlannedBatch) -> list[SynthesizedClip]:
+                if len(batch.segments) == 1:
+                    one = await _synth_one(batch.segments[0])
+                    return [one] if one is not None else []
+
+                batch_mp3 = job_dir / f'batch_{batch.batch_index:04d}_{batch.voice_lock.role}.mp3'
+                try:
+                    data, attempts = await _call_with_failover(
+                        batch.joined_text,
+                        batch.voice_lock,
+                        f'batch={batch.batch_index}',
+                        timeout_s=batch_timeout_s,
+                    )
+                    tmp = batch_mp3.with_name(f'{batch_mp3.name}.part')
+                    tmp.write_bytes(data)
+                    os.replace(tmp, batch_mp3)
+                    seg_outputs = [
+                        job_dir / f'seg_{seg.index:04d}_{seg.voice_lock.role}{ext}'
+                        for seg in batch.segments
+                    ]
+                    cut_paths = await asyncio.to_thread(
+                        split_batch_mp3_to_clips,
+                        batch_mp3,
+                        len(batch.segments),
+                        seg_outputs,
+                        ffmpeg_bin=ffmpeg_bin,
+                    )
+                    if cut_paths is not None:
+                        batch_mp3.unlink(missing_ok=True)
+                        stats['batches_split_ok'] += 1
+                        return [
+                            SynthesizedClip(
+                                segment=seg, path=path, size_bytes=path.stat().st_size, attempts=attempts,
+                            )
+                            for seg, path in zip(batch.segments, cut_paths)
+                        ]
+                except asyncio.CancelledError:
+                    batch_mp3.unlink(missing_ok=True)
+                    raise
+                except Exception as err:  # noqa: BLE001
+                    batch_mp3.unlink(missing_ok=True)
+                    logger.warning(
+                        '[dual_ws] batch=%d failed (%s); falling back to 1-by-1 with same lock',
+                        batch.batch_index, classify_tts_error(err),
+                    )
+
+                stats['batches_fallback_1by1'] += 1
+                recovered: list[SynthesizedClip] = []
+                for seg in batch.segments:
+                    one = await _synth_one(seg)
+                    if one is not None:
+                        recovered.append(one)
+                return recovered
+
+            nested = list(await asyncio.gather(*(_run_batch(b) for b in batches)))
+
+        all_clips = [clip for group in nested for clip in group]
+        all_clips.sort(key=lambda c: c.segment.index)
+        verification = verify_clips_before_mux(
+            all_clips,
+            len(locked_segments),
+            expected_segment_ids=[seg.segment_id for seg in locked_segments],
+            min_ratio=min_mux_coverage,
+            min_audio_bytes=self.client.min_audio_bytes,
+        )
+        return job_dir, all_clips, verification, stats
+
 
 def _find_ffmpeg(ffmpeg_bin: str | None = None) -> str:
     if ffmpeg_bin and Path(ffmpeg_bin).is_file():
@@ -1119,6 +1443,139 @@ def split_batch_mp3_to_clips(
         temp_wav.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class SlotFitReport:
+    """Result of fitting a dubbed clip to its SRT slot without ever cutting words."""
+
+    path: Path
+    original_duration_s: float
+    slot_duration_s: float
+    atempo_factor: float
+    fitted_duration_s: float
+    overrun_s: float
+    tail_preserved: bool = True
+
+
+def compute_slot_atempo_factor(
+    clip_duration_s: float,
+    slot_duration_s: float,
+    *,
+    base_speed: float = SLOT_BASE_SPEED_DEFAULT,
+    min_base_speed: float = SLOT_BASE_SPEED_MIN,
+    max_base_speed: float = SLOT_BASE_SPEED_MAX,
+    max_atempo: float = SLOT_MAX_ATEMPO,
+) -> float:
+    """Compute FFmpeg ``atempo`` factor to fit a clip into its SRT slot.
+
+    Rules:
+      - Base speaking speed sits inside ``[1.05x, 1.15x]`` (default ``1.10x``).
+      - Never slows audio down (always ``>= 1.0`` and ``>= base_speed``).
+      - When the clip is longer than ``slot_duration_s``, scales up to ``clip / slot``
+        capped at ``1.6x`` (``max_atempo``).
+      - If still longer at ``1.6x``, stays at ``1.6x`` and preserves the full tail
+        (callers must never truncate or cut words).
+    """
+    lo_base = max(1.0, float(min_base_speed))
+    hi_base = max(lo_base, float(max_base_speed))
+    ceiling = max(hi_base, float(max_atempo))
+    base = max(lo_base, min(hi_base, float(base_speed)))
+
+    clip_dur = float(clip_duration_s or 0.0)
+    slot_dur = float(slot_duration_s or 0.0)
+    if clip_dur <= 0.0 or slot_dur <= 0.0:
+        return round(base, 4)
+
+    required = clip_dur / slot_dur
+    if required <= base:
+        return round(base, 4)
+    return round(min(ceiling, max(1.0, required)), 4)
+
+
+def _probe_audio_duration(path: Path, ffprobe_bin: str | None = None) -> float:
+    if path.suffix.lower() == '.wav':
+        with wave.open(str(path), 'rb') as wf:
+            sr = wf.getframerate()
+            return (wf.getnframes() / float(sr)) if sr > 0 else 0.0
+    ffprobe = ffprobe_bin or shutil.which('ffprobe') or shutil.which('ffprobe.exe')
+    if not ffprobe:
+        local = Path(_find_ffmpeg()).with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe')
+        if local.is_file():
+            ffprobe = str(local)
+    if not ffprobe:
+        raise FileNotFoundError('ffprobe was not found.')
+    out = subprocess.check_output(
+        [ffprobe, '-v', 'quiet', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(path)],
+        text=True,
+    ).strip()
+    return float(out or '0')
+
+
+def fit_clip_to_srt_slot(
+    clip_path: Path | str,
+    slot_duration_s: float,
+    *,
+    output_path: Path | str | None = None,
+    base_speed: float = SLOT_BASE_SPEED_DEFAULT,
+    max_atempo: float = SLOT_MAX_ATEMPO,
+    ffmpeg_bin: str | None = None,
+    ffprobe_bin: str | None = None,
+) -> SlotFitReport:
+    """Apply FFmpeg ``atempo`` (1.05x–1.15x base, max 1.6x) without ever cutting the tail.
+
+    Never passes ``-t`` or ``atrim``: if the clip still exceeds ``slot_duration_s`` at
+    ``1.6x``, the full tail is kept intact and reported in ``overrun_s``.
+    """
+    src = Path(clip_path)
+    if not src.is_file() or src.stat().st_size == 0:
+        raise FileNotFoundError(f'Clip missing or empty: {src}')
+    dst = Path(output_path) if output_path is not None else src
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    orig_dur = _probe_audio_duration(src, ffprobe_bin=ffprobe_bin)
+    factor = compute_slot_atempo_factor(
+        orig_dur, slot_duration_s, base_speed=base_speed, max_atempo=max_atempo,
+    )
+
+    ffmpeg = _find_ffmpeg(ffmpeg_bin)
+    in_place = dst.resolve() == src.resolve()
+    target = dst.with_name(f'.fit_{dst.stem}_{uuid.uuid4().hex[:6]}{dst.suffix}') if in_place else dst
+    codec_args = (
+        ['-ar', str(SPLIT_WAV_SAMPLE_RATE), '-ac', '1', '-c:a', 'pcm_s16le']
+        if target.suffix.lower() == '.wav'
+        else ['-c:a', 'libmp3lame', '-b:a', '64k']
+    )
+    try:
+        subprocess.run(
+            [
+                ffmpeg, '-y', '-hide_banner', '-loglevel', 'error',
+                '-i', str(src),
+                '-af', f'atempo={factor:.4f}',
+                *codec_args,
+                str(target),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        if in_place:
+            os.replace(target, dst)
+    except Exception:
+        if in_place:
+            target.unlink(missing_ok=True)
+        raise
+
+    fitted_dur = _probe_audio_duration(dst, ffprobe_bin=ffprobe_bin)
+    overrun = max(0.0, round(fitted_dur - float(slot_duration_s), 3))
+    return SlotFitReport(
+        path=dst,
+        original_duration_s=round(orig_dur, 3),
+        slot_duration_s=round(float(slot_duration_s), 3),
+        atempo_factor=factor,
+        fitted_duration_s=round(fitted_dur, 3),
+        overrun_s=overrun,
+        tail_preserved=True,
+    )
+
+
 def merge_dual_voice_video(
     video_path: Path | str,
     clips: Sequence[SynthesizedClip],
@@ -1130,9 +1587,12 @@ def merge_dual_voice_video(
     auto_duck: bool = True,
     ffmpeg_bin: str | None = None,
     batch_size: int = 40,
+    expected_total_segments: int | None = None,
+    min_coverage_ratio: float = PRE_MUX_MIN_COVERAGE,
 ) -> Path:
-    """Align every male & female MP3 clip at its exact timestamp and merge into the final video.
+    """Align every male & female clip at its exact timestamp and merge into the final video.
 
+    - Runs pre-mux verification (>= 95% valid clips required) before invoking FFmpeg.
     - Uses staged FFmpeg ``adelay`` + ``amix`` mixing so even hundreds of segments
       never exceed Windows' command-line length limit.
     - Mixes the aligned dual-voice track with either ``bg_audio_path`` (e.g. a
@@ -1144,9 +1604,13 @@ def merge_dual_voice_video(
     video = Path(video_path)
     if not video.is_file():
         raise FileNotFoundError(f'Source video not found: {video}')
-    for clip in clips:
-        if not clip.path.is_file() or clip.path.stat().st_size <= DIRECT_WS_MIN_AUDIO_BYTES:
-            raise FileNotFoundError(f'Missing or invalid audio clip: {clip.path}')
+    total_expected = expected_total_segments if expected_total_segments is not None else len(clips)
+    verify_clips_before_mux(clips, total_expected, min_ratio=min_coverage_ratio)
+    valid_clips = [
+        clip for clip in clips
+        if clip.path.is_file() and clip.path.stat().st_size > DIRECT_WS_MIN_AUDIO_BYTES
+    ]
+    clips = valid_clips
 
     ffmpeg = _find_ffmpeg(ffmpeg_bin)
     out_video = Path(output_video_path)
