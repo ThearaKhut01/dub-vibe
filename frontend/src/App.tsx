@@ -51,7 +51,7 @@ import ChromeProfilesPanel from './components/ChromeProfilesPanel';
 import ApiLiveView from './components/ApiLiveView';
 import StorageCleanerPanel from './components/StorageCleanerPanel';
 import { DesignBar } from './components/DesignBar';
-import { PreviewCanvas } from './components/PreviewCanvas';
+import { PreviewCanvas, DubbedPreviewFrame } from './components/PreviewCanvas';
 import { DubbingTrackEditor } from './components/DubbingTrackEditor';
 import { TimelineEditor } from './components/TimelineEditor';
 import { VoxCpmGpuRuntimeCard, VoxCpmOnnxGpuRuntimeCard, VoxCpmStudioModal } from './components/VoxCpmStudioPanel';
@@ -1049,6 +1049,13 @@ function App() {
   const dubbedPreviewUrl = exportFiles?.videoUrl ?? (dubbedVideoReady && project.id
     ? `${apiBaseUrl}/api/projects/${project.id}/export/video`
     : '');
+  useEffect(() => {
+    if (!dubbedPreviewUrl) {
+      setDubbedTime(0);
+      setDubbedDuration(0);
+      setDubbedPlaying(false);
+    }
+  }, [dubbedPreviewUrl]);
 
   // Keep the processing log scrolled to the newest entry.
   useEffect(() => {
@@ -2923,7 +2930,7 @@ function App() {
                         <button
                           onClick={() => void openVideoPicker()}
                           disabled={pickerBusy}
-                          className="group flex h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-black p-2 text-sm text-slate-400 transition hover:text-white disabled:opacity-60"
+                          className="group flex h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl border border-dashed border-white/15 bg-slate-950/60 p-3 text-sm text-slate-400 transition hover:border-sky-500/40 hover:bg-slate-950/80 hover:text-white disabled:opacity-60"
                         >
                           <div className="rounded-full border border-dashed border-white/20 p-2.5 transition group-hover:border-sky-500/50 group-hover:bg-sky-500/10">
                             {pickerBusy
@@ -2988,7 +2995,7 @@ function App() {
                 </div>
 
                 <div
-                  className="flex min-h-0 min-w-0 flex-col rounded-2xl border border-white/10 bg-slate-900/80 p-3"
+                  className="flex min-h-0 min-w-0 flex-col rounded-2xl border border-white/10 bg-[radial-gradient(circle_at_top,_rgba(16,185,129,0.10),_transparent_50%),rgba(15,23,42,0.9)] p-3"
                   style={{ flexGrow: 1 - previewShare, flexBasis: 0 }}
                 >
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -3023,34 +3030,29 @@ function App() {
                     </div>
                   </div>
                   <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
-                    {dubbedPreviewUrl ? (
-                      <div className="flex h-full w-full items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-black">
-                        <video
-                          key={dubbedPreviewUrl}
-                          ref={dubbedVideoRef}
-                          src={dubbedPreviewUrl}
-                          playsInline
-                          preload="metadata"
-                          onTimeUpdate={(e) => { setDubbedTime(e.currentTarget.currentTime); alignOtherPlayer('dubbed', e.currentTarget.currentTime); }}
-                          onLoadedMetadata={(e) => setDubbedDuration(e.currentTarget.duration || 0)}
-                          onPlay={handleDubbedPlay}
-                          onPause={handleDubbedPause}
-                          className="h-full w-full object-contain"
-                        />
-                      </div>
-                    ) : (
-                      <div className="flex h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-black p-2 text-center">
-                        <div className="rounded-full border border-dashed border-white/15 p-2.5">
-                          <AudioLines size={22} className="text-slate-600" />
+                    <DubbedPreviewFrame
+                      src={dubbedPreviewUrl}
+                      sourceRatio={sourceAspect}
+                      hasSource={Boolean(previewUrl)}
+                      videoRef={dubbedVideoRef}
+                      onTimeUpdate={(e) => { setDubbedTime(e.currentTarget.currentTime); alignOtherPlayer('dubbed', e.currentTarget.currentTime); }}
+                      onLoadedMetadata={(e) => setDubbedDuration(e.currentTarget.duration || 0)}
+                      onPlay={handleDubbedPlay}
+                      onPause={handleDubbedPause}
+                      empty={
+                        <div className="flex h-full w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl border border-dashed border-white/15 bg-slate-950/60 p-3 text-center">
+                          <div className="rounded-full border border-dashed border-white/15 p-2.5">
+                            <AudioLines size={22} className="text-slate-500" />
+                          </div>
+                          <div>
+                            <p className="text-xs font-medium text-slate-300">No dubbed video yet</p>
+                            <p className="mt-0.5 max-w-[240px] text-[10px] text-slate-500">
+                              Run Dub, then Export — the dubbed MP4 plays here directly.
+                            </p>
+                          </div>
                         </div>
-                        <div>
-                          <p className="text-xs font-medium text-slate-400">No dubbed video yet</p>
-                          <p className="mt-0.5 max-w-[260px] text-[10px] text-slate-600">
-                            Run Dub, then Export — the dubbed MP4 plays here directly.
-                          </p>
-                        </div>
-                      </div>
-                    )}
+                      }
+                    />
                   </div>
                   <div className={`mt-2 flex shrink-0 items-center gap-2 rounded-xl border border-white/10 bg-slate-900/80 px-2 py-1.5 ${dubbedPreviewUrl ? '' : 'opacity-50'}`}>
                     <button onClick={() => skipVideo(dubbedVideoRef, -5)} disabled={!dubbedPreviewUrl} title="Back 5 seconds" className="rounded p-1 text-slate-400 transition hover:text-white disabled:cursor-not-allowed">

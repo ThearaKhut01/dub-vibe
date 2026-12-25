@@ -569,6 +569,11 @@ export function PreviewCanvas({
 
   return (
     <div ref={containerRef} className="relative flex h-full w-full items-center justify-center">
+      {!src ? (
+        <div className="relative h-full w-full overflow-hidden rounded-xl">
+          {empty}
+        </div>
+      ) : (
       <div
         className="media-surface relative overflow-hidden rounded-xl bg-black shadow-[0_0_0_1px_rgba(255,255,255,0.08)]"
         style={{
@@ -823,6 +828,113 @@ export function PreviewCanvas({
           </div>
         )}
       </div>
+      )}
+    </div>
+  );
+}
+
+interface DubbedPreviewFrameProps {
+  src: string;
+  sourceRatio: number;
+  hasSource: boolean;
+  videoRef: React.RefObject<HTMLVideoElement>;
+  onLoadedMetadata?: (event: React.SyntheticEvent<HTMLVideoElement>) => void;
+  onTimeUpdate?: (event: React.SyntheticEvent<HTMLVideoElement>) => void;
+  onPlay?: () => void;
+  onPause?: () => void;
+  empty?: React.ReactNode;
+}
+
+/**
+ * Framed player for Dubbed preview: uses the exact same ResizeObserver aspect-ratio
+ * fit as PreviewCanvas so vertical (9:16), horizontal (16:9), and square videos
+ * sit cleanly inside rounded corners with zero black pillarbox/letterbox bars.
+ */
+export function DubbedPreviewFrame({
+  src,
+  sourceRatio,
+  hasSource,
+  videoRef,
+  onLoadedMetadata,
+  onTimeUpdate,
+  onPlay,
+  onPause,
+  empty,
+}: DubbedPreviewFrameProps) {
+  const { platform } = useDesignStore();
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [box, setBox] = useState<{ width: number; height: number } | null>(null);
+  const [videoRatio, setVideoRatio] = useState<number | null>(null);
+
+  useEffect(() => {
+    setVideoRatio(null);
+  }, [src]);
+
+  const fallbackRatio = DESIGN_PLATFORMS[platform].ratio ?? sourceRatio;
+  const activeRatio = src && videoRatio ? videoRatio : fallbackRatio;
+
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element) return;
+    const measure = () => {
+      const width = element.clientWidth;
+      const height = element.clientHeight;
+      if (!width || !height) return;
+      const fitWidth = Math.min(width, height * activeRatio);
+      setBox({ width: Math.floor(fitWidth), height: Math.floor(fitWidth / activeRatio) });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [activeRatio]);
+
+  return (
+    <div ref={containerRef} className="relative flex h-full w-full items-center justify-center">
+      {!src && !hasSource ? (
+        <div className="relative h-full w-full overflow-hidden rounded-xl">
+          {empty}
+        </div>
+      ) : src ? (
+        <div
+          className="media-surface relative overflow-hidden rounded-xl bg-black shadow-[0_0_0_1px_rgba(255,255,255,0.08)]"
+          style={{
+            width: box?.width ?? '100%',
+            height: box?.height ?? '100%',
+            aspectRatio: String(activeRatio),
+          }}
+        >
+          <video
+            key={src}
+            ref={videoRef}
+            src={src}
+            playsInline
+            preload="metadata"
+            onTimeUpdate={onTimeUpdate}
+            onLoadedMetadata={(event) => {
+              const { videoWidth, videoHeight } = event.currentTarget;
+              if (videoWidth > 0 && videoHeight > 0) {
+                setVideoRatio(videoWidth / videoHeight);
+              }
+              onLoadedMetadata?.(event);
+            }}
+            onPlay={onPlay}
+            onPause={onPause}
+            className="block h-full w-full object-contain"
+          />
+        </div>
+      ) : (
+        <div
+          className="relative overflow-hidden rounded-xl"
+          style={{
+            width: box?.width ?? '100%',
+            height: box?.height ?? '100%',
+            aspectRatio: String(activeRatio),
+          }}
+        >
+          {empty}
+        </div>
+      )}
     </div>
   );
 }
