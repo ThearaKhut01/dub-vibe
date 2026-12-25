@@ -52,6 +52,21 @@ _SENSEVOICE_LANG_MAP: dict[str, str] = {
 
 _TAG_RE = re.compile(r'<\|[^|>]+\|>')
 _LANG_TAG_RE = re.compile(r'<\|(zh|en|ja|ko|yue)\|>', re.IGNORECASE)
+_WORD_CHAR_RE = re.compile(r'[^\W_]', re.UNICODE)
+
+# Non-speech acoustic events SenseVoiceSmall emits when Silero VAD fires on SFX/music.
+_NON_SPEECH_EVENTS = frozenset({
+    'bgm', 'laughter', 'applause', 'crying', 'sneeze', 'cough', 'breath', 'nospeech',
+})
+# Single-word filler / hallucination tokens that SenseVoiceSmall commonly emits over
+# breaths, sword clashes, sighs, or background music when language='auto' or emo is unknown.
+_EN_FILLER_HALLUCINATIONS = frozenset({
+    'the', 'a', 'an', 'i', 'oh', 'ah', 'uh', 'um', 'mm', 'hmm', 'hm',
+    'yeah', 'yea', 'yah', 'hey', 'eh', 'er', 'oo', 'ooh', 'ugh', 'ha', 'huh',
+})
+_CJK_GRUNT_HALLUCINATIONS = frozenset({
+    '嗯', '啊', '呃', '哦', '唔', '唉', '哼', '噢', '咦', '诶', '欸',
+})
 
 _LOCK = threading.RLock()
 _LOADED_RECOGNIZER: Any = None
@@ -221,12 +236,70 @@ def _decode_audio_16k_mono(file_path: str) -> np.ndarray:
         return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
+def _strip_tag(raw: str | None) -> str:
+    return str(raw or '').strip().strip('<|>').strip().lower()
+
+
 def _clean_sensevoice_text(raw_text: str) -> tuple[str, str | None]:
     lang_match = _LANG_TAG_RE.search(raw_text or '')
     detected = lang_match.group(1).lower() if lang_match else None
     cleaned = _TAG_RE.sub('', str(raw_text or '')).strip()
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    # SenseVoice ITN occasionally appends a CJK period after English punctuation ("Yeah.。").
+    if cleaned and not re.search(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]', cleaned):
+        cleaned = re.sub(r'([.!?])[\u3002\uff01\uff1f]+$', r'\1', cleaned).strip()
     return cleaned, detected
+
+
+def _dominant_language(votes: dict[str, int]) -> str | None:
+    total = sum(votes.values())
+    if total < 2:
+        return None
+    top_lang, top_count = max(votes.items(), key=lambda item: item[1])
+    if top_count >= 2 and (top_count / total) >= 0.60:
+        return top_lang
+    return None
+
+
+def _is_hallucination_segment(
+    text: str,
+    *,
+    duration: float,
+    event: str,
+    emotion: str,
+    detected_lang: str | None,
+    majority_lang: str | None,
+) -> bool:
+    """Drop SenseVoiceSmall non-speech / BGM / breath hallucinations while keeping real dialogue."""
+    core_chars = _WORD_CHAR_RE.findall(text or '')
+    if not core_chars:
+        return True
+
+    core_str = ''.join(core_chars).lower()
+    words = [w for w in re.split(r'\s+', re.sub(r'[^\w\s]', ' ', text or '').strip()) if w]
+    is_unknown_emo = emotion in ('', 'emo_unknown')
+
+    # 1. Background music or non-speech acoustic events with unknown emotion and tiny 1-2 char / 1-word output
+    #    (e.g., 2.3s of BGM producing "The." or "我。"). Real speech over BGM has full phrases + known emotion.
+    if event in _NON_SPEECH_EVENTS and is_unknown_emo:
+        if len(core_chars) <= 2 or (len(words) <= 1 and len(core_str) <= 4):
+            return True
+
+    # 2. Pure single-word English filler/article hallucinations ("The.", "Yeah.", "Oh."):
+    #    - Always drop when emitted in a non-English film (minority language slip), or
+    #    - Drop when emotion is unknown and event is non-speech or segment is a brief noise blip.
+    if len(words) == 1 and core_str in _EN_FILLER_HALLUCINATIONS:
+        if majority_lang and majority_lang != 'en':
+            return True
+        if is_unknown_emo and (event in _NON_SPEECH_EVENTS or duration >= 0.8 or len(core_str) <= 2):
+            return True
+
+    # 3. Single-character Chinese sigh/grunt hallucinations ("嗯。", "啊。", "呃。") with unknown emotion
+    #    over a breath/SFX hit (keeps genuine short replies like "好。", "是。", "不。").
+    if len(core_chars) == 1 and core_chars[0] in _CJK_GRUNT_HALLUCINATIONS and is_unknown_emo:
+        return True
+
+    return False
 
 
 class SenseVoiceProvider(SpeechToTextProvider):
@@ -289,9 +362,21 @@ class SenseVoiceProvider(SpeechToTextProvider):
         vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=60)
 
         window = int(vad_cfg.silero_vad.window_size) or 512
-        results: list[dict[str, Any]] = []
+        raw_items: list[dict[str, Any]] = []
         lang_votes: dict[str, int] = {}
         cancelled = False
+
+        def _decode_one(rec: Any, seg_samples: np.ndarray) -> tuple[str, str | None, str, str]:
+            stream = rec.create_stream()
+            stream.accept_waveform(sr, seg_samples)
+            rec.decode_stream(stream)
+            raw_text = str(getattr(stream.result, 'text', '') or '')
+            text, tag_lang = _clean_sensevoice_text(raw_text)
+            res_lang = _strip_tag(getattr(stream.result, 'lang', ''))
+            detected = res_lang if res_lang else tag_lang
+            event = _strip_tag(getattr(stream.result, 'event', ''))
+            emotion = _strip_tag(getattr(stream.result, 'emotion', ''))
+            return text, detected, event, emotion
 
         def _drain_vad() -> None:
             nonlocal cancelled
@@ -311,28 +396,23 @@ class SenseVoiceProvider(SpeechToTextProvider):
                 start_s = float(seg_start) / float(sr)
                 end_s = start_s + (len(seg_samples) / float(sr))
 
-                stream = recognizer.create_stream()
-                stream.accept_waveform(sr, seg_samples)
-                recognizer.decode_stream(stream)
-                raw_text = str(getattr(stream.result, 'text', '') or '')
-                text, tag_lang = _clean_sensevoice_text(raw_text)
-                res_lang = str(getattr(stream.result, 'lang', '') or '').strip().lower()
-                detected = (
-                    res_lang.strip('<|>') if res_lang else tag_lang
-                )
-                if detected and detected != 'auto':
+                text, detected, event, emotion = _decode_one(recognizer, seg_samples)
+                has_words = bool(text and _WORD_CHAR_RE.search(text))
+                if detected and detected != 'auto' and has_words:
                     lang_votes[detected] = lang_votes.get(detected, 0) + 1
-                if not text or not re.search(r'[^\W_]', text):
+                if not has_words:
                     continue
-                results.append({
-                    'id': f'seg_{len(results) + 1}',
-                    'start': round(start_s, 3),
-                    'end': round(end_s, 3),
-                    'speaker': 'Speaker 1',
+                raw_items.append({
+                    'start': start_s,
+                    'end': end_s,
+                    'samples': seg_samples,
                     'text': text,
+                    'lang': detected,
+                    'event': event,
+                    'emotion': emotion,
                 })
-                if progress_callback is not None and len(results) % 5 == 0:
-                    progress_callback(len(results), end_s)
+                if progress_callback is not None and len(raw_items) % 5 == 0:
+                    progress_callback(len(raw_items), end_s)
 
         pos = 0
         total_len = len(samples)
@@ -357,8 +437,54 @@ class SenseVoiceProvider(SpeechToTextProvider):
             _drain_vad()
 
         explicit_lang = _normalize_language(language)
+        majority_lang = (
+            explicit_lang
+            if explicit_lang != 'auto'
+            else _dominant_language(lang_votes)
+        )
+
+        # One film, one spoken language: when auto-detect finds a clear majority
+        # language (e.g. Chinese dialogue), re-decode the few divergent VAD segments
+        # (often BGM/breaths misclassified as English "Yeah." / "The." / "Oh.")
+        # with the majority language forced so noise collapses cleanly.
+        if not cancelled and explicit_lang == 'auto' and majority_lang:
+            divergent = [item for item in raw_items if item['lang'] != majority_lang]
+            if divergent:
+                forced_rec = get_recognizer(majority_lang)
+                for item in divergent:
+                    if should_cancel is not None and should_cancel():
+                        cancelled = True
+                        break
+                    text, detected, event, emotion = _decode_one(forced_rec, item['samples'])
+                    item['text'] = text
+                    item['lang'] = detected or majority_lang
+                    item['event'] = event
+                    item['emotion'] = emotion
+
+        results: list[dict[str, Any]] = []
+        for item in raw_items:
+            duration = max(0.0, float(item['end']) - float(item['start']))
+            if _is_hallucination_segment(
+                item['text'],
+                duration=duration,
+                event=item['event'],
+                emotion=item['emotion'],
+                detected_lang=item['lang'],
+                majority_lang=majority_lang,
+            ):
+                continue
+            results.append({
+                'id': f'seg_{len(results) + 1}',
+                'start': round(float(item['start']), 3),
+                'end': round(float(item['end']), 3),
+                'speaker': 'Speaker 1',
+                'text': item['text'],
+            })
+
         if explicit_lang != 'auto':
             final_lang = explicit_lang
+        elif majority_lang:
+            final_lang = majority_lang
         elif lang_votes:
             final_lang = max(lang_votes.items(), key=lambda item: item[1])[0]
         else:
