@@ -23,6 +23,8 @@ from xml.sax import saxutils as _saxutils
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -2124,6 +2126,110 @@ def _audio_has_sound(path: str | Path) -> bool:
         return False
 
 
+class VoiceCatalog(str, Enum):
+    """Strictly whitelisted Edge TTS neural voices for Dual Voice locking."""
+
+    KM_MALE = 'km-KH-PisethNeural'
+    KM_FEMALE = 'km-KH-SreymomNeural'
+    EN_MALE = 'en-US-AndrewNeural'
+    EN_FEMALE = 'en-US-AvaNeural'
+
+    def __str__(self) -> str:
+        return self.value
+
+
+@dataclass(frozen=True)
+class StrictVoiceLock:
+    """Immutable per-segment voice assignment.
+
+    Once bound to a subtitle segment before synthesis starts, no retry loop,
+    UI state update, character override, or async worker can mutate or swap it.
+    """
+
+    role: str
+    voice_id: str
+
+    def __post_init__(self) -> None:
+        role_norm = str(self.role or '').strip().lower()
+        if role_norm not in ('male', 'female', 'single'):
+            raise ValueError(f'Invalid StrictVoiceLock role: {self.role!r}')
+        raw_vid = self.voice_id.value if isinstance(self.voice_id, Enum) else self.voice_id
+        vid = str(raw_vid or '').strip()
+        if not vid:
+            raise ValueError('StrictVoiceLock.voice_id must not be empty')
+        object.__setattr__(self, 'role', role_norm)
+        object.__setattr__(self, 'voice_id', vid)
+
+
+def is_khmer_edge_voice(voice: str, language: str = '') -> bool:
+    """True when `voice` or `language` targets Microsoft Edge's Khmer voices."""
+    raw = str(voice or '').strip().lower()
+    if raw.startswith('km-kh-') or '(km-kh,' in raw:
+        return True
+    return _resolve_lang_code(language) == 'km' if language else False
+
+
+def resolve_voice_lock(role_or_voice: str, language: str, *, mode: str = 'dual') -> StrictVoiceLock:
+    """Build an immutable StrictVoiceLock for a segment before Edge synthesis.
+
+    In Dual Voice mode (`mode='dual'`):
+      - Khmer male/female map strictly to VoiceCatalog.KM_MALE / VoiceCatalog.KM_FEMALE
+      - English male/female map strictly to VoiceCatalog.EN_MALE / VoiceCatalog.EN_FEMALE
+      - Other languages map through EDGE_LANGUAGE_VOICES
+      - Unknown roles raise ValueError instead of silently collapsing to one voice.
+
+    In Single Voice mode (`mode='single'`):
+      - Resolves the chosen label or neural ID and locks role='single'.
+    """
+    raw = str(role_or_voice or '').strip()
+    low = raw.lower()
+    lang_code = _resolve_lang_code(language)
+
+    # Explicit catalog neural IDs always preserve their exact voice_id.
+    if raw == VoiceCatalog.KM_MALE.value:
+        return StrictVoiceLock(role='single' if mode == 'single' else 'male', voice_id=VoiceCatalog.KM_MALE.value)
+    if raw == VoiceCatalog.KM_FEMALE.value:
+        return StrictVoiceLock(role='single' if mode == 'single' else 'female', voice_id=VoiceCatalog.KM_FEMALE.value)
+    if raw == VoiceCatalog.EN_MALE.value:
+        return StrictVoiceLock(role='single' if mode == 'single' else 'male', voice_id=VoiceCatalog.EN_MALE.value)
+    if raw == VoiceCatalog.EN_FEMALE.value:
+        return StrictVoiceLock(role='single' if mode == 'single' else 'female', voice_id=VoiceCatalog.EN_FEMALE.value)
+
+    if mode == 'dual':
+        if low in ('male', 'male voice a'):
+            if lang_code == 'km':
+                return StrictVoiceLock(role='male', voice_id=VoiceCatalog.KM_MALE.value)
+            if lang_code == 'en':
+                return StrictVoiceLock(role='male', voice_id=VoiceCatalog.EN_MALE.value)
+            neural = EDGE_LANGUAGE_VOICES.get((language, 'Male Voice A'))
+            if neural:
+                return StrictVoiceLock(role='male', voice_id=neural)
+        elif low in ('female', 'female voice b'):
+            if lang_code == 'km':
+                return StrictVoiceLock(role='female', voice_id=VoiceCatalog.KM_FEMALE.value)
+            if lang_code == 'en':
+                return StrictVoiceLock(role='female', voice_id=VoiceCatalog.EN_FEMALE.value)
+            neural = EDGE_LANGUAGE_VOICES.get((language, 'Female Voice B'))
+            if neural:
+                return StrictVoiceLock(role='female', voice_id=neural)
+        elif _NEURAL_ID_RE.match(raw):
+            role = 'female' if raw == EDGE_LANGUAGE_VOICES.get((language, 'Female Voice B')) else 'male'
+            return StrictVoiceLock(role=role, voice_id=raw)
+        raise ValueError(
+            f'Cannot resolve dual-voice StrictVoiceLock for role/voice={role_or_voice!r} in language={language!r}'
+        )
+
+    # Single Voice mode: lock every segment to the single resolved neural voice.
+    if _NEURAL_ID_RE.match(raw):
+        return StrictVoiceLock(role='single', voice_id=raw)
+    if lang_code == 'km':
+        if low in ('female', 'female voice b'):
+            return StrictVoiceLock(role='single', voice_id=VoiceCatalog.KM_FEMALE.value)
+        return StrictVoiceLock(role='single', voice_id=VoiceCatalog.KM_MALE.value)
+    neural = EdgeTTSProvider._select_voice(raw, language)
+    return StrictVoiceLock(role='single', voice_id=neural)
+
+
 # (language, UI label) -> Edge neural voice id. The labels are what the
 # Characters UI and default voice options use; the ids are what edge-tts
 # speaks with. Used by EdgeTTSProvider and by gender-based voice assignment.
@@ -2397,6 +2503,9 @@ def _build_edge_ssml(text: str, voice: str, *, rate: str = '+0%', pitch: str = '
     cleaned = _XML_CONTROL_RE.sub(' ', text)
     escaped = _saxutils.escape(cleaned)
     full_voice = _format_edge_voice(voice)
+    if is_khmer_edge_voice(full_voice):
+        # Non-default SSML prosody causes Edge TTS to return 0-byte audio on Khmer voices.
+        rate, pitch, volume = '+0%', '+0Hz', '+0%'
     return (
         "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
         f"<voice name='{full_voice}'>"
@@ -3757,71 +3866,60 @@ class EdgeTTSProvider(TextToSpeechProvider):
                          normalize_loudness: bool = False,
                          target_lufs: float = EDGE_DEFAULT_TARGET_LUFS,
                          max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
-                         on_rate_limited: Callable[[float], None] | None = None) -> dict:
-        if not _text_speakable(text, language, voice):
+                         on_rate_limited: Callable[[float], None] | None = None,
+                         voice_lock: StrictVoiceLock | None = None) -> dict:
+        locked_voice = voice_lock.voice_id if voice_lock is not None else self._select_voice(voice, language)
+        if not _text_speakable(text, language, locked_voice):
             # The service deterministically answers NoAudioReceived for text with
             # nothing speakable in it (a leftover untranslated line, punctuation
-            # only). Calling it anyway used to burn 3 retries + the alternate
-            # voice and then blacklist the whole language for 10 minutes.
+            # only). Calling it anyway used to burn 3 retries and then blacklist
+            # the whole language for 10 minutes.
             raise self._unspeakable(text, language)
 
-        selected_voice = self._select_voice(voice, language)
-        self._require_voice_for(voice, language)
+        selected_voice = locked_voice
+        self._require_voice_for(selected_voice, language)
+        if is_khmer_edge_voice(selected_voice, language):
+            # Never send custom rate/pitch to Khmer Edge voices: default prosody avoids 0-byte clips.
+            rate, pitch = '+0%', '+0Hz'
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
         last_error: Exception | None = None
         for attempt in range(3):
-            use_rate = '+0%' if (attempt == 2 and last_error is not None and _edge_refused_audio(last_error)) else rate
-            use_pitch = '+0Hz' if (attempt == 2 and last_error is not None and _edge_refused_audio(last_error)) else pitch
+            use_rate = '+0%' if (is_khmer_edge_voice(selected_voice, language) or (attempt == 2 and last_error is not None and _edge_refused_audio(last_error))) else rate
+            use_pitch = '+0Hz' if (is_khmer_edge_voice(selected_voice, language) or (attempt == 2 and last_error is not None and _edge_refused_audio(last_error))) else pitch
             try:
                 await self._request(
                     text, selected_voice, output, rate=use_rate, pitch=use_pitch,
                     max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
                 )
+                if not output.is_file() or output.stat().st_size == 0 or not _audio_has_sound(output):
+                    output.unlink(missing_ok=True)
+                    raise NoAudioReceived(
+                        f'Edge TTS produced empty/inaudible audio for {selected_voice} (attempt {attempt + 1}/3).'
+                    )
                 break
             except (UnspeakableTextError, SpeechRateLimitedError):
                 # Not a reason to try the same request again, and never a reason
                 # to switch voices: report it to the caller right away.
                 raise
-            except Exception as error:  # noqa: BLE001 - retried, then reported below
+            except Exception as error:  # noqa: BLE001 - retried with exact same locked voice
                 last_error = error
+                output.unlink(missing_ok=True)
                 if attempt < 2:
                     await asyncio.sleep(1.5 * (attempt + 1))
         else:
-            tried = [selected_voice]
-            # "No audio was received" can hit one voice while its sibling still
-            # answers (different backend pools), so try the language's other voice
-            # before declaring the whole language unavailable.
-            if last_error is not None and _edge_refused_audio(last_error):
-                alternate = next(
-                    (neural for (lang, _label), neural in EDGE_LANGUAGE_VOICES.items()
-                     if lang == language and neural != selected_voice),
-                    '',
-                )
-                if alternate:
-                    tried.append(alternate)
-                    try:
-                        await self._request(
-                            text, alternate, output, rate='+0%', pitch='+0Hz',
-                            max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
-                        )
-                        selected_voice = alternate
-                        last_error = None
-                    except SpeechRateLimitedError:
-                        raise
-                    except Exception as error:  # noqa: BLE001 - reported below
-                        last_error = error
+            # Strict voice lock: NEVER silently swap to a sibling voice (e.g. Male <-> Female).
             if last_error is not None and _edge_refused_audio(last_error):
                 raise SpeechUnavailableError(
-                    f'Edge TTS returned no audio for {language} (tried {", ".join(tried)}). '
-                    'Microsoft\'s Edge voice service is currently not serving this '
-                    'language — other languages still work. Press Dub again in a minute, '
+                    f'Edge TTS returned no audio for {language} (locked voice: {selected_voice}). '
+                    'Voice was NOT swapped to protect speaker gender. Press Dub again in a minute, '
                     'or pick another voice engine.'
                 ) from last_error
             if last_error is not None:
-                raise RuntimeError(f'Edge TTS failed after 3 attempts: {last_error}') from last_error
-        # Some failures skip the loop's break but still leave an empty file.
-        if not _audio_has_sound(output):
+                raise RuntimeError(
+                    f'Edge TTS failed after 3 attempts with locked voice {selected_voice}: {last_error}'
+                ) from last_error
+        if not output.is_file() or output.stat().st_size == 0 or not _audio_has_sound(output):
             output.unlink(missing_ok=True)
             raise SpeechUnavailableError(
                 f'Edge TTS produced no audible audio for {language} ({selected_voice}).'
@@ -3843,7 +3941,8 @@ class EdgeTTSProvider(TextToSpeechProvider):
                                normalize_loudness: bool = False,
                                target_lufs: float = EDGE_DEFAULT_TARGET_LUFS,
                                max_chunk_chars: int = EDGE_SENTENCE_CHUNK_CHARS,
-                               on_rate_limited: Callable[[float], None] | None = None) -> list[dict] | None:
+                               on_rate_limited: Callable[[float], None] | None = None,
+                               voice_lock: StrictVoiceLock | None = None) -> list[dict] | None:
         """Speak lines efficiently and write one clip per line, deduplicating identical lines.
 
         Deduplicates on (text.strip(), voice, rate, pitch) before dispatching and
@@ -3858,11 +3957,13 @@ class EdgeTTSProvider(TextToSpeechProvider):
         """
         if len(lines) != len(output_paths) or len(lines) < 2:
             raise ValueError('synthesize_lines needs two or more lines and one output path per line')
+        selected_voice = voice_lock.voice_id if voice_lock is not None else self._select_voice(voice, language)
         for line in lines:
-            if not _text_speakable(line, language, voice):
+            if not _text_speakable(line, language, selected_voice):
                 raise self._unspeakable(line, language)
-        selected_voice = self._select_voice(voice, language)
-        self._require_voice_for(voice, language)
+        self._require_voice_for(selected_voice, language)
+        if is_khmer_edge_voice(selected_voice, language):
+            rate, pitch = '+0%', '+0Hz'
         use_mock = _using_mock_edge_tts()
         fast_active = not use_mock and edge_fast_enabled()
         if not fast_active and selected_voice in _VOICES_WITHOUT_WORD_TIMINGS:

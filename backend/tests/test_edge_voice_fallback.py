@@ -1,7 +1,8 @@
-"""Edge's sibling-voice fallback (one voice silent, the other fine)."""
+"""Strict voice lock for Edge TTS: retries keep the exact locked voice (never swap Male <-> Female)."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sys
 import types
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from backend.app import providers
+from backend.app.providers import StrictVoiceLock, VoiceCatalog, resolve_voice_lock
 
 
 def _fake_edge(monkeypatch: pytest.MonkeyPatch, silent: set[str]) -> list[str]:
@@ -34,31 +36,44 @@ def _fake_edge(monkeypatch: pytest.MonkeyPatch, silent: set[str]) -> list[str]:
     return calls
 
 
-def test_a_silent_voice_falls_back_to_the_other_khmer_voice(monkeypatch: pytest.MonkeyPatch,
-                                                          tmp_path: Path) -> None:
-    calls = _fake_edge(monkeypatch, silent={'km-KH-PisethNeural'})
+def test_voice_catalog_and_strict_voice_lock_are_immutable() -> None:
+    assert VoiceCatalog.KM_MALE.value == 'km-KH-PisethNeural'
+    assert VoiceCatalog.KM_FEMALE.value == 'km-KH-SreymomNeural'
+    assert VoiceCatalog.EN_MALE.value == 'en-US-AndrewNeural'
+    assert VoiceCatalog.EN_FEMALE.value == 'en-US-AvaNeural'
 
-    result = asyncio.run(providers.EdgeTTSProvider().synthesize(
-        'សួស្តី', 'Male Voice A', str(tmp_path / 'a.mp3'), 'Khmer',
-    ))
+    male_lock = resolve_voice_lock('male', 'Khmer', mode='dual')
+    female_lock = resolve_voice_lock('female', 'Khmer', mode='dual')
+    assert male_lock == StrictVoiceLock(role='male', voice_id='km-KH-PisethNeural')
+    assert female_lock == StrictVoiceLock(role='female', voice_id='km-KH-SreymomNeural')
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        male_lock.voice_id = 'km-KH-SreymomNeural'  # type: ignore[misc]
 
-    assert result['voice'] == 'km-KH-SreymomNeural'
-    assert calls[-1] == 'km-KH-SreymomNeural'
-    assert calls.count('km-KH-PisethNeural') == 3, 'the chosen voice still gets its three attempts'
 
-
-def test_both_voices_silent_reports_the_language_unavailable(monkeypatch: pytest.MonkeyPatch,
-                                                            tmp_path: Path) -> None:
-    _fake_edge(monkeypatch, silent={'km-KH-PisethNeural', 'km-KH-SreymomNeural'})
+def test_silent_male_voice_retries_same_voice_and_never_swaps_to_female(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    calls = _fake_edge(monkeypatch, silent={VoiceCatalog.KM_MALE.value})
+    lock = StrictVoiceLock(role='male', voice_id=VoiceCatalog.KM_MALE)
 
     with pytest.raises(providers.SpeechUnavailableError) as caught:
         asyncio.run(providers.EdgeTTSProvider().synthesize(
-            'សួស្តី', 'Male Voice A', str(tmp_path / 'a.mp3'), 'Khmer',
+            'សួស្តី', 'Male Voice A', str(tmp_path / 'a.mp3'), 'Khmer', voice_lock=lock,
         ))
 
-    message = str(caught.value)
-    assert 'km-KH-PisethNeural' in message and 'km-KH-SreymomNeural' in message
-    assert 'Press Dub again' in message
+    assert calls == ['km-KH-PisethNeural', 'km-KH-PisethNeural', 'km-KH-PisethNeural']
+    assert 'km-KH-SreymomNeural' not in calls
+    assert 'km-KH-PisethNeural' in str(caught.value)
+
+
+def test_khmer_ssml_always_forces_default_prosody() -> None:
+    ssml = providers._build_edge_ssml(
+        'សួស្តី', VoiceCatalog.KM_FEMALE.value, rate='+25%', pitch='+15Hz', volume='+10%',
+    )
+    assert "rate='+0%'" in ssml
+    assert "pitch='+0Hz'" in ssml
+    assert "volume='+0%'" in ssml
+    assert 'Microsoft Server Speech Text to Speech Voice (km-KH, SreymomNeural)' in ssml
 
 
 def test_an_english_voice_is_not_used_for_khmer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

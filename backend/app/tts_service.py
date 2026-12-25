@@ -40,7 +40,9 @@ from . import acting, api_keys
 from .providers import (
     SpeechRateLimitedError,
     SpeechUnavailableError,
+    StrictVoiceLock,
     UnspeakableTextError,
+    VoiceCatalog,
     _frames_without_ffprobe,
     _mp3_frame_length,
     _mp3_frame_seconds,
@@ -395,7 +397,8 @@ async def _call_engine(call: Callable[[], Any]) -> Any:
 
 async def _speak(provider: str, api_key: str | None, text: str, out_path: str, *, language_name: str,
                  model: str | None, voice: str, style: str | None, speed: float,
-                 on_rate_limited: Callable[[float], None] | None) -> tuple[bool, float | None]:
+                 on_rate_limited: Callable[[float], None] | None,
+                 voice_lock: StrictVoiceLock | None = None) -> tuple[bool, float | None]:
     """Send one line to one engine.
 
     Returns (served from the saved Edge clips, clip length in seconds when it is
@@ -404,14 +407,18 @@ async def _speak(provider: str, api_key: str | None, text: str, out_path: str, *
     if provider == 'edge':
         from .providers import EdgeTTSProvider
 
-        neural = EdgeTTSProvider._select_voice(voice, language_name)
+        neural = voice_lock.voice_id if voice_lock is not None else EdgeTTSProvider._select_voice(voice, language_name)
         saved = await run_in_threadpool(_edge_saved_clips, edge_clip_name(neural, text), 1)
         if saved:
             Path(out_path).parent.mkdir(parents=True, exist_ok=True)    # as a fresh request would
             await run_in_threadpool(shutil.copy2, saved[0]['path'], out_path)
             return True, saved[0]['seconds']
-        options = {'on_rate_limited': on_rate_limited} if on_rate_limited is not None else {}
-        await EdgeTTSProvider().synthesize(text, voice, out_path, language_name, **options)
+        options: dict[str, Any] = {}
+        if on_rate_limited is not None:
+            options['on_rate_limited'] = on_rate_limited
+        if voice_lock is not None:
+            options['voice_lock'] = voice_lock
+        await EdgeTTSProvider().synthesize(text, neural, out_path, language_name, **options)
         return False, None
     if provider == 'gemini':
         await _call_engine(lambda: gemini_synthesize(
@@ -440,7 +447,8 @@ async def _speak(provider: str, api_key: str | None, text: str, out_path: str, *
 async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, language_name: str,
                            lang_code: str, voice_pref: str | None, model_pref: str | None, speed: float,
                            profile: dict, analysis: dict, allow_fallback: bool,
-                           on_rate_limited: Callable[[float], None] | None) -> dict:
+                           on_rate_limited: Callable[[float], None] | None,
+                           voice_lock: StrictVoiceLock | None = None) -> dict:
     """Try the candidate engines in order until one speaks the line."""
     attempts: list[str] = []
     unavailable: list[str] = []
@@ -463,7 +471,11 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
             continue
 
         model = _model_for(provider, model_pref)
-        voice = _default_voice(provider, profile.get('voice') or voice_pref)
+        if provider == 'edge' and voice_lock is not None:
+            # StrictVoiceLock is immutable and takes absolute precedence over profile/UI state.
+            voice = voice_lock.voice_id
+        else:
+            voice = _default_voice(provider, profile.get('voice') or voice_pref)
         style = acting.style_instruction(provider, analysis)
         key = cache_key(provider, model, voice, text, style, speed)
 
@@ -488,6 +500,7 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
                 from_clip_cache, clip_seconds = await _speak(
                     provider, None, text, out_path, language_name=language_name, model=model,
                     voice=voice, style=style, speed=speed, on_rate_limited=on_rate_limited,
+                    voice_lock=voice_lock if provider == 'edge' else None,
                 )
         except _EngineSkipped as reason:
             attempts.append(f'{provider}: {reason}')
@@ -520,11 +533,12 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
                 raise
             continue
 
-        # A provider can "succeed" yet produce no audible audio — a header-only
-        # MP3 with no frames (that is what made exports come out with no voice).
-        if not _has_audio(Path(out_path)):
-            attempts.append(f'{provider}: produced no audible audio')
-            Path(out_path).unlink(missing_ok=True)
+        # A provider can "succeed" yet produce no audible audio — an empty or
+        # header-only MP3 with no frames (that is what made exports come out with no voice).
+        out_file = Path(out_path)
+        if not out_file.is_file() or out_file.stat().st_size == 0 or not _has_audio(out_file):
+            attempts.append(f'{provider}: produced empty or inaudible audio')
+            out_file.unlink(missing_ok=True)
             continue
 
         if clip_seconds is None:
@@ -563,7 +577,8 @@ async def synthesize_line_async(text: str, out_path: str, *, provider_pref: str,
                                 lang_code: str, voice_pref: str | None, model_pref: str | None,
                                 speed: float, emotion: str, intensity: int, character_profile: dict | None,
                                 analysis: dict, allow_fallback: bool = False,
-                                on_rate_limited: Callable[[float], None] | None = None) -> dict:
+                                on_rate_limited: Callable[[float], None] | None = None,
+                                voice_lock: StrictVoiceLock | None = None) -> dict:
     """Synthesize one line with acting directions, cache, and fallback, without blocking the event loop.
 
     Returns {provider, voice, model, path, cached, attempts} as synthesize_line
@@ -585,6 +600,7 @@ async def synthesize_line_async(text: str, out_path: str, *, provider_pref: str,
         candidates, text, out_path, language_name=language_name, lang_code=lang_code,
         voice_pref=voice_pref, model_pref=model_pref, speed=speed, profile=profile,
         analysis=analysis, allow_fallback=allow_fallback, on_rate_limited=on_rate_limited,
+        voice_lock=voice_lock,
     )
 
 
@@ -593,7 +609,8 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
                                  model_pref: str | None, speed: float, emotion: str, intensity: int,
                                  character_profile: dict | None, analyses: list[dict],
                                  allow_fallback: bool = False,
-                                 on_rate_limited: Callable[[float], None] | None = None) -> list[dict]:
+                                 on_rate_limited: Callable[[float], None] | None = None,
+                                 voice_lock: StrictVoiceLock | None = None) -> list[dict]:
     """Speak consecutive lines of one speaker. One result per line, each as synthesize_line_async returns.
 
     Edge can take the whole run of lines in one request (EdgeTTSProvider.synthesize_lines)
@@ -613,6 +630,7 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
                         candidates, line, out_path, language_name=language_name, lang_code=lang_code,
                         voice_pref=voice_pref, model_pref=model_pref, speed=speed, profile=profile,
                         analysis=analysis, allow_fallback=allow_fallback, on_rate_limited=on_rate_limited,
+                        voice_lock=voice_lock,
                     )
 
             return list(await asyncio.gather(*(
@@ -624,6 +642,7 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
                 candidates, line, out_path, language_name=language_name, lang_code=lang_code,
                 voice_pref=voice_pref, model_pref=model_pref, speed=speed, profile=profile,
                 analysis=analysis, allow_fallback=allow_fallback, on_rate_limited=on_rate_limited,
+                voice_lock=voice_lock,
             )
             for line, out_path, analysis in zip(lines, out_paths, analyses)
         ]
@@ -638,9 +657,14 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
     if candidates[:1] == ['edge'] and not edge_blocked and not edge_recently_rate_limited:
         from .providers import EdgeTTSProvider
 
-        voice = _default_voice('edge', profile.get('voice') or voice_pref)
+        if voice_lock is not None:
+            voice = voice_lock.voice_id
+            neural = voice_lock.voice_id
+        else:
+            voice = _default_voice('edge', profile.get('voice') or voice_pref)
+            neural = EdgeTTSProvider._select_voice(voice, language_name)
         spoken_as = '\n'.join(lines)
-        stem = edge_clip_name(EdgeTTSProvider._select_voice(voice, language_name), spoken_as)
+        stem = edge_clip_name(neural, spoken_as)
         saved = await run_in_threadpool(_edge_saved_clips, stem, len(lines))
         if saved:
             for clip, out_path in zip(saved, out_paths):
@@ -652,9 +676,13 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
                 for clip, out_path in zip(saved, out_paths)
             ]
 
-        options = {'on_rate_limited': on_rate_limited} if on_rate_limited is not None else {}
+        options: dict[str, Any] = {}
+        if on_rate_limited is not None:
+            options['on_rate_limited'] = on_rate_limited
+        if voice_lock is not None:
+            options['voice_lock'] = voice_lock
         try:
-            spoken = await EdgeTTSProvider().synthesize_lines(lines, voice, out_paths, language_name, **options)
+            spoken = await EdgeTTSProvider().synthesize_lines(lines, neural, out_paths, language_name, **options)
         except SpeechRateLimitedError:
             if not allow_fallback:
                 raise
@@ -667,7 +695,9 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
 
         all_audible = (
             spoken is not None
-            and await run_in_threadpool(lambda: all(_has_audio(Path(out_path)) for out_path in out_paths))
+            and await run_in_threadpool(
+                lambda: all(Path(p).is_file() and Path(p).stat().st_size > 0 and _has_audio(Path(p)) for p in out_paths)
+            )
         )
         if all_audible:
             lengths = list(await asyncio.gather(*(

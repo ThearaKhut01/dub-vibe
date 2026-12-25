@@ -277,10 +277,18 @@ def _format_voice(voice: str) -> str:
     return raw
 
 
+def _is_khmer_voice(voice: str) -> bool:
+    raw = str(voice or '').strip().lower()
+    return raw.startswith('km-kh-') or '(km-kh,' in raw
+
+
 def _build_ssml(text: str, voice: str, *, rate: str, pitch: str, volume: str = '+0%') -> str:
     cleaned = _XML_CONTROL_RE.sub(' ', text)
     escaped = _saxutils.escape(cleaned)
     full_voice = _format_voice(voice)
+    if _is_khmer_voice(full_voice):
+        # Default prosody prevents 0-byte Edge TTS responses on Khmer neural voices.
+        rate, pitch, volume = '+0%', '+0Hz', '+0%'
     return (
         "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
         f"<voice name='{full_voice}'>"
@@ -510,8 +518,9 @@ async def synthesize_fast(
     gate = _gate_for_running_loop()
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
-        use_rate = '+0%' if attempt >= 3 else rate
-        use_pitch = '+0Hz' if attempt >= 3 else pitch
+        khmer_voice = _is_khmer_voice(voice)
+        use_rate = '+0%' if (khmer_voice or attempt >= 3) else rate
+        use_pitch = '+0Hz' if (khmer_voice or attempt >= 3) else pitch
         await gate.acquire()
         error: Exception | None = None
         result: tuple[bytes, list[tuple[int, int, str]], list[tuple[int, int, str]]] | None = None
