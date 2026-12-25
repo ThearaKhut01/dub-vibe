@@ -2754,6 +2754,9 @@ function App() {
                   <span className={quality.summary.overlaps ? 'text-amber-300' : 'text-emerald-300'}>
                     {quality.summary.overlaps} overlap{quality.summary.overlaps === 1 ? '' : 's'}
                   </span>
+                  <span className={(quality.summary.script_issues ?? 0) ? 'text-rose-300' : 'text-emerald-300'}>
+                    {quality.summary.script_issues ?? 0} Thai/CJK script issue{(quality.summary.script_issues ?? 0) === 1 ? '' : 's'}
+                  </span>
                 </div>
                 {quality.problems.overruns.slice(0, 5).map((item) => (
                   <p key={`ov-${item.id}`} className="mt-1 text-amber-300">
@@ -2770,6 +2773,11 @@ function App() {
                 {quality.problems.missing_translation.slice(0, 5).map((item) => (
                   <p key={`mt-${item.id}`} className="mt-1 text-rose-300">
                     {new Date(item.start * 1000).toISOString().slice(14, 19)} · no translation — {item.text}
+                  </p>
+                ))}
+                {(quality.problems.script_issues ?? []).slice(0, 5).map((item) => (
+                  <p key={`si-${item.id}`} className="mt-1 text-rose-300">
+                    {new Date(item.start * 1000).toISOString().slice(14, 19)} · {item.message ?? 'script issue'} — {item.text}
                   </p>
                 ))}
                 {quality.problems.missing_audio.slice(0, 5).map((item) => (

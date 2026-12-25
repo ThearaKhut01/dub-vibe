@@ -337,6 +337,28 @@ def target_uses_non_latin_script(target_language: str) -> bool:
 
 
 _CJK_RANGES = '\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF'
+_THAI_RE = re.compile(r'[\u0E00-\u0E7F]')
+_CJK_RE = re.compile(f'[{_CJK_RANGES}]')
+
+
+def foreign_script_leaks(text: str, target_language: str) -> list[str]:
+    """Return names of unexpected non-Latin scripts leaked into `text`.
+
+    Catches partial or mixed-script translations (for example Thai letters or
+    leftover Chinese phrases inside a Khmer translation) that still contain
+    some target-script characters and would otherwise slip past a count-only
+    script check.
+    """
+    body = str(text or '')
+    if not body:
+        return []
+    target_code = _resolve_lang_code(target_language)
+    leaks: list[str] = []
+    if target_code != 'th' and _THAI_RE.search(body):
+        leaks.append('Thai')
+    if target_code not in ('zh', 'ja', 'ko') and _CJK_RE.search(body):
+        leaks.append('Chinese/CJK')
+    return leaks
 
 
 def _short_cjk_source(source_text: str) -> bool:
@@ -373,6 +395,10 @@ def _translation_script_ok(
     every engine romanizes it ("蕭顏" -> "Xiao Yan"). Rejecting that used to fail
     an entire run on a handful of names, so a name-sized romanization is accepted.
     """
+    body = str(text or '').strip()
+    if foreign_script_leaks(body, target_language):
+        return False  # leaked Thai or CJK characters inside a non-Thai/non-CJK target
+
     script = NON_LATIN_SCRIPT_RANGES.get(_resolve_lang_code(target_language))
     if script is None:
         return True
@@ -381,7 +407,6 @@ def _translation_script_ok(
     if not re.search(r'[^\W\d_]', source):
         return True  # pure numbers/punctuation: no script to check against
 
-    body = str(text or '').strip()
     if not body:
         return False
     if re.sub(r'\s+', ' ', body).casefold() == re.sub(r'\s+', ' ', source).strip().casefold():
@@ -980,13 +1005,19 @@ def build_translation_system_prompt(
     section it might fill with invented terms.
     """
     target, native = translation_target_label(target_language)
-    return _TRANSLATION_SYSTEM_TEMPLATE.format(
+    prompt = _TRANSLATION_SYSTEM_TEMPLATE.format(
         TARGET=f'{target} ({native})',
         TARGET_NAME=target,
         SOURCE='English or Chinese',
         TONE=str(tone or 'natural and consistent').strip(),
         GLOSSARY=str(glossary or '').strip() or 'none',
     )
+    if _resolve_lang_code(target_language or 'Khmer') == 'km':
+        prompt += (
+            '\n\nScript rule: Write every translated phrase completely in Khmer Unicode '
+            '(ក-អ). Never output Thai letters (ก-ฮ) or leave Chinese characters untranslated.'
+        )
+    return prompt
 
 
 def build_translation_user_message(lines: list[str], context: list[str] | None = None,

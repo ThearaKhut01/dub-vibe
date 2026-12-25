@@ -73,6 +73,7 @@ from backend.app.providers import (
     TRANSLATION_CONTEXT_LINES,
     _resolve_lang_code,
     _translation_script_ok,
+    foreign_script_leaks,
     edge_fast_enabled,
     edge_gender_voice,
     edge_proxies,
@@ -2102,7 +2103,10 @@ def _quality_report(project: dict[str, Any]) -> dict[str, Any]:
     missing_audio: list[dict[str, Any]] = []
     overruns: list[dict[str, Any]] = []
     long_lines: list[dict[str, Any]] = []
+    script_issues: list[dict[str, Any]] = []
     with_audio = 0
+    source_language = str(project.get('source_language') or '')
+    target_language = str(project.get('target_language') or 'Khmer')
 
     for segment in segments:
         sid = str(segment.get('id'))
@@ -2115,6 +2119,24 @@ def _quality_report(project: dict[str, Any]) -> dict[str, Any]:
             missing_translation.append({'id': sid, 'start': float(segment.get('start') or 0),
                                         'text': source[:80]})
             continue
+
+        leaks = foreign_script_leaks(translation, target_language)
+        if leaks:
+            script_issues.append({
+                'id': sid,
+                'start': float(segment.get('start') or 0),
+                'scripts': leaks,
+                'message': f'Contains untranslated {" & ".join(leaks)} script',
+                'text': translation[:80],
+            })
+        elif not _translation_script_ok(translation, source, source_language, target_language):
+            script_issues.append({
+                'id': sid,
+                'start': float(segment.get('start') or 0),
+                'scripts': [],
+                'message': f'Not fully translated into {target_language}',
+                'text': translation[:80],
+            })
 
         clip = audio_by_id.get(sid)
         # A stored fit is a measurement already made, even when the file has since
@@ -2160,6 +2182,7 @@ def _quality_report(project: dict[str, Any]) -> dict[str, Any]:
             'overruns': len(overruns),
             'long_lines': len(long_lines),
             'overlaps': len(overlaps),
+            'script_issues': len(script_issues),
         },
         'problems': {
             'missing_translation': missing_translation[:15],
@@ -2167,6 +2190,7 @@ def _quality_report(project: dict[str, Any]) -> dict[str, Any]:
             'overruns': sorted(overruns, key=lambda item: -item['overrun'])[:15],
             'long_lines': sorted(long_lines, key=lambda item: -item['per_second'])[:15],
             'overlaps': overlaps[:15],
+            'script_issues': script_issues[:15],
         },
     }
 

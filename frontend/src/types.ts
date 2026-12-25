@@ -194,6 +194,7 @@ export interface QualityProblem {
   overrun?: number;
   chars?: number;
   per_second?: number;
+  scripts?: string[];
   message?: string;
 }
 
@@ -208,6 +209,7 @@ export interface QualityReport {
     overruns: number;
     long_lines: number;
     overlaps: number;
+    script_issues?: number;
   };
   problems: {
     missing_translation: QualityProblem[];
@@ -215,6 +217,7 @@ export interface QualityReport {
     overruns: QualityProblem[];
     long_lines: QualityProblem[];
     overlaps: QualityProblem[];
+    script_issues?: QualityProblem[];
   };
 }
 

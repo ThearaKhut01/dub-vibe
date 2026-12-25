@@ -75,3 +75,20 @@ def test_the_route_answers_for_a_project(monkeypatch) -> None:
 
     assert response.status_code == 200, response.text
     assert response.json()['summary']['segments'] == 2
+
+
+def test_thai_and_chinese_leaks_are_flagged_in_quality_report(monkeypatch) -> None:
+    main, project_id = _project(monkeypatch, source_language='zh', target_language='Khmer', segments=[
+        {'id': 's1', 'start': 0.0, 'end': 2.0, 'text': '你好', 'translation': 'សួស្តី'},
+        {'id': 's2', 'start': 2.0, 'end': 4.0, 'text': '我回家了', 'translation': 'ខ្ញុំទៅ สวัสดี ផ្ទះ'},
+        {'id': 's3', 'start': 4.0, 'end': 6.0, 'text': '走吧', 'translation': 'តោះ 走吧'},
+    ], audio_segments=[])
+    try:
+        report = main._quality_report(main.projects[project_id])
+    finally:
+        main.projects.pop(project_id, None)
+
+    assert report['summary']['script_issues'] == 2
+    issues = {item['id']: item for item in report['problems']['script_issues']}
+    assert issues['s2']['scripts'] == ['Thai']
+    assert issues['s3']['scripts'] == ['Chinese/CJK']

@@ -348,6 +348,23 @@ def test_short_cjk_name_romanization_is_accepted():
     )
 
 
+def test_khmer_rejects_mixed_thai_and_chinese_leaks():
+    """Partial Khmer lines containing leaked Thai or CJK characters must be rejected."""
+    assert not providers._translation_script_ok(
+        'ខ្ញុំទៅ สวัสดี ផ្ទះ', '我回家了', 'zh', 'Khmer',
+    )
+    assert not providers._translation_script_ok(
+        'សមរភូមិ 千年前 នៅតែបន្ត', '千年前的战场仍在继续', 'zh', 'Khmer',
+    )
+    assert not providers._translation_script_ok(
+        'តោះ 走吧', '走吧', 'zh', 'Khmer',
+    )
+    assert providers.foreign_script_leaks('ខ្ញុំទៅ สวัสดี 千年前', 'Khmer') == ['Thai', 'Chinese/CJK']
+    # Thai and Chinese targets themselves are still allowed.
+    assert providers._translation_script_ok('สวัสดีครับ', 'hello', 'en', 'Thai')
+    assert providers._translation_script_ok('你好世界', 'hello world', 'en', 'Chinese')
+
+
 def test_subtitle_length_guard_rules():
     source = '其全族血脉之力也将枯竭'
     assert providers._subtitle_length_ok('ថាមពលឈាមនៃត្រកូលទាំងមូលក៏នឹងរលត់អស់ដែរ។', source)
