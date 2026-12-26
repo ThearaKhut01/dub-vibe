@@ -1762,16 +1762,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
               : { ...step, status: 'Completed', detail: `${label} complete`, progress: 100, ...NO_DUB_COUNTS }
           : step),
         transcript: workflow === 'transcribe' && Array.isArray(payload.result?.segments)
-          ? payload.result.segments.map((segment: any, index: number) => ({
-            id: segment.id ?? `segment-${index + 1}`,
-            speaker: segment.speaker ?? `Speaker ${index + 1}`,
-            start: Number(segment.start ?? 0),
-            end: Number(segment.end ?? 0),
-            text: segment.text ?? '',
-            translation: segment.translation ?? '',
-            voice: options?.voice ?? (index % 2 === 0 ? 'Male Voice A' : 'Female Voice B'),
-            color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
-          }))
+          ? payload.result.segments.map((segment: any, index: number) => {
+            const detectedGender = genderOf(segment.gender);
+            return {
+              id: segment.id ?? `segment-${index + 1}`,
+              speaker: segment.speaker ?? `Speaker ${index + 1}`,
+              start: Number(segment.start ?? 0),
+              end: Number(segment.end ?? 0),
+              text: segment.text ?? '',
+              translation: segment.translation ?? '',
+              voice: detectedGender === 'Female'
+                ? 'Female Voice B'
+                : detectedGender === 'Male'
+                  ? 'Male Voice A'
+                  : (options?.voice ?? (index % 2 === 0 ? 'Male Voice A' : 'Female Voice B')),
+              color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
+              gender: detectedGender,
+            };
+          })
           : workflow === 'translate' && Array.isArray(payload.translation)
             // Match by segment id: the API returns only the translated lines, so
             // an index-based zip shifts every later line when one is missing.

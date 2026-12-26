@@ -126,6 +126,7 @@ export function DubbingTrackEditor({
     setDetectingAll(true);
     try {
       const result = await detectSegmentGenders(projectId);
+      setGenders({});
       onNotice(result.message);
     } catch (error) {
       onNotice(error instanceof Error ? error.message : 'Voice detection failed.');
@@ -367,25 +368,42 @@ export function DubbingTrackEditor({
                             aria-label={`Dubbed text ${formatTimecode(segment.start)}`}
                           />
                           <div className="flex shrink-0 flex-col gap-1">
-                            <div className="inline-flex overflow-hidden rounded-md border border-white/10" role="group" aria-label="Speaker voice (Auto listens to the line's audio)">
-                              <button
-                                onClick={() => void generate(segment, 'auto')}
-                                disabled={busy}
-                                className="inline-flex items-center gap-1 bg-violet-600/80 px-2 py-1 text-[11px] font-medium text-white hover:bg-violet-600 disabled:opacity-40"
-                                title="Detect the speaker gender from this line's audio, save it, and generate the voice"
-                              >
-                                <Sparkles size={11} /> Auto
-                              </button>
-                              {(['Male', 'Female'] as Gender[]).map((gender) => (
-                                <button
-                                  key={gender}
-                                  onClick={() => { setGenders((current) => ({ ...current, [segment.id]: gender })); void updateSegment(projectId, segment.id, { gender }).catch((error) => onNotice(error instanceof Error ? error.message : 'Could not save the voice choice.')); }}
-                                  className={`px-2 py-1 text-[11px] ${genderFor(segment) === gender ? 'bg-sky-500 text-slate-950' : 'bg-slate-900 text-slate-400 hover:text-slate-200'}`}
-                                  aria-pressed={genderFor(segment) === gender}
-                                >
-                                  {gender === 'Male' ? 'Male voice' : 'Female voice'}
-                                </button>
-                              ))}
+                            <div
+                              className="inline-flex overflow-hidden rounded-md border border-white/10 bg-slate-900"
+                              role="group"
+                              aria-label="Speaker gender voice"
+                            >
+                              {(['Male', 'Female'] as Gender[]).map((gender) => {
+                                const selected = genderFor(segment) === gender;
+                                const isKhmer = targetLanguage.toLowerCase().startsWith('khmer') || targetLanguage.toLowerCase() === 'km';
+                                const voiceHint = isKhmer
+                                  ? (gender === 'Male' ? 'km-KH-PisethNeural' : 'km-KH-SreymomNeural')
+                                  : (gender === 'Male' ? 'Male voice' : 'Female voice');
+                                return (
+                                  <button
+                                    key={gender}
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setGenders((current) => ({ ...current, [segment.id]: gender }));
+                                      void updateSegment(projectId, segment.id, { gender }).catch((error) =>
+                                        onNotice(error instanceof Error ? error.message : 'Could not save the voice choice.')
+                                      );
+                                    }}
+                                    className={`flex-1 px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-40 ${
+                                      selected
+                                        ? gender === 'Male'
+                                          ? 'bg-sky-500 text-slate-950 font-semibold'
+                                          : 'bg-pink-500 text-slate-950 font-semibold'
+                                        : 'bg-slate-900 text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                                    }`}
+                                    aria-pressed={selected}
+                                    title={`Use ${gender} voice (${voiceHint})`}
+                                  >
+                                    {gender === 'Male' ? 'Male' : 'Female'}
+                                  </button>
+                                );
+                              })}
                             </div>
                             <button
                               onClick={() => void generate(segment)}

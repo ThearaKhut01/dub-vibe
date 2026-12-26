@@ -2083,7 +2083,17 @@ async def detect_segment_genders(project_id: str) -> dict[str, Any]:
                 elif previous_gender in ('Male', 'Female'):
                     detected[str(segment.get('id'))] = previous_gender  # keep the saved pick
                 else:
-                    unsure.append(index + 1)
+                    segment.pop('gender', None)
+        # Fill any ultra-short undecided line (e.g. a 0.3s opening word) from its
+        # nearest confident neighbor in time instead of leaving it blank/defaulting Male.
+        _fill_unsure_genders_from_neighbors(segments)
+        for index, segment in enumerate(segments):
+            sid = str(segment.get('id'))
+            g = str(segment.get('gender') or '').strip()
+            if g in ('Male', 'Female'):
+                detected[sid] = g
+            else:
+                unsure.append(index + 1)
         return detected, unsure
 
     detected, unsure = await run_in_threadpool(detect_all)
@@ -3738,6 +3748,74 @@ def _slice_audio_chunk(
         return False
 
 
+def _fill_unsure_genders_from_neighbors(segments_list: list[dict[str, Any]]) -> int:
+    """Fill segments without a detected Male/Female gender from their nearest confident neighbor.
+
+    Prevents short opening lines (e.g. 0.4 s) from blindly defaulting to Male when
+    the immediately following line (0.0 s gap) is clearly Female. Returns how many
+    segments were filled.
+    """
+    confident: list[tuple[int, float, float, str]] = []
+    for idx, seg in enumerate(segments_list):
+        g = str(seg.get('gender') or '').strip()
+        if g in ('Male', 'Female'):
+            confident.append((idx, float(seg.get('start') or 0), float(seg.get('end') or 0), g))
+    if not confident:
+        return 0
+    filled = 0
+    for idx, seg in enumerate(segments_list):
+        if str(seg.get('gender') or '').strip() in ('Male', 'Female'):
+            continue
+        s_start = float(seg.get('start') or 0)
+        s_end = float(seg.get('end') or s_start)
+        best_gap = float('inf')
+        best_gender: str | None = None
+        for _c_idx, c_start, c_end, c_gender in confident:
+            if c_end <= s_start:
+                gap = s_start - c_end
+            elif c_start >= s_end:
+                gap = c_start - s_end
+            else:
+                gap = 0.0
+            if gap < best_gap:
+                best_gap = gap
+                best_gender = c_gender
+        if best_gender in ('Male', 'Female'):
+            seg['gender'] = best_gender
+            filled += 1
+    return filled
+
+
+def _detect_and_fill_genders_for_segments(
+    segments_list: list[dict[str, Any]],
+    listen_source: str,
+    ffmpeg: str | None,
+) -> tuple[int, int]:
+    """Run ECAPA-TDNN Male/Female classification over all segments and neighbor-fill gaps.
+
+    Returns (male_count, female_count). Safe no-op when ECAPA weights or ffmpeg are absent.
+    """
+    if not segments_list or not listen_source or not ffmpeg:
+        return 0, 0
+    from . import gender_classifier
+
+    if not (gender_classifier.is_available() and gender_classifier.is_downloaded()):
+        return 0, 0
+    with speaker_diarization.open_audio_cache(listen_source, ffmpeg):
+        for seg in segments_list:
+            if str(seg.get('gender') or '').strip() in ('Male', 'Female'):
+                continue
+            detected = speaker_diarization.classify_segment_gender(
+                listen_source, float(seg.get('start') or 0), float(seg.get('end') or 0), ffmpeg,
+            )
+            if detected in ('Male', 'Female'):
+                seg['gender'] = detected
+    _fill_unsure_genders_from_neighbors(segments_list)
+    males = sum(1 for seg in segments_list if seg.get('gender') == 'Male')
+    females = sum(1 for seg in segments_list if seg.get('gender') == 'Female')
+    return males, females
+
+
 def mixed_voice_labels(segments_list: list[dict[str, Any]], characters: dict[str, dict[str, Any]],
                        media_path: str = '', ffmpeg: str | None = None) -> list[str]:
     """Voice label per line for payload.voice == 'mixed'.
@@ -3783,10 +3861,15 @@ def mixed_voice_labels(segments_list: list[dict[str, Any]], characters: dict[str
                 if detected in ('Male', 'Female'):
                     segment['gender'] = detected  # shown in the editor, reused next run
                     gender = detected
-            if gender in ('Male', 'Female'):
-                classified_any = True
-                current = 'Female Voice B' if gender == 'Female' else 'Male Voice A'
-            labels.append(current)
+            elif str(segment.get('gender') or '').strip() not in ('Male', 'Female'):
+                segment['gender'] = gender
+    _fill_unsure_genders_from_neighbors(segments_list)
+    for segment in segments_list:
+        gender = known_gender(segment)
+        if gender in ('Male', 'Female'):
+            classified_any = True
+            current = 'Female Voice B' if gender == 'Female' else 'Male Voice A'
+        labels.append(current)
     if not classified_any:
         # No profile genders, no saved picks, no usable classifier: log clearly
         # before falling back to the timing heuristic.
@@ -4080,13 +4163,31 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
         result['segments'] = merge_split_sentences(result['segments'])
         merged_lines = before - len(result['segments'])
     if not (cancelled and not result['segments']):
+        if result['segments']:
+            ffmpeg_for_gender = find_media_tool('ffmpeg')
+            if ffmpeg_for_gender:
+                await emit_progress(
+                    payload.project_id, 'Transcribing', 56,
+                    'Detecting Male / Female voice per line for Edge TTS Dual Voice...',
+                )
+                males, females = await run_in_threadpool(
+                    _detect_and_fill_genders_for_segments,
+                    result['segments'],
+                    dialogue_stem or media_path,
+                    ffmpeg_for_gender,
+                )
+                result['gender_summary'] = {'male': males, 'female': females}
         project['segments'] = result['segments']
         project['source_language'] = result['language']
         project['audio_segments'] = []
+        persist_project(payload.project_id)
     if cancelled:
         final_message = f'Transcription cancelled — {len(result["segments"])} segments kept.'
     else:
         final_message = f"Found {len(result['segments'])} speech segments."
+        g_sum = result.get('gender_summary') or {}
+        if g_sum.get('male') or g_sum.get('female'):
+            final_message += f" Voices detected: {g_sum.get('male', 0)} male, {g_sum.get('female', 0)} female."
     if merged_lines:
         final_message += f' {merged_lines} split sentence(s) rejoined.'
     await emit_progress(payload.project_id, 'Transcribing', 58, final_message)

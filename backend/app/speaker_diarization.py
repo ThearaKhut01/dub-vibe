@@ -196,7 +196,9 @@ def _classify_audio_slice(audio: np.ndarray, sample_rate: int) -> str | None:
         audio = audio.mean(axis=1)
     window_len = int(2.0 * sample_rate)
     hop_len = int(1.0 * sample_rate)
-    min_len = int(0.5 * sample_rate)
+    # Allow short lines down to 0.28 s (e.g. "ទ្រង់ម្ចាស់" at 0.46 s): ECAPA-TDNN pads
+    # short clips to 1.0 s internally, so real short utterances still classify cleanly.
+    min_len = int(0.28 * sample_rate)
     if len(audio) < min_len:
         return None
     windows: list[Any] = []
@@ -208,6 +210,8 @@ def _classify_audio_slice(audio: np.ndarray, sample_rate: int) -> str | None:
             from resemblyzer import preprocess_wav
 
             voiced = preprocess_wav(clip, source_sr=sample_rate)
+            if len(voiced) < min_len:
+                voiced = clip
         except Exception:
             voiced = clip  # VAD is a quality boost, not a requirement
         if len(voiced) >= min_len:
@@ -262,7 +266,7 @@ def classify_segment_gender(media_path: str, start: float, end: float, ffmpeg: s
     flipping voices.
     """
     duration = float(end or 0) - float(start or 0)
-    if not media_path or not ffmpeg or duration < 0.4:
+    if not media_path or not ffmpeg or duration < 0.28:
         return None
     if not gender_classifier.is_available() or not gender_classifier.is_downloaded():
         return None  # a 62 MB download is never started silently inside a dub
