@@ -220,6 +220,10 @@ function App() {
     genderModel,
     downloadGender,
     deleteGender,
+    genderXlsr53Model,
+    downloadGenderXlsr53,
+    deleteGenderXlsr53,
+    selectGenderModel,
     activeTranslateEngine,
     activeSeparateEngine,
     cudaPack,
@@ -297,6 +301,7 @@ function App() {
   const [nllbConfirm, setNllbConfirm] = useState(false);
   const [voxcpmConfirm, setVoxcpmConfirm] = useState(false);
   const [genderConfirm, setGenderConfirm] = useState(false);
+  const [genderXlsr53Confirm, setGenderXlsr53Confirm] = useState(false);
   const [sttProvider, setSttProvider] = useState<'faster-whisper' | 'sensevoice'>(() => {
     const saved = localStorage.getItem('dubvibe-stt-provider');
     return saved === 'sensevoice' ? 'sensevoice' : 'faster-whisper';
@@ -5186,87 +5191,233 @@ function App() {
                     </div>
                   )}
 
-                  {genderModel && (
-                    <div className={`rounded-xl border p-4 ${genderModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
-                      <div className="flex items-start gap-3">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                            <p className="text-sm font-medium text-slate-200">{genderModel.name}</p>
-                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${genderModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
-                                : !genderModel.installed && genderModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
-                                  : genderModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
-                                    : genderModel.installed ? 'bg-emerald-500/20 text-emerald-200'
-                                      : 'bg-slate-700/60 text-slate-300'
-                              }`}>
-                              {genderModel.status === 'downloading' ? `Downloading ${clampProgress(genderModel.progress)}%`
-                                : genderModel.installed ? '✓ Installed'
-                                  : genderModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(genderModel.progress)}%`
-                                    : genderModel.status === 'error' ? 'Error' : 'Not installed'}
-                            </span>
-                          </div>
-                          <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                            {genderModel.installed
-                              ? `${genderModel.size_mb?.toFixed(0)} MB · hears male/female in Detect Speakers, so Mixed voice and Character voices pick correctly every time.`
-                              : `~${genderModel.total_mb} MB download · classifies male/female per speaker in Detect Speakers, so Mixed voice dubs each speaker in the correct voice (pitch fallback untouched). MIT license.`}
+                  {(genderModel || genderXlsr53Model) && (
+                    <div className="space-y-2.5 rounded-xl border border-amber-500/25 bg-slate-950/50 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-xs font-semibold text-amber-200">Voice Gender Classifier (Male / Female Dual Voice)</p>
+                          <p className="text-[11px] text-slate-400">
+                            Choose between fast ECAPA-TDNN (default) or High-Accuracy Wav2Vec2-XLSR-53. Automatically falls back to ECAPA-TDNN / pitch F0 if XLSR-53 is not downloaded yet.
                           </p>
                         </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          {(genderModel.status === 'error' || (genderModel.status === 'not_installed' && genderModel.downloaded_mb >= 1)) && (
-                            <button
-                              onClick={() => { setGenderConfirm(false); void runModelAction('dl-gender', downloadGender); }}
-                              disabled={modelBusy !== null}
-                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                            >
-                              {genderModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
-                            </button>
-                          )}
-                          {genderModel.status === 'not_installed' && genderModel.downloaded_mb < 1 && !genderConfirm && (
-                            <button
-                              onClick={() => setGenderConfirm(true)}
-                              disabled={modelBusy !== null}
-                              className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
-                            >
-                              Download
-                            </button>
-                          )}
-                          {genderModel.status === 'not_installed' && genderModel.downloaded_mb < 1 && genderConfirm && (
-                            <>
-                              <button
-                                onClick={() => { setGenderConfirm(false); void runModelAction('dl-gender', downloadGender); }}
-                                disabled={modelBusy !== null}
-                                className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/30 transition disabled:opacity-40"
-                              >
-                                Confirm download (~{genderModel.total_mb} MB)
-                              </button>
-                              <button
-                                onClick={() => setGenderConfirm(false)}
-                                className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5 transition"
-                              >
-                                Cancel
-                              </button>
-                            </>
-                          )}
-                          {(genderModel.installed || genderModel.downloaded_mb >= 1) && genderModel.status !== 'downloading' && (
-                            <button
-                              onClick={() => void runModelAction('del-gender', deleteGender)}
-                              disabled={modelBusy !== null}
-                              className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
-                            >
-                              Delete
-                            </button>
-                          )}
-                        </div>
+                        <select
+                          aria-label="Active voice gender classifier"
+                          value={genderXlsr53Model?.selected ? 'wav2vec2-xlsr-53' : 'ecapa'}
+                          disabled={modelBusy !== null}
+                          onChange={(e) => {
+                            const next = e.target.value as 'ecapa' | 'wav2vec2-xlsr-53';
+                            void runModelAction('sel-gender', () => selectGenderModel(next));
+                          }}
+                          className="rounded-lg border border-amber-500/30 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-100 focus:border-amber-400 focus:outline-none disabled:opacity-50"
+                        >
+                          <option value="ecapa">ECAPA-TDNN (59 MB · Fast)</option>
+                          <option value="wav2vec2-xlsr-53">
+                            Wav2Vec2-XLSR-53 (1.2 GB · High Accuracy){genderXlsr53Model?.installed ? '' : ' — Not downloaded'}
+                          </option>
+                        </select>
                       </div>
-                      {(genderModel.status === 'downloading' || (!genderModel.installed && genderModel.downloaded_mb >= 1)) && (
-                        <div className="mt-3">
-                          <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                            <div className={`h-full rounded-full transition-all ${genderModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(genderModel.progress)}%` }} />
+
+                      {genderModel && (
+                        <div className={`rounded-xl border p-3.5 transition ${genderModel.selected ? 'border-amber-400/50 bg-amber-500/[0.07]' : genderModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                          <div className="flex items-start gap-3">
+                            <input
+                              type="radio"
+                              name="gender-classifier-choice"
+                              checked={Boolean(genderModel.selected)}
+                              disabled={modelBusy !== null}
+                              onChange={() => void runModelAction('sel-gender', () => selectGenderModel('ecapa'))}
+                              className="mt-1 h-4 w-4 cursor-pointer accent-amber-400"
+                              aria-label="Select ECAPA-TDNN voice gender classifier"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <p className="text-sm font-medium text-slate-200">{genderModel.name}</p>
+                                {genderModel.selected && (
+                                  <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                                    Active
+                                  </span>
+                                )}
+                                <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${genderModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                                    : !genderModel.installed && genderModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                      : genderModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                        : genderModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                          : 'bg-slate-700/60 text-slate-300'
+                                  }`}>
+                                  {genderModel.status === 'downloading' ? `Downloading ${clampProgress(genderModel.progress)}%`
+                                    : genderModel.installed ? '✓ Installed'
+                                      : genderModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(genderModel.progress)}%`
+                                        : genderModel.status === 'error' ? 'Error' : 'Not installed'}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                                {genderModel.installed
+                                  ? `${genderModel.size_mb?.toFixed(0)} MB · JaesungHuh/voice-gender-classifier · fast default classifier for Male/Female voices.`
+                                  : `~${genderModel.total_mb} MB download · fast default ECAPA-TDNN classifier (JaesungHuh/voice-gender-classifier, MIT).`}
+                              </p>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2">
+                              {(genderModel.status === 'error' || (genderModel.status === 'not_installed' && genderModel.downloaded_mb >= 1)) && (
+                                <button
+                                  onClick={() => { setGenderConfirm(false); void runModelAction('dl-gender', downloadGender); }}
+                                  disabled={modelBusy !== null}
+                                  className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                                >
+                                  {genderModel.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
+                                </button>
+                              )}
+                              {genderModel.status === 'not_installed' && genderModel.downloaded_mb < 1 && !genderConfirm && (
+                                <button
+                                  onClick={() => setGenderConfirm(true)}
+                                  disabled={modelBusy !== null}
+                                  className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                                >
+                                  Download
+                                </button>
+                              )}
+                              {genderModel.status === 'not_installed' && genderModel.downloaded_mb < 1 && genderConfirm && (
+                                <>
+                                  <button
+                                    onClick={() => { setGenderConfirm(false); void runModelAction('dl-gender', downloadGender); }}
+                                    disabled={modelBusy !== null}
+                                    className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/30 transition disabled:opacity-40"
+                                  >
+                                    Confirm download (~{genderModel.total_mb} MB)
+                                  </button>
+                                  <button
+                                    onClick={() => setGenderConfirm(false)}
+                                    className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5 transition"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              )}
+                              {(genderModel.installed || genderModel.downloaded_mb >= 1) && genderModel.status !== 'downloading' && (
+                                <button
+                                  onClick={() => void runModelAction('del-gender', deleteGender)}
+                                  disabled={modelBusy !== null}
+                                  className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                                >
+                                  Delete
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          <p className="mt-1 text-[10px] text-slate-500">{genderModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(genderModel.total_mb)} MB{genderModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                          {(genderModel.status === 'downloading' || (!genderModel.installed && genderModel.downloaded_mb >= 1)) && (
+                            <div className="mt-3">
+                              <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                                <div className={`h-full rounded-full transition-all ${genderModel.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(genderModel.progress)}%` }} />
+                              </div>
+                              <p className="mt-1 text-[10px] text-slate-500">{genderModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(genderModel.total_mb)} MB{genderModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                            </div>
+                          )}
+                          {genderModel.status === 'error' && genderModel.error && (
+                            <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{genderModel.error}</p>
+                          )}
                         </div>
                       )}
-                      {genderModel.status === 'error' && genderModel.error && (
-                        <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{genderModel.error}</p>
+
+                      {genderXlsr53Model && (
+                        <div className={`rounded-xl border p-3.5 transition ${genderXlsr53Model.selected ? 'border-amber-400/50 bg-amber-500/[0.07]' : genderXlsr53Model.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                          <div className="flex items-start gap-3">
+                            <input
+                              type="radio"
+                              name="gender-classifier-choice"
+                              checked={Boolean(genderXlsr53Model.selected)}
+                              disabled={modelBusy !== null}
+                              onChange={() => void runModelAction('sel-gender', () => selectGenderModel('wav2vec2-xlsr-53'))}
+                              className="mt-1 h-4 w-4 cursor-pointer accent-amber-400"
+                              aria-label="Select Wav2Vec2-XLSR-53 voice gender classifier"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <p className="text-sm font-medium text-slate-200">{genderXlsr53Model.name}</p>
+                                {genderXlsr53Model.selected && (
+                                  <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                                    {genderXlsr53Model.installed ? 'Active' : 'Selected (fallback active)'}
+                                  </span>
+                                )}
+                                <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${genderXlsr53Model.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                                    : !genderXlsr53Model.installed && genderXlsr53Model.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                      : genderXlsr53Model.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                        : genderXlsr53Model.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                          : 'bg-slate-700/60 text-slate-300'
+                                  }`}>
+                                  {genderXlsr53Model.status === 'downloading' ? `Downloading ${clampProgress(genderXlsr53Model.progress)}%`
+                                    : genderXlsr53Model.installed ? '✓ Installed'
+                                      : genderXlsr53Model.downloaded_mb >= 1 ? `Paused · ${clampProgress(genderXlsr53Model.progress)}%`
+                                        : genderXlsr53Model.status === 'error' ? 'Error' : 'Not installed'}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                                {genderXlsr53Model.installed
+                                  ? `${genderXlsr53Model.size_mb?.toFixed(0)} MB · alefiury/wav2vec2-large-xlsr-53-gender-recognition-librispeech · high-accuracy multilingual XLSR-53 classifier (CUDA/CPU).`
+                                  : `~1.2 GB download · alefiury/wav2vec2-large-xlsr-53-gender-recognition-librispeech · higher accuracy on difficult/expressive voices; falls back to ECAPA-TDNN until downloaded.`}
+                              </p>
+                              {genderXlsr53Model.runtime_problem && (
+                                <p className="mt-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+                                  {genderXlsr53Model.runtime_problem}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2">
+                              {(genderXlsr53Model.status === 'error' || (genderXlsr53Model.status === 'not_installed' && genderXlsr53Model.downloaded_mb >= 1)) && (
+                                <button
+                                  onClick={() => { setGenderXlsr53Confirm(false); void runModelAction('dl-gender-xlsr53', downloadGenderXlsr53); }}
+                                  disabled={modelBusy !== null}
+                                  className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                                >
+                                  {genderXlsr53Model.downloaded_mb >= 1 ? 'Resume' : 'Retry'}
+                                </button>
+                              )}
+                              {genderXlsr53Model.status === 'not_installed' && genderXlsr53Model.downloaded_mb < 1 && !genderXlsr53Confirm && (
+                                <button
+                                  onClick={() => setGenderXlsr53Confirm(true)}
+                                  disabled={modelBusy !== null}
+                                  className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition disabled:opacity-40"
+                                >
+                                  Download
+                                </button>
+                              )}
+                              {genderXlsr53Model.status === 'not_installed' && genderXlsr53Model.downloaded_mb < 1 && genderXlsr53Confirm && (
+                                <>
+                                  <button
+                                    onClick={() => { setGenderXlsr53Confirm(false); void runModelAction('dl-gender-xlsr53', downloadGenderXlsr53); }}
+                                    disabled={modelBusy !== null}
+                                    className="shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/30 transition disabled:opacity-40"
+                                  >
+                                    Confirm (~1.2 GB)
+                                  </button>
+                                  <button
+                                    onClick={() => setGenderXlsr53Confirm(false)}
+                                    className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5 transition"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              )}
+                              {(genderXlsr53Model.installed || genderXlsr53Model.downloaded_mb >= 1) && genderXlsr53Model.status !== 'downloading' && (
+                                <button
+                                  onClick={() => void runModelAction('del-gender-xlsr53', deleteGenderXlsr53)}
+                                  disabled={modelBusy !== null}
+                                  className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                                >
+                                  Delete
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {(genderXlsr53Model.status === 'downloading' || (!genderXlsr53Model.installed && genderXlsr53Model.downloaded_mb >= 1)) && (
+                            <div className="mt-3">
+                              <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                                <div className={`h-full rounded-full transition-all ${genderXlsr53Model.status === 'downloading' ? 'bg-gradient-to-r from-sky-500 to-violet-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(genderXlsr53Model.progress)}%` }} />
+                              </div>
+                              <p className="mt-1 text-[10px] text-slate-500">{genderXlsr53Model.downloaded_mb.toFixed(0)} MB / ~{Math.round(genderXlsr53Model.total_mb)} MB{genderXlsr53Model.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                            </div>
+                          )}
+                          {genderXlsr53Model.status === 'error' && genderXlsr53Model.error && (
+                            <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{genderXlsr53Model.error}</p>
+                          )}
+                        </div>
                       )}
                     </div>
                   )}

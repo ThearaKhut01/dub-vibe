@@ -47,6 +47,7 @@ _LOADED: dict | None = None        # {'id': model_id, 'model': WhisperModel}
 _DEFAULT_SETTINGS = {
     'selected_whisper_model': os.environ.get('DUBVIBE_WHISPER_MODEL', 'base'),
     'stt_engine': os.environ.get('DUBVIBE_STT_ENGINE', 'faster-whisper'),  # faster-whisper | sensevoice
+    'gender_model': os.environ.get('DUBVIBE_GENDER_MODEL', 'ecapa'),  # ecapa | wav2vec2-xlsr-53
     'device': 'auto',     # auto | cpu | cuda
     'compute': 'auto',    # auto | int8 | float16 | float32
     # Text model used for translation (and the batch prompt). Editable in
@@ -79,6 +80,8 @@ def load_settings() -> dict:
                 settings['selected_whisper_model'] = 'base'
             if settings.get('stt_engine') not in ('faster-whisper', 'sensevoice'):
                 settings['stt_engine'] = 'faster-whisper'
+            if settings.get('gender_model') not in ('ecapa', 'wav2vec2-xlsr-53'):
+                settings['gender_model'] = 'ecapa'
             _SETTINGS_CACHE = settings
         return dict(_SETTINGS_CACHE)
 
@@ -87,7 +90,8 @@ def save_settings(update: dict) -> dict:
     global _SETTINGS_CACHE
     with _STATE_LOCK:
         settings = load_settings()
-        for key in ('selected_whisper_model', 'stt_engine', 'device', 'compute', 'gemini_translation_model'):
+        previous_gender = settings.get('gender_model', 'ecapa')
+        for key in ('selected_whisper_model', 'stt_engine', 'gender_model', 'device', 'compute', 'gemini_translation_model'):
             if key in update and update[key]:
                 settings[key] = update[key]
         if 'custom_api' in update:
@@ -103,6 +107,15 @@ def save_settings(update: dict) -> dict:
             settings['selected_whisper_model'] = 'base'
         if settings.get('stt_engine') not in ('faster-whisper', 'sensevoice'):
             settings['stt_engine'] = 'faster-whisper'
+        if settings.get('gender_model') not in ('ecapa', 'wav2vec2-xlsr-53'):
+            settings['gender_model'] = 'ecapa'
+        if settings['gender_model'] != previous_gender:
+            try:
+                from . import gender_classifier
+
+                gender_classifier.unload_all()
+            except Exception:
+                pass
         try:
             path = _settings_path()
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +132,10 @@ def selected_model_id() -> str:
 
 def selected_stt_engine() -> str:
     return load_settings().get('stt_engine', 'faster-whisper')
+
+
+def selected_gender_model() -> str:
+    return load_settings().get('gender_model', 'ecapa')
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +451,7 @@ def delete_qwen() -> None:
 # ---------------------------------------------------------------------------
 
 GENDER_JOB_ID = 'ecapa-gender'
+GENDER_XLSR53_JOB_ID = 'wav2vec2-xlsr-53'
 
 
 def gender_status() -> dict:
@@ -451,18 +469,24 @@ def gender_status() -> dict:
         status = 'not_installed'
     weights = gender_classifier.weights_path()
     size_mb = round(weights.stat().st_size / (1024 * 1024), 1) if installed else None
-    progress, downloaded_mb, err_msg = _partial_state(weights.parent, installed, 60, job)
+    progress, downloaded_mb, err_msg = _partial_state(weights.parent, installed, 59, job)
+    if not installed and job is None:
+        # Don't count sibling wav2vec2-xlsr-53 folder bytes as partial ECAPA download.
+        part = weights.with_suffix(weights.suffix + '.part')
+        disk_mb = round(part.stat().st_size / (1024 * 1024), 1) if part.is_file() else 0.0
+        downloaded_mb = min(59.0, disk_mb)
+        progress = int(downloaded_mb * 100 / 59) if downloaded_mb >= 1.0 else 0
     return {
         'id': GENDER_JOB_ID,
-        'name': 'Voice Gender Classifier (speaker detection)',
+        'name': 'ECAPA-TDNN Voice Gender (59 MB · Fast)',
         'repo': gender_classifier.REPO_ID,
         'installed': installed,
-        'loaded': False,
-        'selected': False,
+        'loaded': gender_classifier.is_ecapa_loaded(),
+        'selected': selected_gender_model() == gender_classifier.ECAPA_MODEL_ID,
         'status': status,
         'progress': progress,
         'downloaded_mb': downloaded_mb,
-        'total_mb': 60,
+        'total_mb': 59,
         'size_mb': size_mb,
         'path': str(weights) if installed else None,
         'error': err_msg,
@@ -479,13 +503,13 @@ def start_download_gender() -> dict:
             return job
         if gender_classifier.is_downloaded():
             return {'status': 'installed', 'progress': 100}
-        job = _init_resumable_job(gender_dir, 60)
+        job = _init_resumable_job(gender_dir, 59)
         _DOWNLOADS[GENDER_JOB_ID] = job
 
     def worker() -> None:
         try:
             def job_progress(percent: int) -> None:
-                job.update(progress=percent, downloaded=60.0 * percent / 100)
+                job.update(progress=percent, downloaded=59.0 * percent / 100)
 
             hf_progress.download_file(
                 gender_classifier.REPO_ID,
@@ -498,7 +522,7 @@ def start_download_gender() -> dict:
                 raise RuntimeError('Voice Gender Classifier weights were not saved.')
             job.update(status='installed', progress=100)
         except Exception as error:  # noqa: BLE001
-            _fail_job(job, gender_dir, 60, error)
+            _fail_job(job, gender_dir, 59, error)
 
     threading.Thread(target=worker, name='download-ecapa-gender', daemon=True).start()
     return job
@@ -511,8 +535,103 @@ def delete_gender() -> None:
         job = _DOWNLOADS.get(GENDER_JOB_ID)
         if job and job.get('status') == 'downloading':
             raise ValueError('Cannot delete a model while it is downloading.')
+        gender_classifier.unload_ecapa()
         _DOWNLOADS.pop(GENDER_JOB_ID, None)
-    shutil.rmtree(gender_classifier.weights_path().parent, ignore_errors=True)
+    weights = gender_classifier.weights_path()
+    weights.unlink(missing_ok=True)
+    weights.with_suffix(weights.suffix + '.part').unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Wav2Vec2-XLSR-53 Voice Gender Classifier (~1.2 GB · High Accuracy, optional)
+# Repo: alefiury/wav2vec2-large-xlsr-53-gender-recognition-librispeech
+# ---------------------------------------------------------------------------
+
+def gender_xlsr53_status() -> dict:
+    from . import gender_classifier
+
+    job = _DOWNLOADS.get(GENDER_XLSR53_JOB_ID)
+    installed = gender_classifier.xlsr53_is_downloaded()
+    if job and job.get('status') == 'downloading':
+        status = 'downloading'
+    elif job and job.get('status') == 'error':
+        status = 'error'
+    elif installed:
+        status = 'installed'
+    else:
+        status = 'not_installed'
+    target_dir = gender_classifier.xlsr53_dir()
+    size_mb = gender_classifier.xlsr53_size_mb()
+    progress, downloaded_mb, err_msg = _partial_state(
+        target_dir, installed, gender_classifier.XLSR53_SIZE_MB, job,
+    )
+    runtime_problem = (
+        None
+        if gender_classifier.xlsr53_is_available()
+        else 'Requires torch and transformers packages (pip install transformers).'
+    )
+    return {
+        'id': GENDER_XLSR53_JOB_ID,
+        'name': 'Wav2Vec2-XLSR-53 Voice Gender (~1.2 GB · High Accuracy)',
+        'repo': gender_classifier.XLSR53_REPO_ID,
+        'installed': installed,
+        'loaded': gender_classifier.is_xlsr53_loaded(),
+        'selected': selected_gender_model() == gender_classifier.XLSR53_MODEL_ID,
+        'status': status,
+        'progress': progress,
+        'downloaded_mb': downloaded_mb,
+        'total_mb': gender_classifier.XLSR53_SIZE_MB,
+        'size_mb': size_mb,
+        'path': str(target_dir) if installed else None,
+        'error': err_msg,
+        'runtime_problem': runtime_problem,
+    }
+
+
+def start_download_gender_xlsr53() -> dict:
+    from . import gender_classifier
+
+    target_dir = gender_classifier.xlsr53_dir()
+    with _STATE_LOCK:
+        job = _DOWNLOADS.get(GENDER_XLSR53_JOB_ID)
+        if job and job.get('status') == 'downloading':
+            return job
+        if gender_classifier.xlsr53_is_downloaded():
+            return {'status': 'installed', 'progress': 100}
+        job = _init_resumable_job(target_dir, gender_classifier.XLSR53_SIZE_MB)
+        _DOWNLOADS[GENDER_XLSR53_JOB_ID] = job
+
+    def worker() -> None:
+        try:
+            def job_progress(percent: int) -> None:
+                job.update(
+                    progress=percent,
+                    downloaded=gender_classifier.XLSR53_SIZE_MB * percent / 100,
+                )
+
+            gender_classifier.download_xlsr53(progress_cb=job_progress)
+            if not gender_classifier.xlsr53_is_downloaded():
+                raise RuntimeError('Wav2Vec2-XLSR-53 model files were not saved completely.')
+            job.update(status='installed', progress=100)
+        except Exception as error:  # noqa: BLE001
+            _fail_job(job, target_dir, gender_classifier.XLSR53_SIZE_MB, error)
+
+    threading.Thread(target=worker, name='download-gender-xlsr53', daemon=True).start()
+    return job
+
+
+def delete_gender_xlsr53() -> None:
+    from . import gender_classifier
+
+    with _STATE_LOCK:
+        job = _DOWNLOADS.get(GENDER_XLSR53_JOB_ID)
+        if job and job.get('status') == 'downloading':
+            raise ValueError('Cannot delete a model while it is downloading.')
+        gender_classifier.unload_xlsr53()
+        _DOWNLOADS.pop(GENDER_XLSR53_JOB_ID, None)
+    shutil.rmtree(gender_classifier.xlsr53_dir(), ignore_errors=True)
+    if selected_gender_model() == gender_classifier.XLSR53_MODEL_ID:
+        save_settings({'gender_model': gender_classifier.ECAPA_MODEL_ID})
 
 
 

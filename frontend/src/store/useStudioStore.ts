@@ -59,6 +59,7 @@ interface StudioState {
   voxcpmModel: WhisperModelInfo | null;
   voxcpmOnnxModel: WhisperModelInfo | null;
   genderModel: WhisperModelInfo | null;
+  genderXlsr53Model: WhisperModelInfo | null;
   cudaPack: CudaPackInfo | null;
   /** True when the last Auto-Fix Overlaps run can still be undone (backup on disk). */
   canUndoOverlaps: boolean;
@@ -120,6 +121,9 @@ interface StudioState {
   deleteVoxcpmOnnx: () => Promise<void>;
   downloadGender: () => Promise<void>;
   deleteGender: () => Promise<void>;
+  downloadGenderXlsr53: () => Promise<void>;
+  deleteGenderXlsr53: () => Promise<void>;
+  selectGenderModel: (model: 'ecapa' | 'wav2vec2-xlsr-53') => Promise<void>;
   downloadCudaPack: () => Promise<void>;
   deleteCudaPack: () => Promise<void>;
   detectSpeakers: () => Promise<{ speakers: string[]; message: string }>;
@@ -478,6 +482,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   voxcpmModel: null,
   voxcpmOnnxModel: null,
   genderModel: null,
+  genderXlsr53Model: null,
   cudaPack: null,
   providerKeys: { gemini: { has_key: false }, openai: { has_key: false }, codecraft: { has_key: false }, custom: { has_key: false }, gemini_web: { has_key: false } },
   customApi: null,
@@ -527,7 +532,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   refreshModels: async () => {
     try {
-      const [models, sensevoice, hardware, storage, qwen, demucs, nllb, voxcpm, voxcpmOnnx, gender, cudaPack] = await Promise.all([
+      const [models, sensevoice, hardware, storage, qwen, demucs, nllb, voxcpm, voxcpmOnnx, gender, genderXlsr53, cudaPack] = await Promise.all([
         readJson<WhisperModelInfo[]>('/api/models/faster-whisper'),
         readJson<WhisperModelInfo>('/api/models/sensevoice').catch(() => null),
         readJson<HardwareInfo>('/api/system/hardware'),
@@ -538,9 +543,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         readJson<WhisperModelInfo>('/api/models/voxcpm').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/voxcpm-onnx').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/gender').catch(() => null),
+        readJson<WhisperModelInfo>('/api/models/gender-xlsr53').catch(() => null),
         readJson<CudaPackInfo>('/api/models/cuda-pack').catch(() => null),
       ]);
-      set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, nllbModel: nllb, cudaPack });
+      set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, genderXlsr53Model: genderXlsr53, nllbModel: nllb, cudaPack });
     } catch {
       // Backend offline; keep the last known state.
     }
@@ -759,6 +765,34 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete the gender classifier (HTTP ${response.status})`);
+    }
+    await get().refreshModels();
+  },
+  downloadGenderXlsr53: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/gender-xlsr53/download`, { method: 'POST' });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to start the Wav2Vec2-XLSR-53 download (HTTP ${response.status})`);
+    }
+    void get().refreshModels();
+  },
+  deleteGenderXlsr53: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/gender-xlsr53`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to delete Wav2Vec2-XLSR-53 (HTTP ${response.status})`);
+    }
+    await get().refreshModels();
+  },
+  selectGenderModel: async (model) => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gender_model: model }),
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to switch gender classifier (HTTP ${response.status})`);
     }
     await get().refreshModels();
   },

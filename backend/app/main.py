@@ -547,7 +547,7 @@ async def unload_whisper_model(model_id: str) -> dict[str, str]:
 async def save_model_settings(payload: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         key: payload[key]
-        for key in ('selected_whisper_model', 'stt_engine', 'device', 'compute', 'gemini_translation_model')
+        for key in ('selected_whisper_model', 'stt_engine', 'gender_model', 'device', 'compute', 'gemini_translation_model')
         if key in payload
     }
     settings = model_manager.save_settings(allowed)
@@ -656,6 +656,29 @@ async def delete_gender_model() -> dict[str, str]:
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': model_manager.GENDER_JOB_ID}
+
+
+@app.get('/api/models/gender-xlsr53')
+async def gender_xlsr53_model_status() -> dict[str, Any]:
+    return model_manager.gender_xlsr53_status()
+
+
+@app.post('/api/models/gender-xlsr53/download')
+async def download_gender_xlsr53_model() -> dict[str, Any]:
+    try:
+        job = model_manager.start_download_gender_xlsr53()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'model': model_manager.GENDER_XLSR53_JOB_ID, 'job': job}
+
+
+@app.delete('/api/models/gender-xlsr53')
+async def delete_gender_xlsr53_model() -> dict[str, str]:
+    try:
+        model_manager.delete_gender_xlsr53()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'deleted': model_manager.GENDER_XLSR53_JOB_ID}
 
 
 @app.get('/api/models/cuda-pack')
@@ -3799,7 +3822,7 @@ def _detect_and_fill_genders_for_segments(
         return 0, 0
     from . import gender_classifier
 
-    if not (gender_classifier.is_available() and gender_classifier.is_downloaded()):
+    if not gender_classifier.any_ready():
         return 0, 0
     with speaker_diarization.open_audio_cache(listen_source, ffmpeg):
         for seg in segments_list:

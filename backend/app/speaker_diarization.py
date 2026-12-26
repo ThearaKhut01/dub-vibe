@@ -77,9 +77,9 @@ def assign_speakers(media_path: str, segments: list[dict[str, Any]], ffmpeg: str
     wav_path = get_storage_dir('data') / 'diarize-temp.wav'
     _extract_audio(media_path, wav_path, ffmpeg)
 
-    # The ECAPA gender model rides the same pass: one download (~62 MB), then
-    # offline. When it is unavailable the pitch fallback decides instead.
-    gender_ready = gender_classifier.ensure_downloaded()
+    # The active neural gender classifier rides the same pass: if XLSR-53 is
+    # installed and selected, use it directly; otherwise ensure ECAPA (~59 MB) is ready.
+    gender_ready = gender_classifier.any_ready() or gender_classifier.ensure_downloaded()
 
     try:
         import soundfile as sf
@@ -233,7 +233,7 @@ def open_audio_cache(media_path: str, ffmpeg: str | None):
     previous = getattr(_AUDIO_CACHE, 'entry', None)
     loaded = False
     if (media_path and ffmpeg and Path(media_path).is_file()
-            and gender_classifier.is_available() and gender_classifier.is_downloaded()):
+            and gender_classifier.any_ready()):
         wav_path = get_storage_dir('data') / f'gender-batch-{uuid.uuid4().hex[:8]}.wav'
         try:
             _extract_audio(str(media_path), wav_path, str(ffmpeg))
@@ -268,8 +268,8 @@ def classify_segment_gender(media_path: str, start: float, end: float, ffmpeg: s
     duration = float(end or 0) - float(start or 0)
     if not media_path or not ffmpeg or duration < 0.28:
         return None
-    if not gender_classifier.is_available() or not gender_classifier.is_downloaded():
-        return None  # a 62 MB download is never started silently inside a dub
+    if not gender_classifier.any_ready():
+        return None  # never start a model download silently inside a dub
 
     cached = getattr(_AUDIO_CACHE, 'entry', None)
     if cached is not None and cached[0] == str(media_path):
@@ -342,7 +342,7 @@ def _classify_gender(pitches: list[Any], voices: list[Any] | None = None) -> dic
             'gender': classifier['gender'],
             'median_f0_hz': round(median_f0, 1) if median_f0 is not None else None,
             'gender_confidence': classifier['confidence'],
-            'gender_source': 'ecapa',
+            'gender_source': classifier.get('model') or 'ecapa',
         }
     if gender is None:
         return {'gender': None, 'median_f0_hz': None}
