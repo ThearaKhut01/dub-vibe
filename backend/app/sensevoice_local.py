@@ -181,15 +181,39 @@ def get_recognizer(language: str | None = None) -> Any:
 
         target = sensevoice_dir()
         threads = max(1, min(4, (os.cpu_count() or 4) // 2 or 2))
-        recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-            model=str(target / 'model.int8.onnx'),
-            tokens=str(target / 'tokens.txt'),
-            num_threads=threads,
-            sample_rate=16000,
-            provider='cpu',
-            language=lang,
-            use_itn=True,
-        )
+        provider = 'cpu'
+        try:
+            from . import model_manager
+
+            resolved_dev, _ = model_manager.resolve_device_compute()
+            if resolved_dev == 'cuda':
+                provider = 'cuda'
+        except Exception:
+            provider = 'cpu'
+
+        try:
+            recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(target / 'model.int8.onnx'),
+                tokens=str(target / 'tokens.txt'),
+                num_threads=threads,
+                sample_rate=16000,
+                provider=provider,
+                language=lang,
+                use_itn=True,
+            )
+        except Exception:
+            if provider != 'cpu':
+                recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                    model=str(target / 'model.int8.onnx'),
+                    tokens=str(target / 'tokens.txt'),
+                    num_threads=threads,
+                    sample_rate=16000,
+                    provider='cpu',
+                    language=lang,
+                    use_itn=True,
+                )
+            else:
+                raise
         _LOADED_RECOGNIZER = recognizer
         _LOADED_LANG = lang
         return recognizer

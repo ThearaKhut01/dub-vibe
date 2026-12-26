@@ -284,7 +284,21 @@ class Wav2Vec2GenderClassifier:
             extractor = AutoFeatureExtractor.from_pretrained(local_path, local_files_only=True)
             model = AutoModelForAudioClassification.from_pretrained(local_path, local_files_only=True)
             device = _resolve_torch_device()
-            model.to(device)
+            try:
+                model.to(device)
+            except Exception as cuda_err:
+                if device.type == 'cuda':
+                    logger.warning(
+                        'Wav2Vec2-XLSR-53 could not load onto CUDA (%s); falling back to CPU.',
+                        cuda_err,
+                    )
+                    import torch
+
+                    _free_cuda_cache()
+                    device = torch.device('cpu')
+                    model.to(device)
+                else:
+                    raise
             model.eval()
 
             # Read id2label dynamically (upstream config: {0: "female", 1: "male"}).
@@ -340,7 +354,7 @@ class Wav2Vec2GenderClassifier:
         if not arrays:
             return None
 
-        inputs = self._extractor(
+        raw_inputs = self._extractor(
             arrays,
             sampling_rate=sample_rate,
             max_length=max_samples,
@@ -348,11 +362,28 @@ class Wav2Vec2GenderClassifier:
             padding=True,
             return_tensors='pt',
         )
-        inputs = {k: v.to(self._device) for k, v in inputs.items()}
-        with torch.no_grad():
-            logits = self._model(**inputs).logits
-            probs = torch.softmax(logits, dim=-1)
-            female_probs = probs[:, self._female_idx].detach().cpu().numpy()
+        try:
+            inputs = {k: v.to(self._device) for k, v in raw_inputs.items()}
+            with torch.no_grad():
+                logits = self._model(**inputs).logits
+                probs = torch.softmax(logits, dim=-1)
+                female_probs = probs[:, self._female_idx].detach().cpu().numpy()
+        except RuntimeError as cuda_err:
+            if self._device is not None and self._device.type == 'cuda':
+                logger.warning(
+                    'Wav2Vec2-XLSR-53 CUDA inference failed (%s); retrying on CPU.',
+                    cuda_err,
+                )
+                self._device = torch.device('cpu')
+                self._model.to(self._device)
+                _free_cuda_cache()
+                inputs = {k: v.to(self._device) for k, v in raw_inputs.items()}
+                with torch.no_grad():
+                    logits = self._model(**inputs).logits
+                    probs = torch.softmax(logits, dim=-1)
+                    female_probs = probs[:, self._female_idx].detach().cpu().numpy()
+            else:
+                raise
 
         reliable = female_probs[np.abs(female_probs - 0.5) >= _MIN_WINDOW_MARGIN]
         if reliable.size == 0:
@@ -407,7 +438,6 @@ def _classify_with_ecapa(windows: list[Any], sample_rate: int = 16000) -> dict[s
         unload_xlsr53()
         model = _get_model()
         device = _resolve_torch_device()
-        model.to(device)
         shortest = min(len(window) for window in prepared)
         target_len = max(shortest, int(0.5 * sample_rate))
         tensors = []
@@ -416,9 +446,21 @@ def _classify_with_ecapa(windows: list[Any], sample_rate: int = 16000) -> dict[s
             if len(w) < target_len:
                 w = np.pad(w, (0, target_len - len(w)), mode='constant')
             tensors.append(torch.from_numpy(w))
-        batch = torch.stack(tensors).to(device)
-        with torch.no_grad():
-            probabilities = torch.softmax(model(batch), dim=1)[:, 1]
+        cpu_batch = torch.stack(tensors)
+        try:
+            model.to(device)
+            with torch.no_grad():
+                probabilities = torch.softmax(model(cpu_batch.to(device)), dim=1)[:, 1]
+        except RuntimeError as cuda_err:
+            if device.type == 'cuda':
+                logger.warning('ECAPA CUDA inference failed (%s); retrying on CPU.', cuda_err)
+                device = torch.device('cpu')
+                model.to(device)
+                _free_cuda_cache()
+                with torch.no_grad():
+                    probabilities = torch.softmax(model(cpu_batch), dim=1)[:, 1]
+            else:
+                raise
         votes = probabilities.cpu().numpy()
         reliable = votes[np.abs(votes - 0.5) >= _MIN_WINDOW_MARGIN]
         if reliable.size == 0:
