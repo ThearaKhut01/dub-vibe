@@ -41,7 +41,7 @@ function Ensure-CpuReleaseVenv {
 
   if (-not $needsBuild) {
     # Quick sanity check that CPU torch (not CUDA) and pyinstaller are intact.
-    $probe = & $vpy -c "import torch, PyInstaller, tkinter, onnxruntime, tokenizers, sherpa_onnx; print('OK' if '+cu' not in torch.__version__ else 'CUDA')" 2>$null
+    $probe = & $vpy -c "import torch, PyInstaller, tkinter, onnxruntime, tokenizers, sherpa_onnx, transformers, safetensors; print('OK' if '+cu' not in torch.__version__ else 'CUDA')" 2>$null
     if ($LASTEXITCODE -eq 0 -and ($probe -as [string]).Trim() -eq "OK") {
       Write-Host "Reusing cached CPU-only release venv: $venvRoot"
       return $vpy
@@ -54,7 +54,7 @@ function Ensure-CpuReleaseVenv {
   if (-not $RebuildReleaseVenv -and (Test-Path $vpy)) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $probe = & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter, PyInstaller, voxcpm, resemblyzer, faster_whisper, demucs, llama_cpp, playwright, librosa, sklearn, narwhals, threadpoolctl, llvmlite, onnxruntime, tokenizers, sherpa_onnx; assert '+cu' not in torch.__version__; print('CPU_RELEASE_VENV_OK')" 2>$null
+    $probe = & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter, PyInstaller, voxcpm, resemblyzer, faster_whisper, demucs, llama_cpp, playwright, librosa, sklearn, narwhals, threadpoolctl, llvmlite, onnxruntime, tokenizers, sherpa_onnx, transformers, safetensors; assert '+cu' not in torch.__version__; print('CPU_RELEASE_VENV_OK')" 2>$null
     $probeExit = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     if ($probeExit -eq 0 -and ($probe -as [string]).Trim() -eq "CPU_RELEASE_VENV_OK") {
@@ -124,7 +124,7 @@ function Ensure-CpuReleaseVenv {
       & $vpy -m pip uninstall -y typing | Out-Host
     }
 
-    & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter, PyInstaller, librosa, sklearn, narwhals, threadpoolctl, llvmlite, onnxruntime, tokenizers, sherpa_onnx; assert '+cu' not in torch.__version__, torch.__version__; print('CPU_RELEASE_VENV_OK', torch.__version__, torchaudio.__version__)" | Out-Host
+    & $vpy -c "import torch, torchaudio, keyring, fastapi, tkinter, PyInstaller, librosa, sklearn, narwhals, threadpoolctl, llvmlite, onnxruntime, tokenizers, sherpa_onnx, transformers, safetensors; assert '+cu' not in torch.__version__, torch.__version__; print('CPU_RELEASE_VENV_OK', torch.__version__, torchaudio.__version__)" | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "CPU release venv verification failed." }
   } finally {
     $ErrorActionPreference = $prevEap
@@ -201,6 +201,9 @@ $arguments = @(
   "--hidden-import", "backend.app.edge_egress",
   "--hidden-import", "backend.app.edge_dual_dub",
   "--hidden-import", "backend.app.sensevoice_local",
+  "--hidden-import", "backend.app.gender_classifier",
+  "--hidden-import", "backend.app.ecapa_gender",
+  "--hidden-import", "backend.app.export_design",
   "--hidden-import", "backend.app.storage_cleaner",
   "--hidden-import", "tkinter",
   "--hidden-import", "tkinter.filedialog",
@@ -226,6 +229,7 @@ $arguments = @(
   # Khmer MMS-VITS and NLLB are loaded lazily through transformers; the
   # tokenizers need sentencepiece, and the .bin checkpoints are read with soundfile/yaml.
   "--collect-all", "transformers",
+  "--collect-all", "safetensors",
   "--collect-all", "sentencepiece",
   "--collect-all", "soundfile",
   "--collect-all", "yaml",
