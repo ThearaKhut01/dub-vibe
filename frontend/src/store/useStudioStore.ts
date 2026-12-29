@@ -42,6 +42,7 @@ interface StudioState {
   chunkSeconds: number | null;
   dubbedVideoReady: boolean;
   mediaVersion: number;
+  exportVersion: number;
   exportedParts: Array<{ index: number; name: string }>;
   defaultExportFolder: string | null;
   exportFolder: string | null;
@@ -129,7 +130,12 @@ interface StudioState {
   detectSpeakers: () => Promise<{ speakers: string[]; message: string }>;
   cutRange: (start: number, end: number, mode: 'remove' | 'keep') => Promise<{ message: string }>;
   patchSegmentLocal: (segmentId: string, patch: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female' }) => void;
-  updateSegment: (projectId: string, segmentId: string, patch: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female' }) => Promise<void>;
+  updateSegment: (
+    projectId: string,
+    segmentId: string,
+    patch: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female' },
+    rollbackPrevious?: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female' },
+  ) => Promise<void>;
   splitSegment: (projectId: string, segmentId: string, at: number) => Promise<void>;
   mergeSegmentWithNext: (projectId: string, segmentId: string) => Promise<void>;
   /**
@@ -292,7 +298,29 @@ const toProjectSummary = (raw: BackendProject): ProjectSummary => ({
   mediaSize: raw.media_size ?? null,
 });
 
-const genderOf = (value: unknown): 'Male' | 'Female' => (value === 'Female' ? 'Female' : 'Male');
+const genderOf = (value: unknown): 'Male' | 'Female' | undefined => (
+  value === 'Female' ? 'Female' : value === 'Male' ? 'Male' : undefined
+);
+
+const mapDubAudioSegments = (rows: Array<Record<string, any>> | undefined | null): TimelineSegment[] => (
+  Array.isArray(rows)
+    ? rows.map((segment, index) => ({
+      id: String(segment.id ?? `dub-${index + 1}`),
+      speaker: String(segment.voice ?? 'Dubbed Voice'),
+      start: Number(segment.start ?? 0),
+      end: Number(segment.end ?? 0),
+      text: String(segment.text ?? ''),
+      translation: String(segment.text ?? ''),
+      voice: String(segment.voice ?? 'Dubbed Voice'),
+      color: '#34d399',
+      path: String(segment.path ?? ''),
+      gender: genderOf(segment.gender),
+    }))
+    : []
+);
+
+let switchProjectSeq = 0;
+const activeWorkflowKeys = new Set<string>();
 
 const workspaceToPatch = (workspace: WorkspacePayload, state: StudioState) => ({
   project: toProjectSummary(workspace.project),
@@ -307,19 +335,9 @@ const workspaceToPatch = (workspace: WorkspacePayload, state: StudioState) => ({
     color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
     gender: genderOf(segment.gender),
   })),
-  dubAudioSegments: workspace.audio_segments.map((segment, index) => ({
-    id: String(segment.id ?? `dub-${index + 1}`),
-    speaker: String(segment.voice ?? 'Dubbed Voice'),
-    start: Number(segment.start ?? 0),
-    end: Number(segment.end ?? 0),
-    text: String(segment.text ?? ''),
-    translation: String(segment.text ?? ''),
-    voice: String(segment.voice ?? 'Dubbed Voice'),
-    color: '#34d399',
-    path: String(segment.path ?? ''),
-    gender: genderOf(segment.gender),
-  })),
-  workflowSteps: state.workflowSteps.map((step) => {
+  dubAudioSegments: mapDubAudioSegments(workspace.audio_segments),
+  workflowSteps: initialWorkflowSteps.map((baseStep) => {
+    const step = { ...baseStep };
     const completed = step.id === 'import' ? workspace.workflow.imported
       : step.id === 'chunk' ? Boolean(workspace.workflow.chunked)
         : step.id === 'transcribe' ? workspace.workflow.transcribed
@@ -330,6 +348,7 @@ const workspaceToPatch = (workspace: WorkspacePayload, state: StudioState) => ({
       ? { ...step, status: 'Completed' as const, detail: 'Restored from saved project', progress: 100 }
       : step;
   }),
+  exportVersion: state.exportVersion + 1,
   mediaLibrary: workspace.project.has_media ? [{
     id: workspace.project.id,
     name: workspace.project.media_name ?? 'Imported video',
@@ -429,14 +448,19 @@ const connectProgressSocket = () => {
         : {};
       useStudioStore.setState((state) => {
         if (!state.project.id || message.project_id !== state.project.id) return state;
+        const isTerminal = (status: WorkflowStep['status']) => status === 'Completed' || status === 'Skipped' || status === 'Failed';
+        const stepActive = stepId ? activeWorkflowKeys.has(`${message.project_id}:${stepId}`) : false;
         return {
           project: { ...state.project, progress: message.progress },
           ...(message.stage === 'Translating' && message.engine ? { activeTranslateEngine: message.engine } : {}),
           ...(message.stage === 'Separating audio' && message.engine ? { activeSeparateEngine: message.engine } : {}),
           workflowSteps: stepId
-            ? state.workflowSteps.map((step) => step.id === stepId
-              ? { ...step, status: 'Active', detail: message.message, progress: message.progress, ...dubCounts }
-              : step)
+            ? state.workflowSteps.map((step) => {
+              if (step.id !== stepId) return step;
+              // Never let a late WS frame arriving after HTTP completion revert a finished step to Active.
+              if (isTerminal(step.status) && !stepActive) return step;
+              return { ...step, status: 'Active', detail: message.message, progress: message.progress, ...dubCounts };
+            })
             : state.workflowSteps,
         };
       });
@@ -463,6 +487,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   chunkSeconds: null,
   dubbedVideoReady: false,
   mediaVersion: 0,
+  exportVersion: 0,
   exportedParts: [],
   defaultExportFolder: null,
   exportFolder: null,
@@ -522,11 +547,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
       const payload = await response.json();
       get().appendLog(payload.message ?? 'Audio separated.', 'success');
-      set((state) => ({ project: { ...state.project, status: 'Ready' }, separated: true, activeSeparateEngine: null }));
+      set((state) => (state.project.id === projectId
+        ? { project: { ...state.project, status: 'Ready' }, separated: true, activeSeparateEngine: null }
+        : state));
       return payload as { message?: string };
     } catch (error) {
       get().appendLog(error instanceof Error ? error.message : 'Audio separation failed', 'error');
-      set((state) => ({ project: { ...state.project, status: 'Ready' }, activeSeparateEngine: null }));
+      set((state) => (state.project.id === projectId
+        ? { project: { ...state.project, status: 'Ready' }, activeSeparateEngine: null }
+        : state));
       throw error;
     }
   },
@@ -861,13 +890,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         return next;
       }),
     })),
-  updateSegment: async (projectId, segmentId, patch) => {
+  updateSegment: async (projectId, segmentId, patch, rollbackPrevious) => {
     // Keep the previous values so a rejected save can be rolled back and the UI does not show
-    // text the server never stored.
+    // text the server never stored. Callers that already mutated via patchSegmentLocal can pass
+    // `rollbackPrevious` with the true pre-edit values.
     const before = get().transcript.find((segment) => segment.id === segmentId);
-    const previous = before
+    const previous = rollbackPrevious ?? (before
       ? { translation: before.translation, text: before.text, start: before.start, end: before.end, gender: before.gender }
-      : null;
+      : null);
     get().patchSegmentLocal(segmentId, patch);
     let response: Response;
     try {
@@ -877,17 +907,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         body: JSON.stringify(patch),
       });
     } catch (error) {
-      if (previous) get().patchSegmentLocal(segmentId, previous);
+      if (previous && get().project.id === projectId) get().patchSegmentLocal(segmentId, previous);
       throw error;
     }
     if (!response.ok) {
-      if (previous) get().patchSegmentLocal(segmentId, previous);
+      if (previous && get().project.id === projectId) get().patchSegmentLocal(segmentId, previous);
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to save the segment (HTTP ${response.status})`);
     }
     // Text edits invalidate that line's dub audio (the backend drops it too).
     if (patch.text !== undefined || patch.translation !== undefined) {
-      set((state) => ({ dubAudioSegments: state.dubAudioSegments.filter((audio) => audio.id !== segmentId) }));
+      set((state) => (state.project.id === projectId
+        ? { dubAudioSegments: state.dubAudioSegments.filter((audio) => audio.id !== segmentId) }
+        : state));
     }
   },
   generateSegmentAudio: async (projectId, segmentId, options) => {
@@ -906,13 +938,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       throw new Error(problem.detail ?? `Unable to generate audio (HTTP ${response.status})`);
     }
     const { audio } = await response.json();
+    const resolvedGender = genderOf(audio.gender) ?? 'Male';
     // An auto request detected the speaker gender: reflect it on the transcript
     // segment so the editor's buttons show (and reuse) the detection.
-    if (options.gender === 'auto') {
-      get().patchSegmentLocal(segmentId, { gender: genderOf(audio.gender) });
+    if (options.gender === 'auto' && get().project.id === projectId) {
+      get().patchSegmentLocal(segmentId, { gender: resolvedGender });
     }
     // Replace this line's audio only now that the backend has written the new clip.
-    set((state) => ({
+    set((state) => (state.project.id === projectId ? {
       // The clip is served by index, so its URL does not change: bump the version
       // to drop the audio element that still holds the previous recording.
       dubAudioVersion: state.dubAudioVersion + 1,
@@ -928,12 +961,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           voice: String(audio.voice ?? 'Dubbed Voice'),
           color: '#34d399',
           path: String(audio.path ?? ''),
-          gender: genderOf(audio.gender),
+          gender: resolvedGender,
           fit: audio.fit,
         },
       ].sort((a, b) => a.start - b.start),
-    }));
-    return { gender: genderOf(audio.gender) };
+    } : state));
+    return { gender: resolvedGender };
   },
   detectSegmentGenders: async (projectId) => {
     const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/segments/detect-genders`, {
@@ -1003,8 +1036,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to split the segment (HTTP ${response.status})`);
     }
-    const pieces = (await response.json()).segments as Array<{ id: string; start: number; end: number; text: string; translation: string }>;
-    set((state) => ({
+    const body = await response.json();
+    const pieces = body.segments as Array<{ id: string; start: number; end: number; text: string; translation: string }>;
+    set((state) => (state.project.id === projectId ? {
       transcript: state.transcript.flatMap((segment) => {
         if (segment.id !== segmentId) return [segment];
         return pieces.map((piece, index) => ({
@@ -1017,9 +1051,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           color: index === 0 ? segment.color : '#a78bfa',
         }));
       }),
-      // Structural edit: the dub mix must be rebuilt, so drop stale lines.
-      dubAudioSegments: [],
-    }));
+      dubAudioSegments: Array.isArray(body.audio_segments)
+        ? mapDubAudioSegments(body.audio_segments)
+        : state.dubAudioSegments.filter((audio) => audio.id !== segmentId),
+      dubAudioVersion: state.dubAudioVersion + 1,
+    } : state));
     get().appendLog('Segment split in two. Re-dub to regenerate the audio.', 'success');
   },
   mergeSegmentWithNext: async (projectId, segmentId) => {
@@ -1030,8 +1066,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to merge (HTTP ${response.status})`);
     }
-    const merged = (await response.json()).segment as { id: string; end: number; text: string; translation: string };
+    const body = await response.json();
+    const merged = body.segment as { id: string; end: number; text: string; translation: string };
     set((state) => {
+      if (state.project.id !== projectId) return state;
       const index = state.transcript.findIndex((segment) => segment.id === segmentId);
       if (index < 0 || index + 1 >= state.transcript.length) return { transcript: state.transcript };
       const first = state.transcript[index];
@@ -1044,7 +1082,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       };
       const transcript = [...state.transcript];
       transcript.splice(index, 2, mergedSegment);
-      return { transcript };
+      return {
+        transcript,
+        dubAudioSegments: Array.isArray(body.audio_segments)
+          ? mapDubAudioSegments(body.audio_segments)
+          : state.dubAudioSegments.filter((audio) => audio.id !== first.id && audio.id !== second.id),
+        dubAudioVersion: state.dubAudioVersion + 1,
+      };
     });
     get().appendLog('Segments merged. Re-dub to regenerate the audio.', 'success');
   },
@@ -1056,17 +1100,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to rejoin split sentences (HTTP ${response.status})`);
     }
-    const payload = await response.json() as { merged?: number; segments?: Array<Record<string, any>> };
+    const payload = await response.json() as { merged?: number; segments?: Array<Record<string, any>>; audio_segments?: Array<Record<string, any>> };
     const merged = Number(payload.merged ?? 0);
     if (!merged) {
       get().appendLog('No split sentences to rejoin.');
       return 0;
     }
-    // The backend's timeline is the one that counts: rebuild the transcript from it so
-    // the editor shows one block per sentence, and drop the dub track — a clip cut for
-    // a half-sentence cannot speak the whole one.
     const segments = Array.isArray(payload.segments) ? payload.segments : [];
-    set((state) => ({
+    set((state) => (state.project.id === projectId ? {
       transcript: segments.map((segment, index) => ({
         id: String(segment.id ?? `segment-${index + 1}`),
         speaker: String(segment.speaker ?? `Speaker ${index + 1}`),
@@ -1078,8 +1119,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
         gender: genderOf(segment.gender),
       })),
-      dubAudioSegments: [],
-    }));
+      dubAudioSegments: Array.isArray(payload.audio_segments)
+        ? mapDubAudioSegments(payload.audio_segments)
+        : [],
+      dubAudioVersion: state.dubAudioVersion + 1,
+    } : state));
     get().appendLog(
       `${merged} split sentence${merged === 1 ? '' : 's'} rejoined. Re-dub to regenerate the audio.`,
       'success',
@@ -1092,10 +1136,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to delete the segment (HTTP ${response.status})`);
     }
-    set((state) => ({
+    const body = await response.json().catch(() => ({}));
+    set((state) => (state.project.id === projectId ? {
       transcript: state.transcript.filter((segment) => segment.id !== segmentId),
-      dubAudioSegments: [],
-    }));
+      dubAudioSegments: Array.isArray(body.audio_segments)
+        ? mapDubAudioSegments(body.audio_segments)
+        : state.dubAudioSegments.filter((audio) => audio.id !== segmentId),
+      dubAudioVersion: state.dubAudioVersion + 1,
+    } : state));
     get().appendLog('Segment deleted.', 'success');
   },
   refreshVoiceConfig: async () => {
@@ -1212,25 +1260,28 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   hydrateStudio: async () => {
     connectProgressSocket();
-    let savedProjectId = localStorage.getItem('dubvibe-project-id');
-    try {
-      const saved = localStorage.getItem('dubvibe-project');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        savedProjectId = savedProjectId ?? parsed.project?.id ?? null;
-        // Merge saved steps with the current step list so newly added steps
-        // (e.g. "Chunk video") also appear for restored sessions.
-        const savedSteps: WorkflowStep[] | undefined = Array.isArray(parsed.workflowSteps) ? parsed.workflowSteps : undefined;
-        set({
-          project: parsed.project ?? get().project,
-          transcript: parsed.transcript ?? get().transcript,
-          workflowSteps: savedSteps?.length
-            ? initialWorkflowSteps.map((step) => savedSteps.find((savedStep) => savedStep.id === step.id) ?? step)
-            : get().workflowSteps,
-        });
+    let savedProjectId = get().project.id || localStorage.getItem('dubvibe-project-id');
+    // Only seed from localStorage snapshot on cold boot when no active project is loaded.
+    if (!get().project.id) {
+      try {
+        const saved = localStorage.getItem('dubvibe-project');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          savedProjectId = savedProjectId ?? parsed.project?.id ?? null;
+          // Merge saved steps with the current step list so newly added steps
+          // (e.g. "Chunk video") also appear for restored sessions.
+          const savedSteps: WorkflowStep[] | undefined = Array.isArray(parsed.workflowSteps) ? parsed.workflowSteps : undefined;
+          set({
+            project: parsed.project ?? get().project,
+            transcript: parsed.transcript ?? get().transcript,
+            workflowSteps: savedSteps?.length
+              ? initialWorkflowSteps.map((step) => savedSteps.find((savedStep) => savedStep.id === step.id) ?? step)
+              : get().workflowSteps,
+          });
+        }
+      } catch (error) {
+        console.warn('Saved project data could not be restored.', error);
       }
-    } catch (error) {
-      console.warn('Saved project data could not be restored.', error);
     }
     try {
       const [providers, projectList] = await Promise.all([
@@ -1313,12 +1364,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
   switchProject: async (projectId) => {
+    const seq = ++switchProjectSeq;
     const workspace = await readJson<WorkspacePayload>(`/api/projects/${projectId}/workspace`);
+    if (seq !== switchProjectSeq) return;
     localStorage.setItem('dubvibe-project-id', projectId);
     localStorage.removeItem('dubvibe-project');
     set(workspaceToPatch(workspace, get()));
     try {
       const destination = await readJson<{ folder: string }>(`/api/export/destination?project_id=${projectId}`);
+      if (seq !== switchProjectSeq || get().project.id !== projectId) return;
       set({ defaultExportFolder: destination.folder });
     } catch {
       // The default destination is a convenience; ignore failures.
@@ -1354,11 +1408,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       throw new Error('Unable to create project');
     }
 
-    const project = (await response.json()) as ProjectSummary;
+    const rawProject = (await response.json()) as BackendProject;
+    const project = toProjectSummary(rawProject);
     localStorage.setItem('dubvibe-project-id', project.id);
+    localStorage.removeItem('dubvibe-project');
     set({
       project: {
-        ...get().project,
         ...project,
         hasMedia: false,
         mediaName: null,
@@ -1368,6 +1423,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       mode,
       transcript: [],
       dubAudioSegments: [],
+      videoChunks: [],
+      chunkSeconds: null,
+      dubbedVideoReady: false,
+      exportedParts: [],
+      exportFolder: null,
+      separated: false,
+      characters: { speakers: [], characters: {} },
+      activeTranslateEngine: null,
+      activeSeparateEngine: null,
       mediaLibrary: [],
       // A new project has no overlap backup and no cached dub clips.
       canUndoOverlaps: false,
@@ -1377,7 +1441,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     void get().refreshProjects();
     try {
       const destination = await readJson<{ folder: string }>(`/api/export/destination?project_id=${project.id}`);
-      set({ defaultExportFolder: destination.folder });
+      if (get().project.id === project.id) {
+        set({ defaultExportFolder: destination.folder });
+      }
     } catch {
       // Optional convenience.
     }
@@ -1433,7 +1499,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       resolution: metadata.resolution,
       badge: metadata.resolution === 'Unknown' ? 'Video' : metadata.resolution,
     };
-    set((state) => ({
+    set((state) => (state.project.id === projectId ? {
       project: {
         ...state.project,
         duration: metadata.duration,
@@ -1445,29 +1511,39 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       mediaLibrary: [media, ...state.mediaLibrary.filter((item) => item.type !== 'Video')],
       videoChunks: [],
       chunkSeconds: null,
+      separated: false,
+      dubbedVideoReady: false,
+      exportedParts: [],
       mediaVersion: state.mediaVersion + 1,
       workflowSteps: state.workflowSteps.map((step) => step.id === 'import'
         ? { ...step, status: 'Completed', detail: `${metadata.filename} imported`, progress: 100 }
         : step),
-    }));
+    } : state));
   },
   importLocalMedia: async (projectId, localPath, fileName) => {
     const label = fileName || localPath.split(/[\\/]/).pop() || 'video';
+    const importKey = `${projectId}:import`;
+    activeWorkflowKeys.add(importKey);
     set((state) => (state.project.id === projectId ? {
       workflowSteps: state.workflowSteps.map((step) => step.id === 'import'
         ? { ...step, status: 'Active' as const, detail: `Importing ${label}…`, progress: 10 }
         : step),
     } : state));
-    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/media/from-local`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: localPath }),
-    }, 0);
-    if (!response.ok) {
-      const payload = await response.json().catch(() => ({}));
-      throw new Error(payload.detail ?? `Unable to import local video (HTTP ${response.status})`);
+    let metadata: Record<string, any>;
+    try {
+      const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/media/from-local`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: localPath }),
+      }, 0);
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.detail ?? `Unable to import local video (HTTP ${response.status})`);
+      }
+      metadata = await response.json();
+    } finally {
+      activeWorkflowKeys.delete(importKey);
     }
-    const metadata = await response.json();
     get().appendLog(`${metadata.filename} imported · ${metadata.duration} · ${metadata.resolution}`, 'success');
     const media: MediaAsset = {
       id: projectId,
@@ -1478,7 +1554,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       resolution: metadata.resolution,
       badge: metadata.resolution === 'Unknown' ? 'Video' : metadata.resolution,
     };
-    set((state) => ({
+    set((state) => (state.project.id === projectId ? {
       project: {
         ...state.project,
         duration: metadata.duration,
@@ -1490,11 +1566,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       mediaLibrary: [media, ...state.mediaLibrary.filter((item) => item.type !== 'Video')],
       videoChunks: [],
       chunkSeconds: null,
+      separated: false,
+      dubbedVideoReady: false,
+      exportedParts: [],
       mediaVersion: state.mediaVersion + 1,
       workflowSteps: state.workflowSteps.map((step) => step.id === 'import'
         ? { ...step, status: 'Completed', detail: `${metadata.filename} imported`, progress: 100 }
         : step),
-    }));
+    } : state));
   },
   mergeMedia: async (projectId, files, onProgress) => {
     const form = new FormData();
@@ -1556,7 +1635,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       resolution: metadata.resolution,
       badge: `${mergedCount} parts`,
     };
-    set((state) => ({
+    set((state) => (state.project.id === projectId ? {
       project: {
         ...state.project,
         duration: metadata.duration,
@@ -1572,6 +1651,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         duration: Number(chunk.duration ?? 0),
       })),
       chunkSeconds: null,
+      separated: false,
+      dubbedVideoReady: false,
+      exportedParts: [],
       mediaVersion: state.mediaVersion + 1,
       workflowSteps: state.workflowSteps.map((step) => {
         if (step.id === 'import') {
@@ -1582,7 +1664,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         }
         return step;
       }),
-    }));
+    } : state));
     return {
       mergedCount,
       method,
@@ -1591,21 +1673,28 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     };
   },
   mergeLocalMedia: async (projectId, localPaths) => {
+    const mergeKey = `${projectId}:import`;
+    activeWorkflowKeys.add(mergeKey);
     set((state) => (state.project.id === projectId ? {
       workflowSteps: state.workflowSteps.map((step) => step.id === 'import'
         ? { ...step, status: 'Active' as const, detail: `Merging ${localPaths.length} local videos…`, progress: 8 }
         : step),
     } : state));
-    const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/media/merge-local`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paths: localPaths }),
-    }, 0);
-    if (!response.ok) {
-      const payload = await response.json().catch(() => ({}));
-      throw new Error(payload.detail ?? `Unable to merge local videos (HTTP ${response.status})`);
+    let metadata: Record<string, any>;
+    try {
+      const response = await fetchWithTimeout(`${apiBase}/api/projects/${projectId}/media/merge-local`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: localPaths }),
+      }, 0);
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.detail ?? `Unable to merge local videos (HTTP ${response.status})`);
+      }
+      metadata = await response.json();
+    } finally {
+      activeWorkflowKeys.delete(mergeKey);
     }
-    const metadata = await response.json();
     const chunks: Array<Record<string, any>> = Array.isArray(metadata.chunks) ? metadata.chunks : [];
     const mergedCount = Number(metadata.merged_count ?? localPaths.length);
     const method = String(metadata.method ?? 'copy');
@@ -1622,7 +1711,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       resolution: metadata.resolution,
       badge: `${mergedCount} parts`,
     };
-    set((state) => ({
+    set((state) => (state.project.id === projectId ? {
       project: {
         ...state.project,
         duration: metadata.duration,
@@ -1638,6 +1727,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         duration: Number(chunk.duration ?? 0),
       })),
       chunkSeconds: null,
+      separated: false,
+      dubbedVideoReady: false,
+      exportedParts: [],
       mediaVersion: state.mediaVersion + 1,
       workflowSteps: state.workflowSteps.map((step) => {
         if (step.id === 'import') {
@@ -1648,7 +1740,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         }
         return step;
       }),
-    }));
+    } : state));
     return {
       mergedCount,
       method,
@@ -1676,13 +1768,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   runChunk: async (chunkSeconds) => {
     const projectId = get().project.id;
+    const chunkKey = `${projectId}:chunk`;
+    activeWorkflowKeys.add(chunkKey);
     get().appendLog(chunkSeconds ? `Splitting video into ${Math.round(chunkSeconds / 60)}-minute parts...` : 'Removing video split...');
-    set((state) => ({
+    set((state) => (state.project.id === projectId ? {
       project: { ...state.project, status: 'Processing' },
       workflowSteps: state.workflowSteps.map((step) => step.id === 'chunk'
         ? { ...step, status: 'Active', detail: chunkSeconds ? 'Splitting video into parts...' : 'Removing split...', progress: 20 }
         : step),
-    }));
+    } : state));
     try {
       const response = await fetchWithTimeout(`${apiBase}/api/process/chunk`, {
         method: 'POST',
@@ -1696,7 +1790,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const payload = await response.json();
       const chunks: Array<Record<string, any>> = Array.isArray(payload.chunks) ? payload.chunks : [];
       get().appendLog(payload.message ?? (chunks.length ? `Video split into ${chunks.length} parts.` : 'Video split removed.'), 'success');
-      set((state) => ({
+      set((state) => (state.project.id === projectId ? {
         project: { ...state.project, status: 'Ready' },
         videoChunks: chunks.map((chunk, index) => ({
           index: Number(chunk.index ?? index + 1),
@@ -1710,24 +1804,28 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             ? { ...step, status: 'Completed' as const, detail: `${chunks.length} parts × ${Math.round((payload.chunk_seconds ?? 0) / 60)} min`, progress: 100 }
             : { ...step, status: 'Queued' as const, detail: 'Optional: split long videos into parts', progress: 0 };
         }),
-      }));
+      } : state));
       return payload as { message?: string };
     } catch (error) {
       get().appendLog(error instanceof Error ? error.message : 'Video splitting failed', 'error');
-      set((state) => ({
+      set((state) => (state.project.id === projectId ? {
         project: { ...state.project, status: 'Ready' },
         workflowSteps: state.workflowSteps.map((step) => step.id === 'chunk'
           ? { ...step, status: 'Failed', detail: error instanceof Error ? error.message : 'Splitting failed' }
           : step),
-      }));
+      } : state));
       throw error;
+    } finally {
+      activeWorkflowKeys.delete(chunkKey);
     }
   },
   runWorkflowStep: async (workflow, projectId, options) => {
     const currentProjectId = projectId ?? get().project.id;
     const stepId = workflow === 'tts' ? 'voice' : workflow;
     const label = workflow === 'tts' ? 'Generating dubbed voice' : workflow === 'transcribe' ? 'Transcribing' : 'Translating';
-    set((state) => ({
+    const workflowKey = `${currentProjectId}:${stepId}`;
+    activeWorkflowKeys.add(workflowKey);
+    set((state) => (state.project.id === currentProjectId ? {
       project: { ...state.project, status: 'Processing' },
       activeTranslateEngine: null,
       activeSeparateEngine: null,
@@ -1735,7 +1833,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         // A new dub starts without the counts of the last one; they arrive with its first frame.
         ? { ...step, status: 'Active', detail: `${label}...`, progress: 20, ...NO_DUB_COUNTS }
         : step),
-    }));
+    } : state));
 
     try {
       const response = await fetchWithTimeout(`${apiBase}/api/process/${workflow}`, {
@@ -1780,98 +1878,90 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       } else {
         get().appendLog(`${label} complete.`, 'success');
       }
-      set((state) => ({
-        project: {
-          ...state.project,
-          id: currentProjectId,
-          progress: computedProgress,
-          status: 'Ready',
-        },
-        workflowSteps: state.workflowSteps.map((step) => step.id === stepId
-          ? transcribeCancelled
-            ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result?.segments?.length ?? 0} segment(s) kept`, ...NO_DUB_COUNTS }
-            : dubCancelled
-              // Not finished: the bar stays where the dub stopped and says how to go on.
-              ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result?.segments?.length ?? 0} line(s) kept. Press Dub to resume`, ...NO_DUB_COUNTS }
-              : { ...step, status: 'Completed', detail: `${label} complete`, progress: 100, ...NO_DUB_COUNTS }
-          : step),
-        transcript: workflow === 'transcribe' && Array.isArray(payload.result?.segments)
-          ? payload.result.segments.map((segment: any, index: number) => {
-            const detectedGender = genderOf(segment.gender);
-            return {
-              id: segment.id ?? `segment-${index + 1}`,
-              speaker: segment.speaker ?? `Speaker ${index + 1}`,
-              start: Number(segment.start ?? 0),
-              end: Number(segment.end ?? 0),
-              text: segment.text ?? '',
-              translation: segment.translation ?? '',
-              voice: detectedGender === 'Female'
-                ? 'Female Voice B'
-                : detectedGender === 'Male'
-                  ? 'Male Voice A'
-                  : (options?.voice ?? (index % 2 === 0 ? 'Male Voice A' : 'Female Voice B')),
-              color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
-              gender: detectedGender,
-            };
-          })
-          : workflow === 'translate' && Array.isArray(payload.translation)
-            // Match by segment id: the API returns only the translated lines, so
-            // an index-based zip shifts every later line when one is missing.
-            ? (() => {
-              const byId = new Map<string, string>();
-              for (const row of payload.translation as Array<{ id?: string; translation?: string }>) {
-                if (row?.id && row.translation) byId.set(String(row.id), row.translation);
-              }
-              return state.transcript.map((segment) => ({
-                ...segment,
-                translation: byId.get(String(segment.id)) ?? segment.translation,
-              }));
-            })()
-            : workflow === 'tts' && Array.isArray(payload.result?.timeline)
-              // The dub rejoined sentences Whisper had split: the timeline it reports is
-              // the one the audio was made from, so the editor shows those blocks.
-              ? (payload.result.timeline as Array<Record<string, any>>).map((segment, index) => ({
-                id: String(segment.id ?? `segment-${index + 1}`),
-                speaker: String(segment.speaker ?? `Speaker ${index + 1}`),
+      set((state) => {
+        if (state.project.id !== currentProjectId) return state;
+        return {
+          project: {
+            ...state.project,
+            id: currentProjectId,
+            progress: computedProgress,
+            status: 'Ready',
+          },
+          workflowSteps: state.workflowSteps.map((step) => step.id === stepId
+            ? transcribeCancelled
+              ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result?.segments?.length ?? 0} segment(s) kept`, ...NO_DUB_COUNTS }
+              : dubCancelled
+                // Not finished: the bar stays where the dub stopped and says how to go on.
+                ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result?.segments?.length ?? 0} line(s) kept. Press Dub to resume`, ...NO_DUB_COUNTS }
+                : { ...step, status: 'Completed', detail: `${label} complete`, progress: 100, ...NO_DUB_COUNTS }
+            : step),
+          transcript: workflow === 'transcribe' && Array.isArray(payload.result?.segments)
+            ? payload.result.segments.map((segment: any, index: number) => {
+              const detectedGender = genderOf(segment.gender);
+              return {
+                id: segment.id ?? `segment-${index + 1}`,
+                speaker: segment.speaker ?? `Speaker ${index + 1}`,
                 start: Number(segment.start ?? 0),
                 end: Number(segment.end ?? 0),
-                text: String(segment.text ?? ''),
-                translation: String(segment.translation ?? ''),
-                voice: String(segment.voice ?? options?.voice ?? 'Male Voice A'),
+                text: segment.text ?? '',
+                translation: segment.translation ?? '',
+                voice: detectedGender === 'Female'
+                  ? 'Female Voice B'
+                  : detectedGender === 'Male'
+                    ? 'Male Voice A'
+                    : (options?.voice ?? (index % 2 === 0 ? 'Male Voice A' : 'Female Voice B')),
                 color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
-                gender: genderOf(segment.gender),
-              }))
-              : workflow === 'tts' && Array.isArray(payload.result?.segments)
-              // The dub detected each line's speaker gender: write it back so the
-              // Dubbing Track's Male/Female buttons auto-select the detection.
+                gender: detectedGender,
+              };
+            })
+            : workflow === 'translate' && Array.isArray(payload.translation)
+              // Match by segment id: the API returns only the translated lines, so
+              // an index-based zip shifts every later line when one is missing.
               ? (() => {
                 const byId = new Map<string, string>();
-                for (const row of payload.result.segments as Array<{ id?: string; gender?: string }>) {
-                  if (row?.id && (row.gender === 'Male' || row.gender === 'Female')) {
-                    byId.set(String(row.id), row.gender);
-                  }
+                for (const row of payload.translation as Array<{ id?: string; translation?: string }>) {
+                  if (row?.id && row.translation) byId.set(String(row.id), row.translation);
                 }
-                return state.transcript.map((segment) => {
-                  const gender = byId.get(String(segment.id));
-                  return gender ? { ...segment, gender } : segment;
-                });
+                return state.transcript.map((segment) => ({
+                  ...segment,
+                  translation: byId.get(String(segment.id)) ?? segment.translation,
+                }));
               })()
-              : state.transcript,
-        dubAudioSegments: workflow === 'tts' && Array.isArray(payload.result?.segments)
-          ? payload.result.segments.map((segment: any, index: number) => ({
-            id: segment.id ?? `dub-${index + 1}`,
-            speaker: segment.voice ?? options?.voice ?? 'Dubbed Voice',
-            start: Number(segment.start ?? 0),
-            end: Number(segment.end ?? 0),
-            text: segment.text ?? '',
-            translation: segment.text ?? '',
-            voice: segment.voice ?? options?.voice ?? 'Dubbed Voice',
-            color: '#34d399',
-            path: segment.path ?? '',
-            gender: genderOf(segment.gender),
-          }))
-          : state.dubAudioSegments,
-      }));
+              : workflow === 'tts' && Array.isArray(payload.result?.timeline)
+                // The dub rejoined sentences Whisper had split: the timeline it reports is
+                // the one the audio was made from, so the editor shows those blocks.
+                ? (payload.result.timeline as Array<Record<string, any>>).map((segment, index) => ({
+                  id: String(segment.id ?? `segment-${index + 1}`),
+                  speaker: String(segment.speaker ?? `Speaker ${index + 1}`),
+                  start: Number(segment.start ?? 0),
+                  end: Number(segment.end ?? 0),
+                  text: String(segment.text ?? ''),
+                  translation: String(segment.translation ?? ''),
+                  voice: String(segment.voice ?? options?.voice ?? 'Male Voice A'),
+                  color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
+                  gender: genderOf(segment.gender),
+                }))
+                : workflow === 'tts' && Array.isArray(payload.result?.segments)
+                // The dub detected each line's speaker gender: write it back so the
+                // Dubbing Track's Male/Female buttons auto-select the detection.
+                ? (() => {
+                  const byId = new Map<string, 'Male' | 'Female'>();
+                  for (const row of payload.result.segments as Array<{ id?: string; gender?: string }>) {
+                    if (row?.id && (row.gender === 'Male' || row.gender === 'Female')) {
+                      byId.set(String(row.id), row.gender);
+                    }
+                  }
+                  return state.transcript.map((segment) => {
+                    const gender = byId.get(String(segment.id));
+                    return gender ? { ...segment, gender } : segment;
+                  });
+                })()
+                : state.transcript,
+          dubAudioSegments: workflow === 'tts' && Array.isArray(payload.result?.segments)
+            ? mapDubAudioSegments(payload.result.segments)
+            : state.dubAudioSegments,
+        };
+      });
       // A cancelled transcribe or dub keeps its finished work: the caller stops instead of continuing.
       return { cancelled: stepCancelled, kept: payload.result?.segments?.length ?? 0 };
     } catch (error) {
@@ -1879,110 +1969,123 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       // persists every finished line on the backend. Pull the saved workspace so
       // Video parts and the Dubbing Track show the real saved counts immediately
       // instead of staying at 0/N until a page reload or dev restart.
-      if (currentProjectId && (workflow === 'tts' || workflow === 'translate')) {
+      if (currentProjectId && get().project.id === currentProjectId && (workflow === 'tts' || workflow === 'translate')) {
         try {
           const workspace = await readJson<WorkspacePayload>(`/api/projects/${currentProjectId}/workspace`);
           const patch = workspaceToPatch(workspace, get());
-          set((state) => ({
+          set((state) => (state.project.id === currentProjectId ? {
             transcript: patch.transcript,
             dubAudioSegments: patch.dubAudioSegments,
             dubAudioVersion: state.dubAudioVersion + 1,
-          }));
+          } : state));
         } catch {
           // Backend unreachable; keep the state we have.
         }
       }
-      set((state) => ({
+      set((state) => (state.project.id === currentProjectId ? {
         project: { ...state.project, status: 'Ready' },
         workflowSteps: state.workflowSteps.map((step) => step.id === stepId
           ? { ...step, status: 'Failed', detail: error instanceof Error ? error.message : 'Workflow failed', ...NO_DUB_COUNTS }
           : step),
-      }));
+      } : state));
       throw error;
+    } finally {
+      activeWorkflowKeys.delete(workflowKey);
     }
   },
   runExport: async (options) => {
-    const response = await fetchWithTimeout(`${apiBase}/api/process/export`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        project_id: options.projectId ?? get().project.id,
-        workflow: 'export',
-        include_subtitles: options.includeSubtitles,
-        burn_subtitles: options.burnSubtitles,
-        preserve_original_audio: options.preserveOriginalAudio,
-        original_audio_volume: options.originalAudioVolume,
-        dub_voice_volume: options.dubVoiceVolume ?? 1.0,
-        tts_provider: options.ttsProvider ?? 'auto',
-        export_mode: options.exportMode,
-        export_folder: options.exportFolder,
-        output_name: options.outputName ?? null,
-        deliver_to_folder: options.deliverToFolder,
-        auto_duck: options.autoDuck,
-        keep_music: options.keepMusic,
-        keep_sfx: options.keepSfx,
-        platform_style: options.platformStyle,
-        // The preview and this export read the same normalised design values.
-        design: designPayload(useDesignStore.getState()),
-      }),
-    }, 0);
-    if (!response.ok) {
-      const problem = await response.json().catch(() => ({}));
-      const message = problem.detail ?? `Unable to export subtitles (HTTP ${response.status})`;
-      get().appendLog(message, 'error');
-      throw new Error(message);
-    }
-    const payload = await response.json();
-    const parts: Array<{ index: number; name: string }> = Array.isArray(payload.export?.parts) ? payload.export.parts : [];
-    get().appendLog(payload.export?.message ?? 'Export complete.', 'success');
-    const fitted = Array.isArray(payload.audio_segments) ? payload.audio_segments : null;
-    set((state) => ({
-      project: { ...state.project, progress: 100, status: 'Ready' },
-      dubbedVideoReady: Boolean(payload.export?.video_url),
-      // Export re-fits the clips (trim/speed), so any cached element holds stale audio.
-      dubAudioVersion: fitted ? state.dubAudioVersion + 1 : state.dubAudioVersion,
-      dubAudioSegments: fitted
-        ? fitted.map((segment: Record<string, unknown>, index: number) => ({
-          id: String(segment.id ?? `dub-${index + 1}`),
-          speaker: String(segment.voice ?? 'Dubbed Voice'),
-          start: Number(segment.start ?? 0),
-          end: Number(segment.end ?? 0),
-          text: String(segment.text ?? ''),
-          translation: String(segment.text ?? ''),
-          voice: String(segment.voice ?? 'Dubbed Voice'),
-          color: '#34d399',
-          path: String(segment.path ?? ''),
-        }))
-        : state.dubAudioSegments,
-      exportedParts: parts,
-      exportFolder: payload.export?.folder ?? state.exportFolder,
+    const targetProjectId = options.projectId ?? get().project.id;
+    const exportKey = `${targetProjectId}:subtitle`;
+    activeWorkflowKeys.add(exportKey);
+    set((state) => (state.project.id === targetProjectId ? {
+      project: { ...state.project, status: 'Exporting' },
       workflowSteps: state.workflowSteps.map((step) => step.id === 'subtitle'
-        ? options.includeSubtitles
-          ? { ...step, status: 'Completed', detail: 'Subtitle export ready', progress: 100 }
-          : { ...step, status: 'Skipped', detail: 'Subtitle sync disabled by user', progress: 0 }
+        ? { ...step, status: 'Active', detail: 'Exporting video...', progress: 88 }
         : step),
-    }));
-    const exportBust = Date.now();
-    return {
-      vtt: payload.export?.payload ?? null,
-      videoUrl: payload.export?.video_url
-        ? `${apiBase}${payload.export.video_url}${payload.export.video_url.includes('?') ? '&' : '?'}v=${exportBust}`
-        : null,
-      parts,
-      folder: payload.export?.folder ?? null,
-      files: Array.isArray(payload.export?.files) ? payload.export.files : [],
-    };
+    } : state));
+    try {
+      const response = await fetchWithTimeout(`${apiBase}/api/process/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          project_id: targetProjectId,
+          workflow: 'export',
+          include_subtitles: options.includeSubtitles,
+          burn_subtitles: options.burnSubtitles,
+          preserve_original_audio: options.preserveOriginalAudio,
+          original_audio_volume: options.originalAudioVolume,
+          dub_voice_volume: options.dubVoiceVolume ?? 1.0,
+          tts_provider: options.ttsProvider ?? 'auto',
+          export_mode: options.exportMode,
+          export_folder: options.exportFolder,
+          output_name: options.outputName ?? null,
+          deliver_to_folder: options.deliverToFolder,
+          auto_duck: options.autoDuck,
+          keep_music: options.keepMusic,
+          keep_sfx: options.keepSfx,
+          platform_style: options.platformStyle,
+          // The preview and this export read the same normalised design values.
+          design: designPayload(useDesignStore.getState()),
+        }),
+      }, 0);
+      if (!response.ok) {
+        const problem = await response.json().catch(() => ({}));
+        const message = problem.detail ?? `Unable to export subtitles (HTTP ${response.status})`;
+        get().appendLog(message, 'error');
+        set((state) => (state.project.id === targetProjectId ? {
+          project: { ...state.project, status: 'Ready' },
+          workflowSteps: state.workflowSteps.map((step) => step.id === 'subtitle'
+            ? { ...step, status: 'Failed', detail: message }
+            : step),
+        } : state));
+        throw new Error(message);
+      }
+      const payload = await response.json();
+      const parts: Array<{ index: number; name: string }> = Array.isArray(payload.export?.parts) ? payload.export.parts : [];
+      get().appendLog(payload.export?.message ?? 'Export complete.', 'success');
+      const fitted = Array.isArray(payload.audio_segments) ? payload.audio_segments : null;
+      set((state) => (state.project.id === targetProjectId ? {
+        project: { ...state.project, progress: 100, status: 'Ready' },
+        dubbedVideoReady: Boolean(payload.export?.video_url),
+        exportVersion: state.exportVersion + 1,
+        // Export re-fits the clips (trim/speed), so any cached element holds stale audio.
+        dubAudioVersion: fitted ? state.dubAudioVersion + 1 : state.dubAudioVersion,
+        dubAudioSegments: fitted ? mapDubAudioSegments(fitted) : state.dubAudioSegments,
+        exportedParts: parts,
+        exportFolder: payload.export?.folder ?? state.exportFolder,
+        workflowSteps: state.workflowSteps.map((step) => step.id === 'subtitle'
+          ? options.includeSubtitles
+            ? { ...step, status: 'Completed', detail: 'Subtitle export ready', progress: 100 }
+            : { ...step, status: 'Skipped', detail: 'Subtitle sync disabled by user', progress: 0 }
+          : step),
+      } : state));
+      const exportBust = Date.now();
+      return {
+        vtt: payload.export?.payload ?? null,
+        videoUrl: payload.export?.video_url
+          ? `${apiBase}${payload.export.video_url}${payload.export.video_url.includes('?') ? '&' : '?'}v=${exportBust}`
+          : null,
+        parts,
+        folder: payload.export?.folder ?? null,
+        files: Array.isArray(payload.export?.files) ? payload.export.files : [],
+      };
+    } finally {
+      activeWorkflowKeys.delete(exportKey);
+    }
   },
   clearProject: () => {
     localStorage.removeItem('dubvibe-project');
     localStorage.removeItem('dubvibe-project-id');
-    set({
+    // Only clear project-scoped state; preserve global API keys, models, voice
+    // capabilities, Chrome profiles, and translation memory cache.
+    set((state) => ({
       project: initialProject,
       transcript: initialSegments,
       dubAudioSegments: [],
       videoChunks: [],
       chunkSeconds: null,
       dubbedVideoReady: false,
+      exportVersion: state.exportVersion + 1,
       exportedParts: [],
       defaultExportFolder: null,
       exportFolder: null,
@@ -1990,26 +2093,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       canUndoOverlaps: false,
       dubAudioVersion: 0,
       mediaLibrary: initialMedia,
-      models: [],
-      hardware: null,
-      modelStorage: null,
-      qwenModel: null,
-      nllbModel: null,
       activeTranslateEngine: null,
       activeSeparateEngine: null,
-      demucsModel: null,
-      voxcpmModel: null,
-      voxcpmOnnxModel: null,
-      genderModel: null,
-      cudaPack: null,
-      providerKeys: { gemini: { has_key: false }, openai: { has_key: false }, codecraft: { has_key: false }, custom: { has_key: false }, gemini_web: { has_key: false } },
-  customApi: null,
-  chromeProfiles: null,
-  translationCache: null,
-      voiceCapabilities: {},
       characters: { speakers: [], characters: {} },
       workflowSteps: initialWorkflowSteps.map((step) => ({ ...step })),
-    });
+    }));
   },
   refreshChromeProfiles: async () => {
     try {

@@ -155,6 +155,7 @@ function App() {
     chunkSeconds,
     dubbedVideoReady,
     mediaVersion,
+    exportVersion,
     dubAudioVersion,
     exportedParts,
     defaultExportFolder,
@@ -1027,8 +1028,12 @@ function App() {
     return () => window.clearInterval(interval);
   }, [isPlaying]);
 
+  const hydratedRef = useRef(false);
   useEffect(() => {
-    if (apiAvailable) void hydrateStudio();
+    if (apiAvailable && !hydratedRef.current) {
+      hydratedRef.current = true;
+      void hydrateStudio();
+    }
   }, [apiAvailable, hydrateStudio]);
 
   useEffect(() => {
@@ -1083,7 +1088,7 @@ function App() {
     : '');
 
   const dubbedPreviewUrl = exportFiles?.videoUrl ?? (dubbedVideoReady && project.id
-    ? `${apiBaseUrl}/api/projects/${project.id}/export/video`
+    ? `${apiBaseUrl}/api/projects/${project.id}/export/video?v=${exportVersion}`
     : '');
   useEffect(() => {
     if (!dubbedPreviewUrl) {
@@ -1113,6 +1118,15 @@ function App() {
     setVideoDuration(0);
     setIsPlaying(false);
     setSelectedSegmentId(null);
+    setEditingSegmentId(null);
+    setEditDraft(null);
+    setQuality(null);
+    setCharEdits({});
+    setOcrMessage(null);
+    setFixProposals([]);
+    setFixError(null);
+    setFixOverlapsFound(0);
+    setFixOverlapsState('idle');
     stopPreviewAudio();
     if (videoRef.current) {
       videoRef.current.pause();
@@ -1338,6 +1352,7 @@ function App() {
   const handleStartBatchDub = async () => {
     const snapshot = multiVideoItems.filter((item) => item.status === 'queued');
     if (!snapshot.length || batchRunning) return;
+    resetWorkspaceUi();
     batchStopRef.current = false;
     setBatchStopRequested(false);
     setBatchRunning(true);
@@ -1512,7 +1527,7 @@ function App() {
         setMergeBusy(false);
         setImportBusy(false);
         setBusy(false);
-        await handleStartDub();
+        await handleStartDub({ forceStart: true });
         return;
       }
     } catch (error) {
@@ -1582,6 +1597,7 @@ function App() {
   };
 
   const handleExport = async () => {
+    if (busy) return;
     if (!hasMedia) {
       setNotice('Import a video before exporting.');
       void openVideoPicker();
@@ -1658,6 +1674,7 @@ function App() {
   };
 
   const handleWorkflow = async (action: string) => {
+    if (busy) return;
     if (!hasMedia) {
       setNotice('Import a video before running this step.');
       return;
@@ -2084,33 +2101,40 @@ function App() {
   const voxcpmUnavailable = voiceCapabilities['voxcpm2']?.installed === false || !voxcpmLanguageOk;
   const voxcpmOnnxUnavailable = voiceCapabilities['voxcpm_onnx']?.installed === false || !voxcpmLanguageOk;
 
-  const handleStartDub = async () => {
-    if (!hasMedia) {
+  const handleStartDub = async (options?: { forceStart?: boolean }) => {
+    if (busy && !options?.forceStart) return;
+    // Read fresh store state so callers like handleMergeMultiVideos (which create +
+    // merge a project right before invoking handleStartDub in the same render turn)
+    // never read stale closure values for hasMedia, videoChunks, or separated.
+    const freshState = useStudioStore.getState();
+    const currentHasMedia = Boolean(importedFile || freshState.project.hasMedia);
+    if (!currentHasMedia) {
       setNotice('Import a video before starting the dubbing workflow.');
       void openVideoPicker();
       return;
     }
+    const targetProjectId = freshState.project.id || undefined;
     setBusy(true);
     try {
       // Auto-cut long videos into parts before dubbing when chunking is on.
-      if (chunkSelection && videoChunks.length === 0) {
+      if (chunkSelection && freshState.videoChunks.length === 0) {
         await runChunk(Number(chunkSelection) * 60);
       }
       // Optionally extract clean vocals + music/SFX stems before Transcribe & Dub
       // so Whisper, Mixed gender detection, and Export all use clean audio.
-      if (autoSeparate && demucsModel?.installed && !separated) {
+      if (autoSeparate && demucsModel?.installed && !useStudioStore.getState().separated) {
         stopStemPreview();
         await runSeparate();
         setStemVersion((value) => value + 1);
       }
       const voiceOptions = { targetLanguage, voice: selectedVoice, sttProvider, transcribeLanguage: transcribeLanguage || undefined, beamSize, translationProvider, retranslate: retranslateAll, ttsProvider, ttsModel: ttsModel || undefined, emotion: voiceEmotion, intensity: voiceIntensity, speed: voiceSpeed, acting: actingEnabled, openaiActing, openaiReview };
-      const transcribed = await runWorkflowStep('transcribe', undefined, voiceOptions);
+      const transcribed = await runWorkflowStep('transcribe', targetProjectId, voiceOptions);
       if (transcribed.cancelled) {
         setNotice(`Transcription cancelled — ${transcribed.kept} segment(s) kept.`);
         return;
       }
-      await runWorkflowStep('translate', undefined, voiceOptions);
-      const dub = await runWorkflowStep('tts', undefined, voiceOptions);
+      await runWorkflowStep('translate', targetProjectId, voiceOptions);
+      const dub = await runWorkflowStep('tts', targetProjectId, voiceOptions);
       setNotice(dub.cancelled
         ? `Dubbing cancelled — ${dub.kept} line(s) kept. Press Dub to resume where it stopped.`
         : 'Dubbing workflow complete. Export when ready.');
@@ -2150,6 +2174,15 @@ function App() {
     setVideoDuration(0);
     setIsPlaying(false);
     setSelectedSegmentId(null);
+    setEditingSegmentId(null);
+    setEditDraft(null);
+    setQuality(null);
+    setCharEdits({});
+    setOcrMessage(null);
+    setFixProposals([]);
+    setFixError(null);
+    setFixOverlapsFound(0);
+    setFixOverlapsState('idle');
     stopPreviewAudio();
   };
 
@@ -2174,9 +2207,11 @@ function App() {
   const handleDeleteProject = async () => {
     if (!deleteTarget) return;
     const { id, name } = deleteTarget;
+    const isActiveProject = id === project.id;
     setDeleteTarget(null);
     setBusy(true);
     try {
+      if (isActiveProject) resetWorkspaceUi();
       await deleteProject(id);
       setNotice(`Project "${name}" deleted.`);
     } catch (error) {
@@ -2191,6 +2226,7 @@ function App() {
     const count = projectList.length;
     setBusy(true);
     try {
+      resetWorkspaceUi();
       await clearAllProjects();
       setNotice(count > 0 ? `All ${count} projects deleted.` : 'Project history is already empty.');
     } catch (error) {
@@ -2475,7 +2511,8 @@ function App() {
                 <button
                   key={tool}
                   onClick={() => handleToolAction(tool)}
-                  className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-sm transition ${activeTool === tool
+                  disabled={busy || !hasMedia || apiAvailable !== true}
+                  className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-sm transition disabled:cursor-not-allowed disabled:opacity-40 ${activeTool === tool
                     ? 'border-sky-500/60 bg-sky-500/10 text-sky-100'
                     : 'border-white/5 bg-slate-900/80 text-slate-300 hover:border-slate-600 hover:text-white'
                     }`}
@@ -3275,11 +3312,13 @@ function App() {
 
             {transcript.length > 0 && project.id && (
                 <DubbingTrackEditor
+                  key={project.id}
                   projectId={project.id}
                   segments={transcript}
                   audio={dubAudioSegments}
                   targetLanguage={targetLanguage}
-                  provider={ttsProvider === 'auto' ? 'edge' : ttsProvider}
+                  provider={effectiveVoiceEngine}
+                  speed={voiceSpeed}
                   currentTime={currentTime}
                   videoDuration={projectDurationSeconds}
                   maxHeight={workflowCardHeight || undefined}
@@ -3606,7 +3645,9 @@ function App() {
                 </select>
                 {videoChunks.length > 0 && (
                   <p className="mt-1 text-[10px] text-slate-400">
-                    {videoChunks.length} parts · {Math.round((chunkSeconds ?? 0) / 60)} min each · timeline shows the part markers
+                    {chunkSeconds != null && chunkSeconds > 0
+                      ? `${videoChunks.length} parts · ${Math.round(chunkSeconds / 60)} min each · timeline shows the part markers`
+                      : `${videoChunks.length} merged parts · timeline shows the part markers`}
                   </p>
                 )}
                 {videoChunks.length > 0 && (
@@ -4022,19 +4063,19 @@ function App() {
                 {editingSegment.speaker} · {editDraft.start.toFixed(2)}s → {editDraft.end.toFixed(2)}s ({(editDraft.end - editDraft.start).toFixed(2)}s)
               </p>
             </div>
-            <button onClick={() => setEditingSegmentId(null)} className="rounded p-1 text-slate-500 hover:text-white transition">✕</button>
+            <button onClick={() => { setEditingSegmentId(null); setEditDraft(null); }} className="rounded p-1 text-slate-500 hover:text-white transition">✕</button>
           </div>
           <label className="mb-1 block text-[10px] uppercase tracking-[0.14em] text-slate-500">Original text</label>
           <textarea
             value={editDraft.text}
-            onChange={(event) => { setEditDraft({ ...editDraft, text: event.target.value }); patchSegmentLocal(editingSegment.id, { text: event.target.value }); }}
+            onChange={(event) => { setEditDraft({ ...editDraft, text: event.target.value }); }}
             rows={2}
             className="w-full rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
           />
           <label className="mb-1 mt-2 block text-[10px] uppercase tracking-[0.14em] text-slate-500">Translation (spoken by the dub)</label>
           <textarea
             value={editDraft.translation}
-            onChange={(event) => { setEditDraft({ ...editDraft, translation: event.target.value }); patchSegmentLocal(editingSegment.id, { translation: event.target.value }); }}
+            onChange={(event) => { setEditDraft({ ...editDraft, translation: event.target.value }); }}
             rows={2}
             className="w-full rounded-lg border border-white/10 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
           />
@@ -4046,7 +4087,7 @@ function App() {
                 min={0}
                 step={0.1}
                 value={editDraft.start}
-                onChange={(event) => { const v = Math.max(0, Number(event.target.value) || 0); setEditDraft({ ...editDraft, start: v }); patchSegmentLocal(editingSegment.id, { start: v }); }}
+                onChange={(event) => { const v = Math.max(0, Number(event.target.value) || 0); setEditDraft({ ...editDraft, start: v }); }}
                 className="mt-0.5 w-full rounded border border-white/10 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-200"
               />
             </label>
@@ -4057,7 +4098,7 @@ function App() {
                 min={0}
                 step={0.1}
                 value={editDraft.end}
-                onChange={(event) => { const v = Math.max(editDraft.start + 0.1, Number(event.target.value) || 0); setEditDraft({ ...editDraft, end: v }); patchSegmentLocal(editingSegment.id, { end: v }); }}
+                onChange={(event) => { const v = Math.max(editDraft.start + 0.1, Number(event.target.value) || 0); setEditDraft({ ...editDraft, end: v }); }}
                 className="mt-0.5 w-full rounded border border-white/10 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-200"
               />
             </label>

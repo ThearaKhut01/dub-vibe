@@ -117,9 +117,37 @@ app.add_middleware(
     allow_headers=['*'],
 )
 
+_LOOPBACK_HOSTS = frozenset({'localhost', '127.0.0.1', '::1', '[::1]', 'testserver'})
+_MUTATING_METHODS = frozenset({'POST', 'PUT', 'PATCH', 'DELETE'})
+
+
+@app.middleware('http')
+async def _local_security_guard(request: Request, call_next):
+    """Block DNS-rebinding Host headers and cross-origin mutating requests."""
+    raw_host = (request.headers.get('host') or '').strip().lower()
+    if raw_host:
+        if raw_host.startswith('['):
+            hostname = raw_host.split(']', 1)[0] + ']'
+        else:
+            hostname = raw_host.split(':', 1)[0]
+        if hostname and hostname not in _LOOPBACK_HOSTS:
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse(status_code=403, content={'detail': 'Forbidden host header'})
+    if request.method in _MUTATING_METHODS:
+        origin = (request.headers.get('origin') or '').strip()
+        if origin and origin not in ALLOWED_ORIGINS:
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse(status_code=403, content={'detail': 'Forbidden request origin'})
+    return await call_next(request)
+
+
 DATA_ROOT = get_storage_dir('data')
 PROJECT_DB = DATA_ROOT / 'projects.sqlite3'
 projects: dict[str, dict[str, Any]] = {}
+_PROJECTS_LOCK = threading.RLock()
+_PROJECT_DB_INITIALIZED: set[str] = set()
 active_connections: list[WebSocket] = []
 _transcribe_cancelled: set[str] = set()
 _tts_cancelled: set[str] = set()
@@ -136,37 +164,60 @@ TTS_SAVE_MIN_INTERVAL = 5.0
 TTS_PROGRESS_EVERY_LINES = 5
 
 
-def persist_project(project_id: str) -> None:
-    project = projects.get(project_id)
-    if project is None:
-        return
+@contextlib.contextmanager
+def _open_project_db():
+    """Open PROJECT_DB with WAL mode + guaranteed close (prevents Windows handle leaks)."""
     DATA_ROOT.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(PROJECT_DB) as connection:
-        connection.execute(
-            'INSERT INTO projects (id, data) VALUES (?, ?) '
-            'ON CONFLICT(id) DO UPDATE SET data = excluded.data',
-            (project_id, json.dumps(project, ensure_ascii=False)),
-        )
+    db_key = str(PROJECT_DB)
+    connection = sqlite3.connect(PROJECT_DB, timeout=30.0)
+    try:
+        if db_key not in _PROJECT_DB_INITIALIZED:
+            try:
+                connection.execute('PRAGMA journal_mode=WAL')
+                connection.execute('PRAGMA synchronous=NORMAL')
+            except sqlite3.Error:
+                pass
+            connection.execute('CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+            connection.commit()
+            _PROJECT_DB_INITIALIZED.add(db_key)
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+def persist_project(project_id: str) -> None:
+    with _PROJECTS_LOCK:
+        project = projects.get(project_id)
+        if project is None:
+            return
+        serialized = json.dumps(project, ensure_ascii=False)
+        with _open_project_db() as connection:
+            connection.execute(
+                'INSERT INTO projects (id, data) VALUES (?, ?) '
+                'ON CONFLICT(id) DO UPDATE SET data = excluded.data',
+                (project_id, serialized),
+            )
 
 
 def load_projects() -> None:
     if not PROJECT_DB.is_file():
         return
-    with sqlite3.connect(PROJECT_DB) as connection:
-        connection.execute('CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
-        for project_id, payload in connection.execute('SELECT id, data FROM projects'):
-            try:
-                project = json.loads(payload)
-                media_path = project.get('media_path')
-                project['has_media'] = bool(media_path and Path(media_path).is_file())
-                projects[project_id] = project
-            except (TypeError, json.JSONDecodeError):
-                continue
+    with _PROJECTS_LOCK:
+        with _open_project_db() as connection:
+            connection.execute('CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+            for project_id, payload in connection.execute('SELECT id, data FROM projects'):
+                try:
+                    project = json.loads(payload)
+                    media_path = project.get('media_path')
+                    project['has_media'] = bool(media_path and Path(media_path).is_file())
+                    projects[project_id] = project
+                except (TypeError, json.JSONDecodeError):
+                    continue
 
 
-DATA_ROOT.mkdir(parents=True, exist_ok=True)
-with sqlite3.connect(PROJECT_DB) as connection:
-    connection.execute('CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+with _open_project_db():
+    pass
 load_projects()
 # One-time: move models from the old per-install locations into the shared
 # %LOCALAPPDATA%\DubVibe Studio\models store used by web + desktop.
@@ -240,13 +291,34 @@ def escape_filter_path(path: Path) -> str:
 
 
 def update_project(project_id: str, **updates: Any) -> ProjectSummary | None:
-    project = projects.get(project_id)
-    if project is None:
-        return None
+    with _PROJECTS_LOCK:
+        project = projects.get(project_id)
+        if project is None:
+            return None
+        project.update(updates)
+        persist_project(project_id)
+        return ProjectSummary(**project)
 
-    project.update(updates)
-    persist_project(project_id)
-    return ProjectSummary(**project)
+
+def _emit_progress_from_thread(
+    loop: asyncio.AbstractEventLoop | None,
+    project_id: str,
+    stage: str,
+    progress: int,
+    message: str,
+    *,
+    engine: str | None = None,
+) -> None:
+    """Best-effort bridge from a worker thread back to the FastAPI event loop."""
+    if loop is None or loop.is_closed():
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(
+            emit_progress(project_id, stage, progress, message, engine=engine),
+            loop,
+        )
+    except RuntimeError:
+        pass
 
 
 async def emit_progress(project_id: str, stage: str, progress: int, message: str, engine: str | None = None,
@@ -332,12 +404,23 @@ async def cut_project_video(project_id: str, payload: ProcessingRequest) -> dict
     start = max(0.0, float(payload.start or 0))
     end = float(payload.end or 0)
     cut_mode = payload.cut_mode or 'remove'
-    duration = _probe_duration(ffprobe, str(media_path))
+    duration = await run_in_threadpool(_probe_duration, ffprobe, str(media_path))
     end = min(end, duration)
     if end - start < 0.2:
         raise HTTPException(status_code=400, detail='The selected range must be at least 0.2 seconds')
     if cut_mode == 'remove' and (end - start) >= duration - 0.2:
         raise HTTPException(status_code=400, detail='Cannot remove the entire video')
+
+    has_audio_stream = True
+    try:
+        probe_res = await run_in_threadpool(
+            subprocess.run,
+            [ffprobe, '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', str(media_path)],
+            capture_output=True, text=True, check=False,
+        )
+        has_audio_stream = bool((probe_res.stdout or '').strip())
+    except Exception:
+        has_audio_stream = True
 
     cut_len = end - start
     cut_video = DATA_ROOT / project_id / 'cut-video.mp4'
@@ -347,9 +430,15 @@ async def cut_project_video(project_id: str, payload: ProcessingRequest) -> dict
         command = [ffmpeg, '-y', '-ss', f'{start:.3f}', '-to', f'{end:.3f}', '-i', str(media_path)]
     else:
         command = [ffmpeg, '-y', '-i', str(media_path),
-                   '-vf', f"select='not(between(t,{start},{end}))',setpts=N/FRAME_RATE/TB",
-                   '-af', f"aselect='not(between(t,{start},{end}))',asetpts=N/SR/TB"]
-    command.extend(['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac', str(cut_video)])
+                   '-vf', f"select='not(between(t,{start},{end}))',setpts=N/FRAME_RATE/TB"]
+        if has_audio_stream:
+            command.extend(['-af', f"aselect='not(between(t,{start},{end}))',asetpts=N/SR/TB"])
+    command.extend(['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20'])
+    if has_audio_stream:
+        command.extend(['-c:a', 'aac'])
+    else:
+        command.append('-an')
+    command.append(str(cut_video))
     try:
         await run_in_threadpool(subprocess.run, command, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError as error:
@@ -407,14 +496,18 @@ async def cut_project_video(project_id: str, payload: ProcessingRequest) -> dict
     project['chunks'] = []
     project['chunk_seconds'] = None
     project['separated'] = False
-    shutil.rmtree(DATA_ROOT / project_id / 'stems', ignore_errors=True)
-    shutil.rmtree(DATA_ROOT / project_id / 'chunks', ignore_errors=True)
+    await run_in_threadpool(shutil.rmtree, DATA_ROOT / project_id / 'stems', True)
+    await run_in_threadpool(shutil.rmtree, DATA_ROOT / project_id / 'chunks', True)
 
-    # Swap in the cut video as the working media.
+    # Swap in the cut MP4 video as the working media (always keep .mp4 container matching codec).
     old_media = Path(str(media_path))
-    cut_video.replace(old_media)
+    target_media = old_media if old_media.suffix.lower() == '.mp4' else old_media.with_suffix('.mp4')
+    cut_video.replace(target_media)
+    if target_media != old_media:
+        old_media.unlink(missing_ok=True)
+        project['media_path'] = str(target_media)
 
-    new_duration = _probe_duration(ffprobe, str(old_media))
+    new_duration = await run_in_threadpool(_probe_duration, ffprobe, str(target_media))
     hours = int(new_duration // 3600)
     minutes = int(new_duration // 60 % 60)
     seconds = int(new_duration % 60)
@@ -520,7 +613,7 @@ async def download_whisper_model(model_id: str) -> dict[str, Any]:
 @app.delete('/api/models/faster-whisper/{model_id}')
 async def delete_whisper_model(model_id: str) -> dict[str, str]:
     try:
-        model_manager.delete_model(model_id)
+        await run_in_threadpool(model_manager.delete_model, model_id)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': model_id}
@@ -571,7 +664,7 @@ async def download_sensevoice_model() -> dict[str, Any]:
 @app.delete('/api/models/sensevoice')
 async def delete_sensevoice_model() -> dict[str, str]:
     try:
-        model_manager.delete_sensevoice()
+        await run_in_threadpool(model_manager.delete_sensevoice)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': model_manager.SENSEVOICE_JOB_ID}
@@ -606,7 +699,7 @@ async def download_demucs_model() -> dict[str, Any]:
 @app.delete('/api/models/demucs')
 async def delete_demucs_model() -> dict[str, str]:
     try:
-        model_manager.delete_demucs()
+        await run_in_threadpool(model_manager.delete_demucs)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': 'demucs-htdemucs-6s'}
@@ -629,7 +722,7 @@ async def download_qwen_model() -> dict[str, Any]:
 @app.delete('/api/models/qwen')
 async def delete_qwen_model() -> dict[str, str]:
     try:
-        model_manager.delete_qwen()
+        await run_in_threadpool(model_manager.delete_qwen)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': 'qwen3-4b'}
@@ -652,7 +745,7 @@ async def download_gender_model() -> dict[str, Any]:
 @app.delete('/api/models/gender')
 async def delete_gender_model() -> dict[str, str]:
     try:
-        model_manager.delete_gender()
+        await run_in_threadpool(model_manager.delete_gender)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': model_manager.GENDER_JOB_ID}
@@ -675,7 +768,7 @@ async def download_gender_xlsr53_model() -> dict[str, Any]:
 @app.delete('/api/models/gender-xlsr53')
 async def delete_gender_xlsr53_model() -> dict[str, str]:
     try:
-        model_manager.delete_gender_xlsr53()
+        await run_in_threadpool(model_manager.delete_gender_xlsr53)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': model_manager.GENDER_XLSR53_JOB_ID}
@@ -698,7 +791,7 @@ async def download_cuda_pack() -> dict[str, Any]:
 @app.delete('/api/models/cuda-pack')
 async def delete_cuda_pack() -> dict[str, str]:
     try:
-        cuda_pack.delete_pack()
+        await run_in_threadpool(cuda_pack.delete_pack)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': 'cuda-gpu-pack'}
@@ -726,7 +819,7 @@ async def download_nllb_model() -> dict[str, Any]:
 @app.delete('/api/models/nllb')
 async def delete_nllb_model() -> dict[str, str]:
     try:
-        model_manager.delete_nllb()
+        await run_in_threadpool(model_manager.delete_nllb)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': model_manager.NLLB_JOB_ID}
@@ -749,7 +842,7 @@ async def download_voxcpm_model() -> dict[str, Any]:
 @app.delete('/api/models/voxcpm')
 async def delete_voxcpm_model() -> dict[str, str]:
     try:
-        model_manager.delete_voxcpm()
+        await run_in_threadpool(model_manager.delete_voxcpm)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': 'voxcpm2'}
@@ -772,7 +865,7 @@ async def download_voxcpm_onnx_model() -> dict[str, Any]:
 @app.delete('/api/models/voxcpm-onnx')
 async def delete_voxcpm_onnx_model() -> dict[str, str]:
     try:
-        model_manager.delete_voxcpm_onnx()
+        await run_in_threadpool(model_manager.delete_voxcpm_onnx)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return {'status': 'ok', 'deleted': 'voxcpm_onnx'}
@@ -1663,7 +1756,7 @@ async def tts_capabilities(model: str | None = None) -> dict[str, Any]:
             'emotions': [],
             'style_control': False,
             'languages': sorted(voxcpm_local.VERIFIED_LANGUAGE_CODES),
-            'khmer_supported': False,
+            'khmer_supported': True,
             'key_configured': True,
             'installed': model_manager.voxcpm_status()['installed'],
             'label': 'VoxCPM2 Voice Clone (English & Khmer, own voice)',
@@ -1717,6 +1810,11 @@ async def tts_preview(payload: dict[str, Any]) -> dict[str, Any]:
     language_name = str(payload.get('language') or 'English')
     lang_code = _resolve_lang_code(language_name)
     try:
+        intensity_val = int(payload.get('intensity') if payload.get('intensity') is not None else 70)
+        speed_val = float(payload.get('speed') if payload.get('speed') is not None else 1.0)
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=f'Invalid preview parameters: {error}') from error
+    try:
         audio_url = await run_in_threadpool(
             tts_service.preview_line,
             text,
@@ -1726,10 +1824,10 @@ async def tts_preview(payload: dict[str, Any]) -> dict[str, Any]:
             voice=payload.get('voice'),
             model=payload.get('model'),
             emotion=str(payload.get('emotion') or 'Auto'),
-            intensity=int(payload.get('intensity') or 70),
+            intensity=intensity_val,
             character_profile=payload.get('character_profile'),
             use_openai_acting=bool(payload.get('openai_acting')) and api_keys.has_key('openai'),
-            speed=float(payload.get('speed') or 1.0),
+            speed=speed_val,
         )
     except RuntimeError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
@@ -1881,7 +1979,7 @@ async def split_segment(project_id: str, segment_id: str, payload: SegmentSplit)
     project['segments'][index:index + 1] = [segment_a, segment_b]
     project['audio_segments'] = segment_tts.keep_audio_by_id(project.get('audio_segments', []), project['segments'])  # structural edit: keep unchanged clips
     persist_project(project_id)
-    return {'status': 'ok', 'segments': [segment_a, segment_b]}
+    return {'status': 'ok', 'segments': [segment_a, segment_b], 'audio_segments': project.get('audio_segments', [])}
 
 
 @app.post('/api/projects/{project_id}/segments/{segment_id}/merge-next')
@@ -1907,7 +2005,7 @@ async def merge_segment_next(project_id: str, segment_id: str) -> dict[str, Any]
     del segments[index + 1]
     project['audio_segments'] = segment_tts.keep_audio_by_id(project.get('audio_segments', []), project['segments'])  # structural edit: keep unchanged clips
     persist_project(project_id)
-    return {'status': 'ok', 'segment': merged}
+    return {'status': 'ok', 'segment': merged, 'audio_segments': project.get('audio_segments', [])}
 
 
 @app.post('/api/projects/{project_id}/segments/merge-sentences')
@@ -1925,7 +2023,7 @@ async def merge_sentences(project_id: str) -> dict[str, Any]:
     merged = _merge_project_sentences(project)
     if merged:
         persist_project(project_id)
-    return {'status': 'ok', 'merged': merged, 'segments': project['segments']}
+    return {'status': 'ok', 'merged': merged, 'segments': project['segments'], 'audio_segments': project.get('audio_segments', [])}
 
 
 @app.delete('/api/projects/{project_id}/segments/{segment_id}')
@@ -1939,7 +2037,7 @@ async def delete_segment(project_id: str, segment_id: str) -> dict[str, Any]:
     project['segments'].pop(index)
     project['audio_segments'] = segment_tts.keep_audio_by_id(project.get('audio_segments', []), project['segments'])  # structural edit: keep unchanged clips
     persist_project(project_id)
-    return {'status': 'ok', 'deleted': segment_id}
+    return {'status': 'ok', 'deleted': segment_id, 'audio_segments': project.get('audio_segments', [])}
 
 @app.post('/api/projects/{project_id}/segments/{segment_id}/tts')
 async def generate_segment_audio(project_id: str, segment_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1962,7 +2060,8 @@ async def generate_segment_audio(project_id: str, segment_id: str, payload: dict
         # it is the "hear it again" action. When the line cannot be heard, a
         # previously saved pick (editor button or earlier detection) is kept.
         gender = str(segment.get('gender') or '').strip()
-        detected = speaker_diarization.classify_segment_gender(
+        detected = await run_in_threadpool(
+            speaker_diarization.classify_segment_gender,
             _dialogue_stem(project) or str(project.get('media_path') or ''),
             float(segment.get('start') or 0), float(segment.get('end') or 0),
             find_media_tool('ffmpeg') or '',
@@ -1985,7 +2084,10 @@ async def generate_segment_audio(project_id: str, segment_id: str, payload: dict
         persist_project(project_id)
     target_language = str(payload.get('target_language') or project.get('target_language') or 'Khmer')
     provider = str(payload.get('provider') or 'edge')
-    speed = float(payload.get('speed') or 1.0)
+    try:
+        speed = float(payload.get('speed') if payload.get('speed') is not None else 1.0)
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=f'Invalid speed value: {error}') from error
     previous = next((item for item in project.get('audio_segments', []) if str(item.get('id')) == str(segment_id)), None)
     # The user clicked Generate for this line: retry engines that were skipped.
     tts_service.reset_unavailable()
@@ -2135,8 +2237,13 @@ async def add_segment(project_id: str, payload: dict[str, Any]) -> dict[str, Any
     project = projects.get(project_id)
     if project is None:
         raise HTTPException(status_code=404, detail='Project not found')
-    start = round(max(0.0, float(payload.get('start') or 0)), 3)
-    end = round(float(payload.get('end') or start + 1.0), 3)
+    try:
+        raw_start = payload.get('start')
+        raw_end = payload.get('end')
+        start = round(max(0.0, float(raw_start if raw_start is not None else 0.0)), 3)
+        end = round(float(raw_end if raw_end is not None else start + 1.0), 3)
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=f'Invalid segment start/end times: {error}') from error
     if end - start < 0.2:
         raise HTTPException(status_code=400, detail='A new segment must be at least 0.2s long')
     segment = {
@@ -2462,24 +2569,28 @@ async def set_project_glossary(project_id: str, payload: dict[str, Any]) -> dict
 
 @app.delete('/api/projects/{project_id}')
 async def delete_project(project_id: str) -> dict[str, str]:
-    if project_id not in projects:
-        raise HTTPException(status_code=404, detail=f'Project {project_id} not found')
-    projects.pop(project_id)
-    with sqlite3.connect(PROJECT_DB) as connection:
-        connection.execute('DELETE FROM projects WHERE id = ?', (project_id,))
-    shutil.rmtree(DATA_ROOT / project_id, ignore_errors=True)
+    with _PROJECTS_LOCK:
+        if project_id not in projects:
+            raise HTTPException(status_code=404, detail=f'Project {project_id} not found')
+        projects.pop(project_id)
+        with _open_project_db() as connection:
+            connection.execute('DELETE FROM projects WHERE id = ?', (project_id,))
+    await run_in_threadpool(shutil.rmtree, DATA_ROOT / project_id, True)
     return {'status': 'ok', 'deleted': project_id}
 
 
 @app.delete('/api/projects')
 async def delete_all_projects() -> dict[str, Any]:
     """Clear the whole project history: rows, in-memory state, and data folders."""
-    count = len(projects)
-    for project_id in list(projects.keys()):
-        projects.pop(project_id)
-        shutil.rmtree(DATA_ROOT / project_id, ignore_errors=True)
-    with sqlite3.connect(PROJECT_DB) as connection:
-        connection.execute('DELETE FROM projects')
+    with _PROJECTS_LOCK:
+        project_ids = list(projects.keys())
+        count = len(project_ids)
+        for project_id in project_ids:
+            projects.pop(project_id, None)
+        with _open_project_db() as connection:
+            connection.execute('DELETE FROM projects')
+    for project_id in project_ids:
+        await run_in_threadpool(shutil.rmtree, DATA_ROOT / project_id, True)
     return {'status': 'ok', 'deleted': count}
 
 
@@ -2591,11 +2702,20 @@ def _overlays_dir() -> Path:
     return directory
 
 
+_OVERLAY_NAME_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+
+
 def _resolve_overlay_file(filename: str | None) -> Path | None:
     raw = str(filename or '').strip()
-    if not raw or '/' in raw or '\\' in raw or '..' in raw:
+    if not raw or '..' in raw or not _OVERLAY_NAME_RE.fullmatch(raw):
         return None
-    candidate = _overlays_dir() / raw
+    base = _overlays_dir().resolve()
+    try:
+        candidate = (base / raw).resolve()
+    except OSError:
+        return None
+    if not candidate.is_relative_to(base):
+        return None
     return candidate if candidate.is_file() else None
 
 
@@ -2884,6 +3004,7 @@ async def create_project(payload: ProjectRequest) -> ProjectSummary:
     )
     projects[project_id] = {
         **project.model_dump(), 'media_path': None, 'segments': [], 'audio_segments': [],
+        'target_language': payload.target_language or 'Khmer',
         # Project-wide term list ("王明=វ៉ាង មីង" lines). Empty by default.
         'glossary': payload.glossary or '',
     }
@@ -3272,6 +3393,75 @@ async def pick_local_video_folder() -> dict[str, Any]:
     return await run_in_threadpool(local_picker.pick_video_folder)
 
 
+def _is_forbidden_system_path(resolved: Path) -> bool:
+    """True when `resolved` points to OS system folders or UNC network paths."""
+    raw = str(resolved)
+    if raw.startswith('\\\\'):
+        return True
+    if os.name == 'nt':
+        lowered = raw.lower()
+        blocked_roots = [
+            os.environ.get('WINDIR', r'C:\Windows'),
+            os.environ.get('ProgramFiles', r'C:\Program Files'),
+            os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
+            os.environ.get('ProgramData', r'C:\ProgramData'),
+        ]
+        for root in blocked_roots:
+            if not root:
+                continue
+            try:
+                root_resolved = str(Path(root).resolve()).lower().rstrip('\\')
+            except OSError:
+                continue
+            if lowered == root_resolved or lowered.startswith(root_resolved + '\\'):
+                return True
+    return False
+
+
+def _validate_local_media_path(raw_path: str) -> Path:
+    cleaned = str(raw_path or '').strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail='A local video path is required')
+    if cleaned.startswith('\\\\'):
+        raise HTTPException(status_code=400, detail='Network UNC paths are not allowed for local import')
+    source = Path(cleaned).expanduser()
+    try:
+        resolved = source.resolve()
+    except OSError as error:
+        raise HTTPException(status_code=400, detail=f'Invalid local video path: {error}') from error
+    if _is_forbidden_system_path(resolved):
+        raise HTTPException(status_code=403, detail='Importing files from system directories is not allowed')
+    extension = resolved.suffix.lower()
+    if extension not in {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}:
+        raise HTTPException(status_code=415, detail='Choose an MP4, MOV, MKV, WebM, AVI, or M4V video')
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail=f'Video file not found: {resolved.name}')
+    return resolved
+
+
+def _validate_export_folder(raw_folder: str) -> Path:
+    cleaned = str(raw_folder or '').strip()
+    if not cleaned or cleaned.startswith('\\\\'):
+        raise HTTPException(status_code=400, detail='Choose a valid local export folder')
+    try:
+        resolved = Path(cleaned).expanduser().resolve()
+    except OSError as error:
+        raise HTTPException(status_code=400, detail=f'Invalid export folder: {error}') from error
+    if _is_forbidden_system_path(resolved):
+        raise HTTPException(status_code=400, detail='Cannot export into a protected system directory')
+    for internal_root in (DATA_ROOT, _models_root()):
+        try:
+            internal_resolved = internal_root.resolve()
+        except OSError:
+            continue
+        if resolved == internal_resolved or resolved.is_relative_to(internal_resolved):
+            raise HTTPException(
+                status_code=400,
+                detail='Cannot export inside DubVibe internal data or models folders. Pick a normal output folder.',
+            )
+    return resolved
+
+
 @app.post('/api/projects/{project_id}/media/from-local')
 async def import_project_media_from_local(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Import a local video file directly from disk with live progress (no browser upload)."""
@@ -3279,15 +3469,8 @@ async def import_project_media_from_local(project_id: str, payload: dict[str, An
     if project is None:
         raise HTTPException(status_code=404, detail='Project not found')
 
-    raw_path = str(payload.get('path') or '').strip()
-    if not raw_path:
-        raise HTTPException(status_code=400, detail='A local video path is required')
-    source = Path(raw_path).expanduser()
+    source = _validate_local_media_path(str(payload.get('path') or ''))
     extension = source.suffix.lower()
-    if extension not in {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}:
-        raise HTTPException(status_code=415, detail='Choose an MP4, MOV, MKV, WebM, AVI, or M4V video')
-    if not source.is_file():
-        raise HTTPException(status_code=404, detail=f'Video file not found: {source.name}')
 
     original_name = source.name
     media_dir = DATA_ROOT / project_id
@@ -3336,18 +3519,9 @@ async def merge_project_media_from_local(project_id: str, payload: dict[str, Any
         res = await import_project_media_from_local(project_id, {'path': raw_paths[0]})
         return {**res, 'merged_count': 1, 'chunks': [], 'method': 'single'}
 
-    allowed_exts = {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'}
     sources: list[Path] = []
     for raw in raw_paths:
-        src = Path(str(raw or '').strip()).expanduser()
-        if src.suffix.lower() not in allowed_exts:
-            raise HTTPException(
-                status_code=415,
-                detail=f'Unsupported video file "{src.name}". Use MP4, MOV, MKV, WebM, AVI, or M4V.',
-            )
-        if not src.is_file():
-            raise HTTPException(status_code=404, detail=f'Video file not found: {src.name}')
-        sources.append(src)
+        sources.append(_validate_local_media_path(str(raw or '')))
 
     ffmpeg = find_media_tool('ffmpeg')
     ffprobe = find_media_tool('ffprobe')
@@ -3553,6 +3727,9 @@ async def process_chunk(payload: ProcessingRequest) -> dict[str, Any]:
     }
 
 
+_DEMUCS_RUN_LOCK = threading.Lock()
+
+
 @app.post('/api/process/separate')
 async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
     """Split the original audio into a voice stem and a sound-effects/music bed.
@@ -3592,15 +3769,8 @@ async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
     stems_dir = DATA_ROOT / payload.project_id / 'stems'
     stems_dir.mkdir(parents=True, exist_ok=True)
     work_dir = stems_dir / 'separate'
-    shutil.rmtree(work_dir, ignore_errors=True)
+    await run_in_threadpool(shutil.rmtree, work_dir, True)
     work_dir.mkdir(parents=True, exist_ok=True)
-
-    # Keep the Demucs model cache inside the app's models folder, and make our
-    # bundled ffmpeg visible to Demucs (it shells out to ffmpeg for decoding).
-    os.environ['TORCH_HOME'] = str(get_storage_dir('models') / 'torch')
-    previous_path = os.environ.get('PATH')
-    if ffmpeg:
-        os.environ['PATH'] = str(Path(ffmpeg).parent) + os.pathsep + (previous_path or '')
 
     class _ProgressTap:
         """stderr stand-in that scans Demucs' tqdm output for percentages."""
@@ -3617,14 +3787,12 @@ async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
                     percent = min(100, int(match.group(1)))
                     if percent >= self._last + 5:
                         self._last = percent
-                        asyncio.run_coroutine_threadsafe(
-                            emit_progress(
-                                payload.project_id, 'Separating audio',
-                                5 + int(90 * percent / 100),
-                                f'Separating voice from sound effects: {percent}%...',
-                                engine='demucs',
-                            ),
+                        _emit_progress_from_thread(
                             loop,
+                            payload.project_id, 'Separating audio',
+                            5 + int(90 * percent / 100),
+                            f'Separating voice from sound effects: {percent}%...',
+                            engine='demucs',
                         )
             except Exception:
                 pass
@@ -3655,21 +3823,26 @@ async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
         # PyTorch, so only pass 'cuda' when torch itself has CUDA compiled & available.
         if device == 'cuda' and not torch.cuda.is_available():
             device = 'cpu'
-        tap = _ProgressTap(sys.stderr)
-        old_stderr = sys.stderr
-        sys.stderr = tap  # type: ignore[assignment]
-        try:
-            demucs_main(['-n', 'htdemucs_6s', '--device', device, '--out', str(work_dir), str(media_path)])
-        except SystemExit as error:  # argparse / internal exits must surface as errors
-            raise RuntimeError(f'Demucs separation exited with code {error.code}') from None
-        finally:
-            sys.stderr = old_stderr  # type: ignore[assignment]
+        with _DEMUCS_RUN_LOCK:
+            previous_path = os.environ.get('PATH')
+            os.environ['TORCH_HOME'] = str(get_storage_dir('models') / 'torch')
+            if ffmpeg:
+                os.environ['PATH'] = str(Path(ffmpeg).parent) + os.pathsep + (previous_path or '')
+            tap = _ProgressTap(sys.stderr)
+            old_stderr = sys.stderr
+            sys.stderr = tap  # type: ignore[assignment]
             try:
-                tap.flush()
-            except Exception:
-                pass
-            if previous_path is not None:
-                os.environ['PATH'] = previous_path
+                demucs_main(['-n', 'htdemucs_6s', '--device', device, '--out', str(work_dir), str(media_path)])
+            except SystemExit as error:  # argparse / internal exits must surface as errors
+                raise RuntimeError(f'Demucs separation exited with code {error.code}') from None
+            finally:
+                sys.stderr = old_stderr  # type: ignore[assignment]
+                try:
+                    tap.flush()
+                except Exception:
+                    pass
+                if previous_path is not None:
+                    os.environ['PATH'] = previous_path
 
     try:
         await run_in_threadpool(run_separation)
@@ -3685,28 +3858,36 @@ async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
     voices_path = stems_dir / 'original-voices.wav'
     music_path = stems_dir / 'original-music.wav'
     sfx_path = stems_dir / 'original-sfx.wav'
-    shutil.copy2(stems_out / 'vocals.wav', voices_path)
-    # htdemucs_6s stems: vocals + drums/bass/piano/guitar (music) + other (SFX/ambience).
-    music_sources = [stems_out / name for name in ('drums.wav', 'bass.wav', 'piano.wav', 'guitar.wav')]
-    music_sources = [path for path in music_sources if path.is_file()]
-    if len(music_sources) >= 2:
-        mix_command = [ffmpeg, '-y']
-        for source in music_sources:
-            mix_command.extend(['-i', str(source)])
-        mix_command.extend([
-            '-filter_complex',
-            f"{''.join(f'[{index}:a]' for index in range(len(music_sources)))}"
-            'amix=inputs=' + str(len(music_sources)) + ':duration=longest:normalize=0[m]',
-            '-map', '[m]', '-c:a', 'pcm_s16le', str(music_path),
-        ])
-        subprocess.run(mix_command, check=True, capture_output=True, text=True)
-    elif music_sources:
-        shutil.copy2(music_sources[0], music_path)
-    else:
-        raise HTTPException(status_code=500, detail='Audio separation produced no music stems')
-    shutil.copy2(stems_out / 'other.wav', sfx_path)
-    (stems_dir / 'original-bed.wav').unlink(missing_ok=True)
-    shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _finalize_stems() -> None:
+        shutil.copy2(stems_out / 'vocals.wav', voices_path)
+        # htdemucs_6s stems: vocals + drums/bass/piano/guitar (music) + other (SFX/ambience).
+        music_sources = [stems_out / name for name in ('drums.wav', 'bass.wav', 'piano.wav', 'guitar.wav')]
+        music_sources = [path for path in music_sources if path.is_file()]
+        if len(music_sources) >= 2:
+            mix_command = [ffmpeg, '-y']
+            for source in music_sources:
+                mix_command.extend(['-i', str(source)])
+            mix_command.extend([
+                '-filter_complex',
+                f"{''.join(f'[{index}:a]' for index in range(len(music_sources)))}"
+                'amix=inputs=' + str(len(music_sources)) + ':duration=longest:normalize=0[m]',
+                '-map', '[m]', '-c:a', 'pcm_s16le', str(music_path),
+            ])
+            subprocess.run(mix_command, check=True, capture_output=True, text=True)
+        elif music_sources:
+            shutil.copy2(music_sources[0], music_path)
+        else:
+            raise RuntimeError('Audio separation produced no music stems')
+        shutil.copy2(stems_out / 'other.wav', sfx_path)
+        (stems_dir / 'original-bed.wav').unlink(missing_ok=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    try:
+        await run_in_threadpool(_finalize_stems)
+    except Exception as error:
+        update_project(payload.project_id, status='Ready')
+        raise HTTPException(status_code=500, detail=f'Audio separation failed: {error}') from error
 
     project['stems'] = {'voices': str(voices_path), 'music': str(music_path), 'sfx': str(sfx_path)}
     persist_project(payload.project_id)
@@ -3993,14 +4174,12 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
         )
         model_id, device_label = await run_in_threadpool(
             prepare_fn,
-            lambda percent: asyncio.run_coroutine_threadsafe(
-                emit_progress(
-                    payload.project_id,
-                    'Transcribing',
-                    8 + int(8 * percent / 100),
-                    f'Downloading {stt_provider_label} model {model_id}: {percent}%...',
-                ),
+            lambda percent: _emit_progress_from_thread(
                 loop,
+                payload.project_id,
+                'Transcribing',
+                8 + int(8 * percent / 100),
+                f'Downloading {stt_provider_label} model {model_id}: {percent}%...',
             ),
         )
     except Exception as error:
@@ -4026,14 +4205,12 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
             # Runs on the Whisper worker thread; hop back to the event loop to emit.
             intra = min(1.0, audio_end / chunk_duration) if chunk_duration > 0 else 1.0
             percent = 18 + int(38 * ((chunk_index + intra) / total))
-            asyncio.run_coroutine_threadsafe(
-                emit_progress(
-                    payload.project_id,
-                    'Transcribing',
-                    percent,
-                    f'Part {chunk_index + 1} of {total}: detected {count} speech segments...',
-                ),
+            _emit_progress_from_thread(
                 loop,
+                payload.project_id,
+                'Transcribing',
+                percent,
+                f'Part {chunk_index + 1} of {total}: detected {count} speech segments...',
             )
         return report
 
@@ -4147,14 +4324,12 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
                     percent = 18 + int(38 * min(1.0, audio_end / duration_seconds))
                 else:
                     percent = min(55, 18 + count)
-                asyncio.run_coroutine_threadsafe(
-                    emit_progress(
-                        payload.project_id,
-                        'Transcribing',
-                        percent,
-                        f'Detected {count} speech segments...',
-                    ),
+                _emit_progress_from_thread(
                     loop,
+                    payload.project_id,
+                    'Transcribing',
+                    percent,
+                    f'Detected {count} speech segments...',
                 )
 
             result = await run_in_threadpool(
@@ -4315,6 +4490,7 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
     if not segments:
         raise HTTPException(status_code=409, detail='Transcribe the imported video before translating')
 
+    project['target_language'] = payload.target_language or project.get('target_language') or 'Khmer'
     await emit_progress(payload.project_id, 'Translating', 52, 'Interpreting with global terminology context...')
     update_project(payload.project_id, status='Processing', progress=52)
 
@@ -4424,13 +4600,11 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
                 translated_count += len(groups[text])
                 if translated_count % 5 == 0 or translated_count == len(pending):
                     done = already_done + translated_count
-                    asyncio.run_coroutine_threadsafe(
-                        emit_progress(
-                            payload.project_id, 'Translating',
-                            52 + int(28 * done / total),
-                            f'Translating segment {done} of {total}...',
-                        ),
+                    _emit_progress_from_thread(
                         loop,
+                        payload.project_id, 'Translating',
+                        52 + int(28 * done / total),
+                        f'Translating segment {done} of {total}...',
                     )
 
     def translate_batched() -> None:
@@ -4525,13 +4699,11 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
                     text, value, source_language, payload.target_language,
                     model_hint, glossary, provider=active_engine or '',
                 )
-            asyncio.run_coroutine_threadsafe(
-                emit_progress(
-                    payload.project_id, 'Translating',
-                    52 + int(28 * (already_done + translated_count) / total),
-                    f'Translated batch {completed} of {total_batches}.',
-                ),
+            _emit_progress_from_thread(
                 loop,
+                payload.project_id, 'Translating',
+                52 + int(28 * (already_done + translated_count) / total),
+                f'Translated batch {completed} of {total_batches}.',
             )
 
         total_batches = len(batches)
@@ -4802,9 +4974,11 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             if payload.tts_provider == 'voxcpm_onnx_clone' and not voxcpm_onnx.is_installed():
                 raise ValueError('VoxCPM2 ONNX 4-bit Fast is not installed. Install it from AI Models first.')
         except ValueError as error:
+            update_project(payload.project_id, status='Ready')
             raise HTTPException(status_code=409, detail=str(error)) from error
         ffmpeg = find_media_tool('ffmpeg')
         if not ffmpeg:
+            update_project(payload.project_id, status='Ready')
             raise HTTPException(status_code=409, detail='FFmpeg was not found. Install FFmpeg to build voice references.')
         # Automatically cluster characters into Speaker 1..N when enabled and not yet diarized.
         unique_speakers = {str(seg.get('speaker') or 'Speaker 1') for seg in segments}
@@ -4829,6 +5003,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             voxcpm_dub.dub_dir(payload.project_id),
         )
         if not clone_references:
+            update_project(payload.project_id, status='Ready')
             raise HTTPException(status_code=409, detail='Could not cut a voice reference from the source audio.')
 
     # Resume support: audio files generated by an earlier (failed or partial)
@@ -5834,8 +6009,11 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
     export_dir.mkdir(parents=True, exist_ok=True)
     stems = project.get('stems') or {}
     separated = any(Path(str(path)).is_file() for path in stems.values())
-    audio_segments = project.get('audio_segments', [])
+    all_audio_segments = project.get('audio_segments', [])
+    audio_segments = list(all_audio_segments)
+    provider_filtered = False
     if payload.tts_provider in ('edge', 'gemini', 'openai') and not payload.allow_tts_fallback:
+        provider_filtered = True
         audio_segments = [
             item for item in audio_segments
             if str(item.get('voice') or '').startswith(f'{payload.tts_provider}:')
@@ -5846,7 +6024,13 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
         audio_segments = await run_in_threadpool(
             _resolve_speech_overlaps, audio_segments, _media_duration_seconds(project),
         )
-        project['audio_segments'] = audio_segments
+        if provider_filtered:
+            resolved_by_id = {str(item.get('id')): item for item in audio_segments}
+            project['audio_segments'] = [
+                resolved_by_id.get(str(item.get('id')), item) for item in all_audio_segments
+            ]
+        else:
+            project['audio_segments'] = audio_segments
         persist_project(payload.project_id)
     # Skip any clip that cannot be read (for example a header-only file), so one bad line
     # does not fail the whole export. The skipped lines are reported, not silently dropped.
@@ -5891,6 +6075,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
         ffmpeg = find_media_tool('ffmpeg')
         ffprobe = find_media_tool('ffprobe')
         if not ffmpeg or not ffprobe:
+            update_project(payload.project_id, status='Ready', progress=96)
             raise HTTPException(status_code=503, detail='FFmpeg and ffprobe must be installed and available on PATH')
         try:
             probe = await run_in_threadpool(
@@ -5958,6 +6143,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                 for pos, (clip, delay_ms) in enumerate(tracks):
                     clip_path = Path(clip)
                     if not clip_path.is_file() or clip_path.stat().st_size == 0:
+                        update_project(payload.project_id, status='Ready', progress=96)
                         raise HTTPException(
                             status_code=409,
                             detail=f'Missing or empty dubbed audio clip before export: {clip_path.name}',
@@ -6127,12 +6313,10 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
 
                     def _on_style_progress(ratio: float) -> None:
                         pct = 90 + int(round(ratio * 5))
-                        asyncio.run_coroutine_threadsafe(
-                            emit_progress(
-                                payload.project_id, 'Exporting', pct,
-                                f'Encoding video ({int(round(ratio * 100))}%)...',
-                            ),
+                        _emit_progress_from_thread(
                             loop,
+                            payload.project_id, 'Exporting', pct,
+                            f'Encoding video ({int(round(ratio * 100))}%)...',
                         )
 
                     await run_in_threadpool(
@@ -6390,7 +6574,11 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
             # through the directory picker.)
             if payload.export_folder or payload.deliver_to_folder:
                 if payload.export_folder:
-                    destination = Path(str(payload.export_folder)).expanduser()
+                    try:
+                        destination = _validate_export_folder(str(payload.export_folder))
+                    except HTTPException:
+                        update_project(payload.project_id, status='Ready', progress=96)
+                        raise
                 else:
                     destination = _default_export_folder(project)
                 copies: list[tuple[Path, Path]] = []
@@ -6618,11 +6806,11 @@ async def process_speaker(payload: ProcessingRequest) -> dict[str, Any]:
         # vote alike, which is how a scored scene misgenders its speaker.
         return speaker_diarization.assign_speakers(
             _dialogue_stem(project) or str(media_path), segments, ffmpeg,
-            progress_cb=lambda percent: asyncio.run_coroutine_threadsafe(
-                emit_progress(payload.project_id, 'Detecting speakers',
-                              10 + int(80 * percent / 100),
-                              f'Analyzing voices: {percent}%...'),
+            progress_cb=lambda percent: _emit_progress_from_thread(
                 loop,
+                payload.project_id, 'Detecting speakers',
+                10 + int(80 * percent / 100),
+                f'Analyzing voices: {percent}%...',
             ),
         )
 
@@ -7102,7 +7290,10 @@ async def apply_fix_overlaps(project_id: str, payload: dict[str, Any]) -> dict[s
     if project is None:
         raise HTTPException(status_code=404, detail='Project not found')
     ffprobe = find_media_tool('ffprobe')
-    proposals: list[dict[str, Any]] = payload.get('proposals') or []
+    raw_proposals = payload.get('proposals')
+    if raw_proposals is not None and not isinstance(raw_proposals, list):
+        raise HTTPException(status_code=400, detail='proposals must be a list')
+    proposals: list[dict[str, Any]] = [p for p in (raw_proposals or []) if isinstance(p, dict)]
     audio_segs = project.get('audio_segments', [])
     seg_by_id = {str(s.get('id')): s for s in audio_segs}
 
@@ -7143,7 +7334,11 @@ async def apply_fix_overlaps(project_id: str, payload: dict[str, Any]) -> dict[s
         elif p_type == 'silence_absorb':
             new_start = proposal.get('new_start')
             if new_start is not None:
-                seg['start'] = round(float(new_start), 3)
+                try:
+                    parsed_start = round(float(new_start), 3)
+                except (TypeError, ValueError) as error:
+                    raise HTTPException(status_code=400, detail=f'Invalid new_start value: {error}') from error
+                seg['start'] = max(0.0, parsed_start)
                 applied += 1
 
         # 'needs_retranslation': skip — no automatic action.

@@ -752,19 +752,33 @@ def strip_audio_silence(path: str) -> None:
                 ffmpeg = find_media_tool('ffmpeg')
             except Exception:
                 pass
-        if not ffmpeg or not Path(path).is_file():
+        src_path = Path(path)
+        if not ffmpeg or not src_path.is_file():
             return
-        temp_out = Path(path).with_name(f'clean_{Path(path).name}')
-        cmd = [
-            ffmpeg, '-y', '-i', str(path),
-            '-af', SILENCE_TRIM_FILTER,
-            '-c:a', 'libmp3lame', '-q:a', '4', str(temp_out),
-        ]
+        try:
+            header = src_path.read_bytes()[:4]
+        except OSError:
+            header = b''
+        is_wav = header == b'RIFF' or src_path.suffix.lower() == '.wav'
+        if is_wav:
+            temp_out = src_path.with_name(f'clean_{src_path.stem}.wav')
+            cmd = [
+                ffmpeg, '-y', '-i', str(src_path),
+                '-af', SILENCE_TRIM_FILTER,
+                '-c:a', 'pcm_s16le', '-f', 'wav', str(temp_out),
+            ]
+        else:
+            temp_out = src_path.with_name(f'clean_{src_path.stem}.mp3')
+            cmd = [
+                ffmpeg, '-y', '-i', str(src_path),
+                '-af', SILENCE_TRIM_FILTER,
+                '-c:a', 'libmp3lame', '-q:a', '4', '-f', 'mp3', str(temp_out),
+            ]
         res = subprocess.run(cmd, capture_output=True, text=True)
-        # A fully silent clip trims to a header-only MP3 that is not zero bytes. Accept the
+        # A fully silent clip trims to a header-only file that is not zero bytes. Accept the
         # trim only when ffprobe reads audio in it; otherwise keep the untrimmed clip.
         if res.returncode == 0 and temp_out.is_file() and temp_out.stat().st_size > 0 and _has_audio(path=temp_out):
-            temp_out.replace(path)
+            temp_out.replace(src_path)
         else:
             temp_out.unlink(missing_ok=True)
     except Exception:
@@ -834,5 +848,10 @@ def preview_line(text: str, *, provider: str, language_name: str, lang_code: str
         )
         cached = temp_path
     audio = Path(cached).read_bytes()
-    mime = 'audio/mpeg' if Path(cached).suffix.lower() in ('.mp3', '.preview') else 'audio/wav'
+    if audio[:4] == b'RIFF':
+        mime = 'audio/wav'
+    elif Path(cached).suffix.lower() in ('.mp3', '.preview'):
+        mime = 'audio/mpeg'
+    else:
+        mime = 'audio/wav'
     return f'data:{mime};base64,{base64.b64encode(audio).decode("ascii")}'

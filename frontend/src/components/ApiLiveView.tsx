@@ -301,7 +301,10 @@ export default function ApiLiveView() {
         setSnapshot(data);
         setNodes(data.nodes.map((node) => ({ ...node })));
         setTotals({ ...data.totals, cost_estimate: data.totals.cost_estimate ?? 0 });
-        setLog(data.recent ?? []);
+        setLog((data.recent ?? []).map((row) => ({
+          ...row,
+          at: row.at < 1e12 ? Math.round(row.at * 1000) : row.at,
+        })));
         const until: Record<string, number> = {};
         for (const node of data.nodes) {
           if (node.state === 'cooling' && node.cooldown_remaining) {
@@ -595,6 +598,10 @@ export default function ApiLiveView() {
     return () => {
       closed = true;
       window.clearTimeout(retryRef.current);
+      if (frameRef.current !== null) {
+        window.cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
+      }
       socketRef.current?.close();
     };
   }, [loadSnapshot]);

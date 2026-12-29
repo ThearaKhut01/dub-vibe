@@ -581,10 +581,12 @@ export function TimelineEditor({
       setSnapGuide(null);
       const fresh = useStudioStore.getState().transcript.find((item) => item.id === info.id);
       if (info.moved && fresh) {
-        void useStudioStore.getState().updateSegment(projectId, info.id, {
-          start: fresh.start,
-          end: fresh.end,
-        }).catch((error: unknown) => {
+        void useStudioStore.getState().updateSegment(
+          projectId,
+          info.id,
+          { start: fresh.start, end: fresh.end },
+          { start: info.origStart, end: info.origEnd },
+        ).catch((error: unknown) => {
           callbacksRef.current.onNotice(error instanceof Error ? error.message : 'Could not save the new timing.');
         });
       } else if (!info.moved && kind === 'move') {
@@ -959,7 +961,9 @@ export function TimelineEditor({
           </span>
           {videoChunks.length > 0 && (
             <span className="rounded-full border border-emerald-500/15 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-medium text-emerald-300">
-              {videoChunks.length} parts × {Math.round((chunkSeconds ?? 0) / 60)} min
+              {chunkSeconds != null && chunkSeconds > 0
+                ? `${videoChunks.length} parts × ${Math.round(chunkSeconds / 60)} min`
+                : `${videoChunks.length} merged parts`}
             </span>
           )}
 

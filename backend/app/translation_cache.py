@@ -28,7 +28,7 @@ from .providers import get_storage_dir
 # instructions they were never written for.
 PROMPT_VERSION = 'v2'
 
-_WRITE_LOCK = threading.Lock()
+_WRITE_LOCK = threading.RLock()
 _READY: set[str] = set()
 
 
@@ -42,26 +42,47 @@ def connect() -> sqlite3.Connection:
     """One connection to the cache database, schema created on first use."""
     path = _database_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, timeout=10)
+    connection = sqlite3.connect(path, timeout=30)
     connection.row_factory = sqlite3.Row
     key = str(path)
     if key not in _READY:
-        connection.execute(
-            'CREATE TABLE IF NOT EXISTS cache ('
-            ' cache_key TEXT PRIMARY KEY,'
-            ' source_lang TEXT NOT NULL,'
-            ' target_lang TEXT NOT NULL,'
-            ' source_text TEXT NOT NULL,'
-            ' translation TEXT NOT NULL,'
-            ' provider TEXT NOT NULL DEFAULT \'\','
-            ' model TEXT NOT NULL DEFAULT \'\','
-            ' created_at REAL NOT NULL,'
-            ' last_hit REAL,'
-            ' hits INTEGER NOT NULL DEFAULT 0)'
-        )
-        connection.commit()
-        _READY.add(key)
+        with _WRITE_LOCK:
+            if key not in _READY:
+                try:
+                    connection.execute('PRAGMA journal_mode=WAL')
+                    connection.execute('PRAGMA synchronous=NORMAL')
+                except sqlite3.Error:
+                    pass
+                connection.execute(
+                    'CREATE TABLE IF NOT EXISTS cache ('
+                    ' cache_key TEXT PRIMARY KEY,'
+                    ' source_lang TEXT NOT NULL,'
+                    ' target_lang TEXT NOT NULL,'
+                    ' source_text TEXT NOT NULL,'
+                    ' translation TEXT NOT NULL,'
+                    ' provider TEXT NOT NULL DEFAULT \'\','
+                    ' model TEXT NOT NULL DEFAULT \'\','
+                    ' created_at REAL NOT NULL,'
+                    ' last_hit REAL,'
+                    ' hits INTEGER NOT NULL DEFAULT 0)'
+                )
+                connection.commit()
+                _READY.add(key)
     return connection
+
+
+def vacuum() -> None:
+    """Reclaim SQLite free space safely under the write lock."""
+    path = _database_path()
+    if not path.is_file():
+        return
+    with _WRITE_LOCK:
+        connection = sqlite3.connect(path, timeout=30)
+        try:
+            connection.execute('VACUUM')
+            connection.commit()
+        finally:
+            connection.close()
 
 
 def _normalise(text: str) -> str:

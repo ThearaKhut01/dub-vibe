@@ -1299,17 +1299,18 @@ def get_whisper_model():
     Raises a clear error when the selected model is missing so callers can
     surface a useful message instead of a crash.
     """
-    with _STATE_LOCK:
-        if _LOADED:
-            return _LOADED['model']
     model_id = selected_model_id()
+    with _STATE_LOCK:
+        if _LOADED and _LOADED.get('id') == model_id:
+            return _LOADED['model']
     if not is_installed(model_id):
         raise RuntimeError(
             f'Transcription model "{model_id}" is not installed. Open the AI Model Manager and download it first.'
         )
     load_model(model_id)
     with _STATE_LOCK:
-        assert _LOADED is not None
+        if _LOADED is None or _LOADED.get('id') != model_id:
+            raise RuntimeError(f'Transcription model "{model_id}" could not stay loaded in memory.')
         return _LOADED['model']
 
 

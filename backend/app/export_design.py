@@ -219,12 +219,12 @@ def box_to_pixels(x: float, y: float, w: float, h: float,
     conversion. Rounding and clamping are identical to what the blur box used
     inline before, so the exported blur is unchanged.
     """
-    box_x = int(round(_clamp(x, 0.0, 1.0) * width))
-    box_y = int(round(_clamp(y, 0.0, 1.0) * height))
+    box_x = min(int(round(_clamp(x, 0.0, 1.0) * width)), max(0, width - 2))
+    box_y = min(int(round(_clamp(y, 0.0, 1.0) * height)), max(0, height - 2))
     box_w = max(2, int(round(_clamp(w, 0.0, 1.0) * width)))
     box_h = max(2, int(round(_clamp(h, 0.0, 1.0) * height)))
-    box_w = min(box_w, width - box_x) if box_x < width else width
-    box_h = min(box_h, height - box_y) if box_y < height else height
+    box_w = max(2, min(box_w, width - box_x))
+    box_h = max(2, min(box_h, height - box_y))
     return box_x, box_y, box_w, box_h
 
 
@@ -249,7 +249,9 @@ def frame_filter_graph(design: Design, width: int, height: int, *,
 
     if design.background_mode == 'blur':
         # The bars are the clip itself, blurred and cropped to fill.
-        radius = int(round(design.background_blur * width / 720.0))
+        # FFmpeg yuv420p boxblur requires chroma_radius <= min(w, h) // 4 - 1.
+        max_bg_radius = max(0, (min(width, height) // 4) - 1)
+        radius = min(int(round(design.background_blur * width / 720.0)), max_bg_radius)
         blur = f',boxblur=luma_radius={radius}:luma_power=2' if radius > 0 else ''
         chains.append('[0:v]split=2[bg][fg]')
         chains.append(
@@ -294,7 +296,10 @@ def frame_filter_graph(design: Design, width: int, height: int, *,
         box_x, box_y, box_w, box_h = box_to_pixels(
             design.blur_x, design.blur_y, design.blur_w, design.blur_h, width, height,
         )
-        radius = int(round(design.blur_strength * width / 720.0))
+        # In yuv420p, chroma planes are half-resolution, so boxblur defaults
+        # chroma_radius=luma_radius and fails if radius >= min(box_w, box_h) // 4.
+        max_box_radius = max(0, (min(box_w, box_h) // 4) - 1)
+        radius = min(int(round(design.blur_strength * width / 720.0)), max_box_radius)
         if radius > 0 and box_w >= 2 and box_h >= 2:
             chains.append(f'{final}split=2[bmain][bpatch]')
             chains.append(

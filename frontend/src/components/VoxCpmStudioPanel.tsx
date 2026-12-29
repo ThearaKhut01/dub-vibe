@@ -219,7 +219,11 @@ export function VoxCpmStudioModal({
         setLoaded(Boolean(data.model?.loaded));
         if (data.model?.hardware) setHardware(data.model.hardware);
         onNotice?.('VoxCPM2 unloaded from VRAM.');
+      } else {
+        onNotice?.(`Could not unload VoxCPM2 (HTTP ${res.status}).`);
       }
+    } catch (error) {
+      onNotice?.(error instanceof Error ? error.message : 'Could not unload VoxCPM2.');
     } finally {
       setBusyAction(null);
     }
@@ -258,6 +262,8 @@ export function VoxCpmStudioModal({
           ? 'Uploaded global custom voice reference for all speakers.'
           : `Uploaded custom voice reference for ${speaker}.`,
       );
+    } catch (error) {
+      onNotice?.(error instanceof Error ? error.message : 'Failed to upload voice reference.');
     } finally {
       setBusyAction(null);
     }
@@ -276,7 +282,11 @@ export function VoxCpmStudioModal({
         setReferences(Array.isArray(data.references) ? data.references : []);
         setRefVersion((v) => v + 1);
         onNotice?.(speaker === '__all__' ? 'Removed global voice override.' : `Restored auto reference for ${speaker}.`);
+      } else {
+        onNotice?.(`Could not reset voice reference (HTTP ${res.status}).`);
       }
+    } catch (error) {
+      onNotice?.(error instanceof Error ? error.message : 'Could not reset voice reference.');
     } finally {
       setBusyAction(null);
     }
@@ -339,6 +349,8 @@ export function VoxCpmStudioModal({
       setReferences(Array.isArray(data.references) ? data.references : []);
       setRefVersion((v) => v + 1);
       onNotice?.(`Detected ${data.speaker_count ?? 1} character voice(s) and extracted their reference clips.`);
+    } catch (error) {
+      onNotice?.(error instanceof Error ? error.message : 'Character voice detection failed.');
     } finally {
       setBusyAction(null);
     }
@@ -370,6 +382,8 @@ export function VoxCpmStudioModal({
           ? `Assigned "${voiceName}" as global voice reference for all speakers.`
           : `Assigned "${voiceName}" to ${speaker}.`,
       );
+    } catch (error) {
+      onNotice?.(error instanceof Error ? error.message : 'Could not assign built-in voice.');
     } finally {
       setBusyAction(null);
     }
@@ -932,6 +946,8 @@ export function VoxCpmGpuRuntimeCard({
         onNotice?.(err.detail || 'Could not start the GPU Runtime download.');
       }
       await load();
+    } catch (error) {
+      onNotice?.(error instanceof Error ? error.message : 'Could not start the GPU Runtime download.');
     } finally {
       setBusy(false);
     }
@@ -941,8 +957,14 @@ export function VoxCpmGpuRuntimeCard({
     setBusy(true);
     try {
       const res = await fetch(`${apiBase}${endpoint}`, { method: 'DELETE' });
-      if (res.ok) onNotice?.(removedMessage);
+      if (res.ok) {
+        onNotice?.(removedMessage);
+      } else {
+        onNotice?.(`Could not remove the GPU Runtime pack (HTTP ${res.status}).`);
+      }
       await load();
+    } catch (error) {
+      onNotice?.(error instanceof Error ? error.message : 'Could not remove the GPU Runtime pack.');
     } finally {
       setBusy(false);
     }

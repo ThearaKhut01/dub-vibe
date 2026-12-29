@@ -401,12 +401,9 @@ def clean_categories(
             db_path = translation_cache._database_path()
             before = _file_size(db_path)
             removed_rows = translation_memory.clear()
-            # Reclaim SQLite space cleanly if the DB still exists.
+            # Reclaim SQLite space cleanly under translation_cache's write lock.
             try:
-                import sqlite3
-                if db_path.is_file():
-                    with sqlite3.connect(db_path) as conn:
-                        conn.execute('VACUUM')
+                translation_cache.vacuum()
             except Exception:
                 pass
             after = _file_size(db_path)

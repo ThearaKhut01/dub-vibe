@@ -198,7 +198,7 @@ def build_references(ffmpeg: str, project: dict[str, Any], work: Path) -> dict[s
     """One reference clip per speaker, preferring custom uploads, then Demucs vocals, then source audio."""
     work.mkdir(parents=True, exist_ok=True)
     project_id = str(project.get('id') or '')
-    vocals = project.get('vocals_path')
+    vocals = (project.get('stems') or {}).get('voices') or project.get('vocals_path')
     source = str(vocals) if vocals and Path(str(vocals)).is_file() else str(project.get('media_path') or '')
     best: dict[str, dict[str, Any]] = {}
     for segment in project.get('segments') or []:
@@ -285,7 +285,7 @@ def auto_detect_characters(ffmpeg: str, project: dict[str, Any], project_id: str
     segments = project.get('segments') or []
     if not segments:
         raise ValueError('Transcribe the video first before detecting characters.')
-    vocals = project.get('vocals_path')
+    vocals = (project.get('stems') or {}).get('voices') or project.get('vocals_path')
     source = str(vocals) if vocals and Path(str(vocals)).is_file() else str(project.get('media_path') or '')
     if not source or not Path(source).is_file():
         raise ValueError('Import a video into the project first.')

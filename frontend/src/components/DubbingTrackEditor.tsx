@@ -19,6 +19,7 @@ interface DubbingTrackEditorProps {
   audio: TimelineSegment[];
   targetLanguage: string;
   provider: string;
+  speed?: number;
   currentTime: number;
   videoDuration: number;
   /** Ceiling for the panel, so it never grows past the panel it sits beside. */
@@ -42,6 +43,7 @@ export function DubbingTrackEditor({
   audio,
   targetLanguage,
   provider,
+  speed = 1,
   currentTime,
   videoDuration,
   maxHeight,
@@ -101,8 +103,16 @@ export function DubbingTrackEditor({
   const totalSeconds = Math.max(videoDuration, ...ordered.map((item) => item.end), 1);
 
   useEffect(() => {
+    setDrafts({});
+    setGenders({});
+    setBusyId(null);
+    setProblems([]);
+    lastScrolledRef.current = null;
+  }, [projectId]);
+
+  useEffect(() => {
     let cancelled = false;
-    const load = async () => {
+    const timer = window.setTimeout(async () => {
       try {
         const response = await fetch(`${apiBaseUrl}/api/projects/${projectId}/segment-timing`);
         if (!response.ok || cancelled) return;
@@ -111,9 +121,11 @@ export function DubbingTrackEditor({
       } catch {
         // Timing warnings are advisory; a failed check must not block editing.
       }
+    }, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
     };
-    void load();
-    return () => { cancelled = true; };
   }, [projectId, segments, audio]);
 
   useEffect(() => () => {
@@ -204,6 +216,7 @@ export function DubbingTrackEditor({
         gender: requested,
         provider,
         targetLanguage,
+        speed,
       });
       onNotice(requested === 'auto' && detected
         ? `Audio generated for ${formatTimecode(segment.start)} — detected a ${detected.gender.toLowerCase()} voice.`

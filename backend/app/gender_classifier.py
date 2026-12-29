@@ -334,56 +334,58 @@ class Wav2Vec2GenderClassifier:
 
         if not windows:
             return None
-        self._ensure_loaded()
-        assert self._extractor is not None and self._model is not None
+        with self._local_lock:
+            self._ensure_loaded()
+            if self._extractor is None or self._model is None:
+                return None
 
-        max_samples = int(XLSR53_MAX_SECONDS * sample_rate)
-        min_pad_samples = int(0.5 * sample_rate)
-        arrays: list[np.ndarray] = []
-        for raw in windows[:_MAX_WINDOWS_PER_SPEAKER]:
-            arr = np.asarray(raw, dtype=np.float32)
-            if arr.ndim > 1:
-                arr = arr.mean(axis=1).astype(np.float32)
-            if arr.size == 0:
-                continue
-            if arr.size > max_samples:
-                arr = arr[:max_samples]
-            elif arr.size < min_pad_samples:
-                arr = np.pad(arr, (0, min_pad_samples - arr.size), mode='constant')
-            arrays.append(arr)
-        if not arrays:
-            return None
+            max_samples = int(XLSR53_MAX_SECONDS * sample_rate)
+            min_pad_samples = int(0.5 * sample_rate)
+            arrays: list[np.ndarray] = []
+            for raw in windows[:_MAX_WINDOWS_PER_SPEAKER]:
+                arr = np.asarray(raw, dtype=np.float32)
+                if arr.ndim > 1:
+                    arr = arr.mean(axis=1).astype(np.float32)
+                if arr.size == 0:
+                    continue
+                if arr.size > max_samples:
+                    arr = arr[:max_samples]
+                elif arr.size < min_pad_samples:
+                    arr = np.pad(arr, (0, min_pad_samples - arr.size), mode='constant')
+                arrays.append(arr)
+            if not arrays:
+                return None
 
-        raw_inputs = self._extractor(
-            arrays,
-            sampling_rate=sample_rate,
-            max_length=max_samples,
-            truncation=True,
-            padding=True,
-            return_tensors='pt',
-        )
-        try:
-            inputs = {k: v.to(self._device) for k, v in raw_inputs.items()}
-            with torch.no_grad():
-                logits = self._model(**inputs).logits
-                probs = torch.softmax(logits, dim=-1)
-                female_probs = probs[:, self._female_idx].detach().cpu().numpy()
-        except RuntimeError as cuda_err:
-            if self._device is not None and self._device.type == 'cuda':
-                logger.warning(
-                    'Wav2Vec2-XLSR-53 CUDA inference failed (%s); retrying on CPU.',
-                    cuda_err,
-                )
-                self._device = torch.device('cpu')
-                self._model.to(self._device)
-                _free_cuda_cache()
+            raw_inputs = self._extractor(
+                arrays,
+                sampling_rate=sample_rate,
+                max_length=max_samples,
+                truncation=True,
+                padding=True,
+                return_tensors='pt',
+            )
+            try:
                 inputs = {k: v.to(self._device) for k, v in raw_inputs.items()}
                 with torch.no_grad():
                     logits = self._model(**inputs).logits
                     probs = torch.softmax(logits, dim=-1)
                     female_probs = probs[:, self._female_idx].detach().cpu().numpy()
-            else:
-                raise
+            except RuntimeError as cuda_err:
+                if self._device is not None and self._device.type == 'cuda':
+                    logger.warning(
+                        'Wav2Vec2-XLSR-53 CUDA inference failed (%s); retrying on CPU.',
+                        cuda_err,
+                    )
+                    self._device = torch.device('cpu')
+                    self._model.to(self._device)
+                    _free_cuda_cache()
+                    inputs = {k: v.to(self._device) for k, v in raw_inputs.items()}
+                    with torch.no_grad():
+                        logits = self._model(**inputs).logits
+                        probs = torch.softmax(logits, dim=-1)
+                        female_probs = probs[:, self._female_idx].detach().cpu().numpy()
+                else:
+                    raise
 
         reliable = female_probs[np.abs(female_probs - 0.5) >= _MIN_WINDOW_MARGIN]
         if reliable.size == 0:
@@ -436,8 +438,6 @@ def _classify_with_ecapa(windows: list[Any], sample_rate: int = 16000) -> dict[s
         prepared = long_enough
     try:
         unload_xlsr53()
-        model = _get_model()
-        device = _resolve_torch_device()
         shortest = min(len(window) for window in prepared)
         target_len = max(shortest, int(0.5 * sample_rate))
         tensors = []
@@ -447,21 +447,24 @@ def _classify_with_ecapa(windows: list[Any], sample_rate: int = 16000) -> dict[s
                 w = np.pad(w, (0, target_len - len(w)), mode='constant')
             tensors.append(torch.from_numpy(w))
         cpu_batch = torch.stack(tensors)
-        try:
-            model.to(device)
-            with torch.no_grad():
-                probabilities = torch.softmax(model(cpu_batch.to(device)), dim=1)[:, 1]
-        except RuntimeError as cuda_err:
-            if device.type == 'cuda':
-                logger.warning('ECAPA CUDA inference failed (%s); retrying on CPU.', cuda_err)
-                device = torch.device('cpu')
+        with _lock:
+            model = _get_model()
+            device = _resolve_torch_device()
+            try:
                 model.to(device)
-                _free_cuda_cache()
                 with torch.no_grad():
-                    probabilities = torch.softmax(model(cpu_batch), dim=1)[:, 1]
-            else:
-                raise
-        votes = probabilities.cpu().numpy()
+                    probabilities = torch.softmax(model(cpu_batch.to(device)), dim=1)[:, 1]
+            except RuntimeError as cuda_err:
+                if device.type == 'cuda':
+                    logger.warning('ECAPA CUDA inference failed (%s); retrying on CPU.', cuda_err)
+                    device = torch.device('cpu')
+                    model.to(device)
+                    _free_cuda_cache()
+                    with torch.no_grad():
+                        probabilities = torch.softmax(model(cpu_batch), dim=1)[:, 1]
+                else:
+                    raise
+            votes = probabilities.cpu().numpy()
         reliable = votes[np.abs(votes - 0.5) >= _MIN_WINDOW_MARGIN]
         if reliable.size == 0:
             return None  # every window is a coin-flip: no signal, keep the fallback

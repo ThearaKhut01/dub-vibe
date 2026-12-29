@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -125,42 +126,49 @@ def _model_cache_key(key: str) -> str:
     return hashlib.sha256(str(key or '').encode('utf-8')).hexdigest()[:16]
 
 
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
 def _load_model_cache() -> None:
     import json
 
-    try:
-        raw = json.loads(_model_cache_path().read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return
-    if not isinstance(raw, dict):
-        return
-    for cache_key, model in raw.items():
-        if not (isinstance(cache_key, str) and isinstance(model, str) and model):
-            continue
-        if cache_key.startswith('codecraft:'):
-            # Namespaced so a CodeCraft model name is never handed to Gemini.
-            _codecraft_model_cache.setdefault(cache_key.split(':', 1)[1], model)
-        else:
-            _gemini_text_model_cache.setdefault(cache_key, model)
+    with _MODEL_CACHE_LOCK:
+        try:
+            raw = json.loads(_model_cache_path().read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        for cache_key, model in raw.items():
+            if not (isinstance(cache_key, str) and isinstance(model, str) and model):
+                continue
+            if cache_key.startswith('codecraft:'):
+                # Namespaced so a CodeCraft model name is never handed to Gemini.
+                _codecraft_model_cache.setdefault(cache_key.split(':', 1)[1], model)
+            else:
+                _gemini_text_model_cache.setdefault(cache_key, model)
 
 
 def _save_model_cache(cache_key: str, model: str) -> None:
-    """Remember a working model for this key; best-effort only."""
+    """Remember a working model for this key; best-effort atomic write."""
     import json
 
-    try:
-        path = _model_cache_path()
+    with _MODEL_CACHE_LOCK:
         try:
-            raw = json.loads(path.read_text(encoding='utf-8'))
-            if not isinstance(raw, dict):
+            path = _model_cache_path()
+            try:
+                raw = json.loads(path.read_text(encoding='utf-8'))
+                if not isinstance(raw, dict):
+                    raw = {}
+            except (OSError, ValueError):
                 raw = {}
-        except (OSError, ValueError):
-            raw = {}
-        raw[cache_key] = model
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(raw, indent=2), encoding='utf-8')
-    except OSError:
-        pass
+            raw[cache_key] = model
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_suffix('.tmp')
+            tmp_path.write_text(json.dumps(raw, indent=2), encoding='utf-8')
+            tmp_path.replace(path)
+        except OSError:
+            pass
 
 
 _load_model_cache()
@@ -401,7 +409,8 @@ def gemini_synthesize(key: str, text: str, out_path: str, model: str = GEMINI_DE
         model = fallback
         payload = request(model)
 
-    parts = payload.get('candidates', [{}])[0].get('content', {}).get('parts', [])
+    candidates = payload.get('candidates') or []
+    parts = candidates[0].get('content', {}).get('parts', []) if candidates else []
     audio_b64 = next((part.get('inlineData', {}).get('data') for part in parts if part.get('inlineData')), None)
     if not audio_b64:
         error = payload.get('error', {}).get('message') or payload.get('promptFeedback', {}).get('blockReason')
@@ -641,6 +650,9 @@ def gemini_chat(key: str, messages: list[dict], model: str = GEMINI_DEFAULT_CHAT
     hint = str(meta.get('key_hint') or '')
     for model_name in gemini_text_model_candidates(key, model, prefer_requested=prefer_requested):
         attempted += 1
+        # Reset per-model 400 fallback flags so quirks of one model never leak onto the next.
+        inline_system = False
+        strip_thinking = False
         for attempt in range(_GEMINI_TEXT_TRANSIENT_RETRIES + 1):
             started = time.monotonic()
             rid = _live_start(node_id, 'gemini', model_name, batch_lines, hint)
