@@ -4065,9 +4065,6 @@ def mixed_voice_labels(segments_list: list[dict[str, Any]], characters: dict[str
                 if detected in ('Male', 'Female'):
                     segment['gender'] = detected  # shown in the editor, reused next run
                     gender = detected
-            elif str(segment.get('gender') or '').strip() not in ('Male', 'Female'):
-                segment['gender'] = gender
-    _fill_unsure_genders_from_neighbors(segments_list)
     for segment in segments_list:
         gender = known_gender(segment)
         if gender in ('Male', 'Female'):

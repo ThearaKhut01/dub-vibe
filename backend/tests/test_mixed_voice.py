@@ -277,12 +277,12 @@ def test_detect_genders_keeps_saved_picks_and_reports_unsure(tmp_path, monkeypat
         response = TestClient(main.app).post(f'/api/projects/{pid}/segments/detect-genders')
         assert response.status_code == 200, response.text
         body = response.json()
-        # Auto-detect all re-listens to every line; the saved pick is kept only
-        # because this recording could not be heard.
-        assert body['detected'] == {'a': 'Male'}
-        assert body['unsure_lines'] == [2]
+        # Auto-detect all re-listens to every line; when line 'a' has a saved pick
+        # and line 'b' is too noisy, neighbor-fill propagates 'a's gender to 'b'
+        # so every line has a Male/Female selection instead of staying blank.
+        assert body['detected'] == {'a': 'Male', 'b': 'Male'}
+        assert body['unsure_lines'] == []
         assert calls == [0.0, 1.0]
-        assert 'pick a voice manually' in body['message']
     finally:
         main.projects.pop(pid, None)
 

@@ -31,6 +31,7 @@ import subprocess
 import time
 import uuid
 import wave
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -38,6 +39,19 @@ from xml.sax import saxutils as _saxutils
 
 import aiohttp
 import numpy as np
+
+
+@asynccontextmanager
+async def _async_timeout(seconds: float):
+    """Python 3.10+ compatible async timeout context manager."""
+    if hasattr(asyncio, 'timeout'):
+        async with asyncio.timeout(seconds):
+            yield
+    else:
+        import async_timeout
+
+        async with async_timeout.timeout(seconds):
+            yield
 
 from .providers import (
     StrictVoiceLock,
@@ -629,7 +643,7 @@ class DirectEdgeWSClient:
         close_error: EdgeDirectWSError | None = None
 
         try:
-            async with asyncio.timeout(self.timeout):
+            async with _async_timeout(self.timeout):
                 headers = dict(_EDGE_WSS_HEADERS)
                 headers['Cookie'] = f'muid={secrets.token_hex(16).upper()};'
                 ws = await self._open_ws(client_session, self._build_ws_url(), headers)

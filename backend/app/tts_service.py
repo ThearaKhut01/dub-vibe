@@ -418,7 +418,8 @@ async def _speak(provider: str, api_key: str | None, text: str, out_path: str, *
             options['on_rate_limited'] = on_rate_limited
         if voice_lock is not None:
             options['voice_lock'] = voice_lock
-        await EdgeTTSProvider().synthesize(text, neural, out_path, language_name, **options)
+        target_voice = voice_lock.voice_id if voice_lock is not None else voice
+        await EdgeTTSProvider().synthesize(text, target_voice, out_path, language_name, **options)
         return False, None
     if provider == 'gemini':
         await _call_engine(lambda: gemini_synthesize(
@@ -537,7 +538,7 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
         # header-only MP3 with no frames (that is what made exports come out with no voice).
         out_file = Path(out_path)
         if not out_file.is_file() or out_file.stat().st_size == 0 or not _has_audio(out_file):
-            attempts.append(f'{provider}: produced empty or inaudible audio')
+            attempts.append(f'{provider}: produced no audible audio')
             out_file.unlink(missing_ok=True)
             continue
 

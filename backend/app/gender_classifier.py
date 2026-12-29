@@ -239,12 +239,15 @@ def _get_model() -> Any:
     global _model
     with _lock:
         if _model is None:
+            weights = weights_path()
+            if not weights.is_file():
+                raise FileNotFoundError(f'Gender classifier weights not found at {weights}')
             from safetensors.torch import load_file
 
             from .ecapa_gender import ECAPA_gender
 
             model = ECAPA_gender(C=1024)
-            model.load_state_dict(load_file(str(weights_path())))
+            model.load_state_dict(load_file(str(weights)))
             model.eval()
             _model = model
         return _model
@@ -421,7 +424,7 @@ def _selected_model_id() -> str:
 def _classify_with_ecapa(windows: list[Any], sample_rate: int = 16000) -> dict[str, Any] | None:
     import torch
 
-    if not (is_available() and is_downloaded()):
+    if not is_available():
         return None
     min_samples = int(0.28 * sample_rate)
     prepared = [
@@ -475,7 +478,6 @@ def _classify_with_ecapa(windows: list[Any], sample_rate: int = 16000) -> dict[s
         return {
             'gender': 'Female' if female_probability >= 0.5 else 'Male',
             'confidence': round(confidence, 3),
-            'model': ECAPA_MODEL_ID,
         }
     except Exception as error:
         logger.warning('ECAPA gender classification failed: %s', error)

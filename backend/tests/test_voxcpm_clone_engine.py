@@ -272,11 +272,11 @@ def test_voxcpm_settings_and_unload_endpoints():
 
     # Reset back to defaults so other tests are unaffected.
     res_reset = client.post('/api/models/voxcpm/settings', json={
-        'inference_timesteps': 10,
+        'inference_timesteps': 7,
         'cfg_value': None,
         'voice_prompt': '',
         'voice_lock': True,
-        'auto_unload': False,
+        'auto_unload': True,
     })
     assert res_reset.status_code == 200
     assert res_reset.json()['model']['settings']['cfg_value'] is None

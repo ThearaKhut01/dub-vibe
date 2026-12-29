@@ -26,10 +26,24 @@ import time
 import uuid
 import weakref
 from collections import deque
+from contextlib import asynccontextmanager
 from typing import Any, Callable
 from xml.sax import saxutils as _saxutils
 
 import aiohttp
+
+
+@asynccontextmanager
+async def _async_timeout(seconds: float):
+    """Python 3.10+ compatible async timeout context manager."""
+    if hasattr(asyncio, 'timeout'):
+        async with asyncio.timeout(seconds):
+            yield
+    else:
+        import async_timeout
+
+        async with async_timeout.timeout(seconds):
+            yield
 
 FAST_EDGE_TIMEOUT = 20.0
 FAST_EDGE_MAX_ATTEMPTS = 4
@@ -429,7 +443,7 @@ async def _synthesize_once(
     close_error: Exception | None = None
     saw_turn_end = False
     try:
-        async with asyncio.timeout(timeout):
+        async with _async_timeout(timeout):
             headers = dict(_EDGE_WSS_DEFAULT_HEADERS)
             headers['Cookie'] = f'muid={secrets.token_hex(16).upper()};'
             ws, owned_session = await connect_turn(

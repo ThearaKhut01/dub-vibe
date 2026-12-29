@@ -3745,7 +3745,11 @@ class EdgeTTSProvider(TextToSpeechProvider):
             output.unlink(missing_ok=True)
             try:
                 if word_boundaries:
-                    events = await asyncio.wait_for(self._stream(text, voice, output, proxy=proxy), EDGE_BATCH_TIMEOUT)
+                    boundary_mode = 'SentenceBoundary' if is_khmer_edge_voice(voice) else 'WordBoundary'
+                    events = await asyncio.wait_for(
+                        self._stream(text, voice, output, boundary=boundary_mode, proxy=proxy),
+                        EDGE_BATCH_TIMEOUT,
+                    )
                     if using_egress_pool and active_egress is not None:
                         pool.release(active_egress)
                     if on_rate_limited is not None:
@@ -3889,13 +3893,14 @@ class EdgeTTSProvider(TextToSpeechProvider):
             raise self._unspeakable(text, language)
 
         selected_voice = locked_voice
-        self._require_voice_for(selected_voice, language)
+        self._require_voice_for(voice if voice_lock is None else selected_voice, language)
         if is_khmer_edge_voice(selected_voice, language):
             # Never send custom rate/pitch to Khmer Edge voices: default prosody avoids 0-byte clips.
             rate, pitch = '+0%', '+0Hz'
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
         last_error: Exception | None = None
+        saw_empty_output = False
         for attempt in range(3):
             use_rate = '+0%' if (is_khmer_edge_voice(selected_voice, language) or (attempt == 2 and last_error is not None and _edge_refused_audio(last_error))) else rate
             use_pitch = '+0Hz' if (is_khmer_edge_voice(selected_voice, language) or (attempt == 2 and last_error is not None and _edge_refused_audio(last_error))) else pitch
@@ -3906,8 +3911,9 @@ class EdgeTTSProvider(TextToSpeechProvider):
                 )
                 if not output.is_file() or output.stat().st_size == 0 or not _audio_has_sound(output):
                     output.unlink(missing_ok=True)
+                    saw_empty_output = True
                     raise NoAudioReceived(
-                        f'Edge TTS produced empty/inaudible audio for {selected_voice} (attempt {attempt + 1}/3).'
+                        f'Edge TTS produced no audible audio for {selected_voice} (attempt {attempt + 1}/3).'
                     )
                 break
             except (UnspeakableTextError, SpeechRateLimitedError):
@@ -3921,10 +3927,17 @@ class EdgeTTSProvider(TextToSpeechProvider):
                     await asyncio.sleep(1.5 * (attempt + 1))
         else:
             # Strict voice lock: NEVER silently swap to a sibling voice (e.g. Male <-> Female).
+            if saw_empty_output:
+                raise SpeechUnavailableError(
+                    f'Edge TTS produced no audible audio for {language} (locked voice: {selected_voice}). '
+                    'Voice was NOT swapped to protect speaker gender. Press Dub again in a minute, '
+                    'or pick another voice engine.'
+                ) from last_error
             if last_error is not None and _edge_refused_audio(last_error):
                 raise SpeechUnavailableError(
                     f'Edge TTS returned no audio for {language} (locked voice: {selected_voice}). '
-                    'Voice was NOT swapped to protect speaker gender. Press Dub again in a minute, '
+                    "Microsoft's Edge voice service is currently not serving this language — "
+                    'voice was NOT swapped to protect speaker gender. Press Dub again in a minute, '
                     'or pick another voice engine.'
                 ) from last_error
             if last_error is not None:
@@ -3973,7 +3986,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
         for line in lines:
             if not _text_speakable(line, language, selected_voice):
                 raise self._unspeakable(line, language)
-        self._require_voice_for(selected_voice, language)
+        self._require_voice_for(voice if voice_lock is None else selected_voice, language)
         if is_khmer_edge_voice(selected_voice, language):
             rate, pitch = '+0%', '+0Hz'
         use_mock = _using_mock_edge_tts()
@@ -4046,7 +4059,7 @@ class EdgeTTSProvider(TextToSpeechProvider):
             whole = first.with_name(f'{first.stem}.group{first.suffix}')
             try:
                 words = await self._request(
-                    '\n'.join(unique_lines), selected_voice, whole,
+                    ' '.join(unique_lines), selected_voice, whole,
                     word_boundaries=True, rate=rate, pitch=pitch,
                     shrink_on_1006=can_shrink, on_rate_limited=on_rate_limited,
                 )
