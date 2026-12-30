@@ -300,7 +300,6 @@ function App() {
   const [autoDuck, setAutoDuck] = useState(() => localStorage.getItem('dubvibe-auto-duck') !== 'false');
   const [keepMusic, setKeepMusic] = useState(() => localStorage.getItem('dubvibe-keep-music') !== 'false');
   const [keepSfx, setKeepSfx] = useState(() => localStorage.getItem('dubvibe-keep-sfx') !== 'false');
-  const [autoSeparate, setAutoSeparate] = useState(() => localStorage.getItem('dubvibe-auto-separate') === 'true');
   const [showModels, setShowModels] = useState(false);
   const [modelBusy, setModelBusy] = useState<string | null>(null);
   const [nllbConfirm, setNllbConfirm] = useState(false);
@@ -1401,12 +1400,12 @@ function App() {
           }
           updateMultiItem(item.id, { progress: undefined, progressDetail: undefined });
 
-          if (autoSeparate && demucsModel?.installed) {
-            updateMultiItem(item.id, { status: 'separating' });
-            stopStemPreview();
-            await runSeparate();
-            setStemVersion((value) => value + 1);
-          }
+          // Audio separation is mandatory before STT, so every batch item
+          // extracts the Original voice stem before transcription starts.
+          updateMultiItem(item.id, { status: 'separating' });
+          stopStemPreview();
+          await runSeparate(created.id);
+          setStemVersion((value) => value + 1);
 
           updateMultiItem(item.id, { status: 'transcribing' });
           const transcribed = await runWorkflowStep('transcribe', created.id, voiceOptions);
@@ -1427,14 +1426,13 @@ function App() {
           let outFolder: string | null = null;
           if (batchAutoExport) {
             updateMultiItem(item.id, { status: 'exporting' });
-            const effectiveMixVol = (autoSeparate && demucsModel?.installed) ? separatedBedVolume : originalAudioVolume;
             const exported = await runExport({
               projectId: created.id,
               outputName: stem,
               includeSubtitles: subtitleSync,
               burnSubtitles: burnSubtitles && subtitleSync,
               preserveOriginalAudio,
-              originalAudioVolume: effectiveMixVol,
+              originalAudioVolume: separatedBedVolume,
               dubVoiceVolume,
               ttsProvider,
               exportMode: 'single',
@@ -1691,6 +1689,11 @@ function App() {
     const workflow = action === 'Transcribe' ? 'transcribe' : action === 'Translate' ? 'translate' : 'tts';
     setBusy(true);
     try {
+      if (workflow === 'transcribe' && !useStudioStore.getState().separated) {
+        stopStemPreview();
+        await runSeparate();
+        setStemVersion((value) => value + 1);
+      }
       const result = await runWorkflowStep(workflow, undefined, {
         targetLanguage,
         voice: selectedVoice,
@@ -1776,8 +1779,8 @@ function App() {
   // stage currently running, mapped to the provider rows that do the work.
   const activeStep = workflowSteps.find((step) => step.status === 'Active');
   const workingProviderIds = (() => {
-    // Audio separation is not a workflow step; the backend announces its engine directly.
-    if (activeSeparateEngine === 'demucs') return new Set(['demucs']);
+    // Audio separation is the workflow card before Transcribe.
+    if (activeSeparateEngine === 'demucs' || activeStep?.id === 'separate') return new Set(['demucs']);
     if (!activeStep) return new Set<string>();
     if (activeStep.id === 'transcribe') return new Set(['whisper']);
     if (activeStep.id === 'translate') {
@@ -2157,11 +2160,12 @@ function App() {
       if (chunkSelection && freshState.videoChunks.length === 0) {
         await runChunk(Number(chunkSelection) * 60);
       }
-      // Optionally extract clean vocals + music/SFX stems before Transcribe & Dub
-      // so Whisper, Mixed gender detection, and Export all use clean audio.
-      if (autoSeparate && demucsModel?.installed && !useStudioStore.getState().separated) {
+      // Audio separation is mandatory before STT: extract vocals + music/SFX
+      // stems first so Whisper, Mixed gender detection, and Export all use the
+      // separated Original voice stem instead of the raw mix.
+      if (!useStudioStore.getState().separated) {
         stopStemPreview();
-        await runSeparate();
+        await runSeparate(targetProjectId);
         setStemVersion((value) => value + 1);
       }
       const voiceOptions = { targetLanguage, voice: selectedVoice, sttProvider, transcribeLanguage: transcribeLanguage || undefined, beamSize, translationProvider, retranslate: retranslateAll, ttsProvider, ttsModel: ttsModel || undefined, emotion: voiceEmotion, intensity: voiceIntensity, speed: voiceSpeed, acting: actingEnabled, openaiActing, openaiReview };
@@ -2685,6 +2689,16 @@ function App() {
                         ) : null}
                       </div>
                     ) : null}
+                    {step.id === 'separate' && (
+                      <button
+                        onClick={() => void handleSeparate()}
+                        disabled={busy || apiAvailable !== true || !hasMedia}
+                        title="Re-run Demucs vocal separation (mandatory before Transcribe)"
+                        className="mt-2 w-full rounded-md border border-white/10 bg-slate-800 px-2 py-1.5 text-[10px] font-medium text-slate-200 transition hover:border-sky-500/50 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        {busy ? 'Working...' : separated ? 'Re-extract voice & effects' : 'Extract voice & effects'}
+                      </button>
+                    )}
                     {step.id === 'voice' && step.status === 'Active' ? (
                       // Beside the dub's own progress, where it does not squeeze the project header.
                       <button
@@ -3758,7 +3772,7 @@ function App() {
                   </p>
                 ) : (
                   <p className="text-[10px] leading-4 text-slate-500">
-                    Split the original audio into voice vs. music vs. sound effects/ambience (runs locally with Demucs). First run downloads the model; separation takes a while on CPU.
+                    Split the original audio into voice vs. music vs. sound effects/ambience (runs locally with Demucs). Runs automatically before Transcribe; first run downloads the model, and separation takes a while on CPU.
                   </p>
                 )}
                 {separated && (
@@ -3836,31 +3850,6 @@ function App() {
                     </div>
                   </div>
                 )}
-                <label
-                  className={`mt-2 flex items-center gap-2 text-xs ${demucsModel?.installed ? 'text-slate-300' : 'text-slate-500'}`}
-                  title={demucsModel?.installed
-                    ? 'Automatically extract vocals, music, and SFX before Transcribe & Dub when pressing START DUBBING'
-                    : 'Download Demucs 6-stem in AI Models first to enable automatic separation'}
-                >
-                  <input
-                    type="checkbox"
-                    checked={autoSeparate && Boolean(demucsModel?.installed)}
-                    disabled={!demucsModel?.installed}
-                    onChange={(event) => {
-                      setAutoSeparate(event.target.checked);
-                      localStorage.setItem('dubvibe-auto-separate', String(event.target.checked));
-                    }}
-                    className="h-4 w-4 accent-sky-500 disabled:opacity-40"
-                  />
-                  Auto-separate before START DUBBING
-                </label>
-                <button
-                  onClick={() => void handleSeparate()}
-                  disabled={busy || apiAvailable !== true || !hasMedia}
-                  className="mt-2 w-full rounded-lg border border-white/10 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:border-sky-500/50 hover:bg-slate-700 transition disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  {busy ? 'Working...' : separated ? 'Re-extract voice & effects' : 'Extract voice & effects'}
-                </button>
               </div>
               <div className="border-t border-white/10 pt-3">
                 <label className="mb-1 block text-xs uppercase tracking-[0.18em] text-slate-500">Characters</label>
@@ -6110,11 +6099,6 @@ function App() {
         onAutoExportChange={(value) => {
           setBatchAutoExport(value);
           localStorage.setItem('dubvibe-batch-auto-export', String(value));
-        }}
-        autoSeparate={autoSeparate}
-        onAutoSeparateChange={(value) => {
-          setAutoSeparate(value);
-          localStorage.setItem('dubvibe-auto-separate', String(value));
         }}
         outputFolder={batchOutputFolder}
         onOutputFolderChange={(value) => {

@@ -100,7 +100,7 @@ interface StudioState {
   setProjectName: (name: string) => void;
   appendLog: (message: string, level?: LogEntry['level']) => void;
   clearLog: () => void;
-  runSeparate: () => Promise<{ message?: string }>;
+  runSeparate: (projectId?: string) => Promise<{ message?: string }>;
   refreshModels: () => Promise<void>;
   downloadModel: (modelId: string) => Promise<void>;
   deleteModel: (modelId: string) => Promise<void>;
@@ -246,6 +246,7 @@ const initialSegments: TimelineSegment[] = [];
 const initialWorkflowSteps: WorkflowStep[] = [
   { id: 'import', label: 'Import video', detail: 'Choose a video to begin', status: 'Queued', progress: 0 },
   { id: 'chunk', label: 'Chunk video', detail: 'Optional: split long videos into parts', status: 'Queued', progress: 0 },
+  { id: 'separate', label: 'Audio separation', detail: 'Runs automatically before Transcribe (Demucs)', status: 'Queued', progress: 0 },
   { id: 'transcribe', label: 'Transcribe', detail: 'Waiting for a video', status: 'Queued', progress: 0 },
   { id: 'translate', label: 'Translate', detail: 'Waiting for transcript', status: 'Queued', progress: 0 },
   { id: 'voice', label: 'Generate dubbed voice', detail: 'Waiting for translation', status: 'Queued', progress: 0 },
@@ -345,12 +346,13 @@ const workspaceToPatch = (workspace: WorkspacePayload, state: StudioState) => ({
     const step = { ...baseStep };
     const completed = step.id === 'import' ? workspace.workflow.imported
       : step.id === 'chunk' ? Boolean(workspace.workflow.chunked)
-        : step.id === 'transcribe' ? workspace.workflow.transcribed
-          : step.id === 'translate' ? workspace.workflow.translated
-            : step.id === 'voice' ? workspace.workflow.dubbed
-              : workspace.workflow.subtitles_exported;
+        : step.id === 'separate' ? Boolean(workspace.separated)
+          : step.id === 'transcribe' ? workspace.workflow.transcribed
+            : step.id === 'translate' ? workspace.workflow.translated
+              : step.id === 'voice' ? workspace.workflow.dubbed
+                : workspace.workflow.subtitles_exported;
     return completed
-      ? { ...step, status: 'Completed' as const, detail: 'Restored from saved project', progress: 100 }
+      ? { ...step, status: 'Completed' as const, detail: step.id === 'separate' ? 'Original voice separated' : 'Restored from saved project', progress: 100 }
       : step;
   }),
   exportVersion: state.exportVersion + 1,
@@ -389,11 +391,17 @@ let logSeq = 0;
 const STAGE_TO_STEP: Record<string, string> = {
   'Importing video': 'import',
   'Chunking video': 'chunk',
+  'Separating audio': 'separate',
   Transcribing: 'transcribe',
   Translating: 'translate',
   'Generating Voice': 'voice',
   Exporting: 'subtitle',
 };
+
+// Stages that can only start once Audio separation finished. When the backend
+// runs separation automatically inside Transcribe, this keeps the card from
+// staying Active after the pipeline has moved on.
+const STAGES_AFTER_SEPARATION = new Set(['Transcribing', 'Translating', 'Generating Voice', 'Exporting']);
 
 let progressSocket: WebSocket | null = null;
 let progressRetryTimer: number | undefined;
@@ -459,14 +467,23 @@ const connectProgressSocket = () => {
           project: { ...state.project, progress: message.progress },
           ...(message.stage === 'Translating' && message.engine ? { activeTranslateEngine: message.engine } : {}),
           ...(message.stage === 'Separating audio' && message.engine ? { activeSeparateEngine: message.engine } : {}),
-          workflowSteps: stepId
-            ? state.workflowSteps.map((step) => {
+          workflowSteps: (() => {
+            const afterSeparation = STAGES_AFTER_SEPARATION.has(message.stage);
+            const withSeparateDone = afterSeparation
+              ? state.workflowSteps.map((step) => (
+                  step.id === 'separate' && step.status === 'Active'
+                    ? { ...step, status: 'Completed' as const, detail: 'Original voice separated', progress: 100 }
+                    : step
+                ))
+              : state.workflowSteps;
+            if (!stepId) return withSeparateDone;
+            return withSeparateDone.map((step) => {
               if (step.id !== stepId) return step;
               // Never let a late WS frame arriving after HTTP completion revert a finished step to Active.
               if (isTerminal(step.status) && !stepActive) return step;
               return { ...step, status: 'Active', detail: message.message, progress: message.progress, ...dubCounts };
-            })
-            : state.workflowSteps,
+            });
+          })(),
         };
       });
     } catch {
@@ -538,10 +555,18 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       ],
     })),
   clearLog: () => set({ processingLog: [] }),
-  runSeparate: async () => {
-    const projectId = get().project.id;
+  runSeparate: async (projectIdArg) => {
+    const projectId = projectIdArg ?? get().project.id;
+    const separateKey = `${projectId}:separate`;
+    activeWorkflowKeys.add(separateKey);
     get().appendLog('Separating original audio into voice and sound effects (this can take a while on CPU)...');
-    set((state) => ({ project: { ...state.project, status: 'Processing' }, activeSeparateEngine: null }));
+    set((state) => (state.project.id === projectId ? {
+      project: { ...state.project, status: 'Processing' },
+      activeSeparateEngine: null,
+      workflowSteps: state.workflowSteps.map((step) => step.id === 'separate'
+        ? { ...step, status: 'Active' as const, detail: 'Extracting original voice with Demucs...', progress: 5 }
+        : step),
+    } : state));
     try {
       const response = await fetchWithTimeout(`${apiBase}/api/process/separate`, {
         method: 'POST',
@@ -554,16 +579,27 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
       const payload = await response.json();
       get().appendLog(payload.message ?? 'Audio separated.', 'success');
-      set((state) => (state.project.id === projectId
-        ? { project: { ...state.project, status: 'Ready' }, separated: true, activeSeparateEngine: null }
-        : state));
+      set((state) => (state.project.id === projectId ? {
+        project: { ...state.project, status: 'Ready' },
+        separated: true,
+        activeSeparateEngine: null,
+        workflowSteps: state.workflowSteps.map((step) => step.id === 'separate'
+          ? { ...step, status: 'Completed' as const, detail: 'Original voice extracted — ready for Transcribe', progress: 100 }
+          : step),
+      } : state));
       return payload as { message?: string };
     } catch (error) {
       get().appendLog(error instanceof Error ? error.message : 'Audio separation failed', 'error');
-      set((state) => (state.project.id === projectId
-        ? { project: { ...state.project, status: 'Ready' }, activeSeparateEngine: null }
-        : state));
+      set((state) => (state.project.id === projectId ? {
+        project: { ...state.project, status: 'Ready' },
+        activeSeparateEngine: null,
+        workflowSteps: state.workflowSteps.map((step) => step.id === 'separate'
+          ? { ...step, status: 'Failed' as const, detail: error instanceof Error ? error.message : 'Audio separation failed' }
+          : step),
+      } : state));
       throw error;
+    } finally {
+      activeWorkflowKeys.delete(separateKey);
     }
   },
   refreshModels: async () => {
@@ -1907,14 +1943,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             progress: computedProgress,
             status: 'Ready',
           },
-          workflowSteps: state.workflowSteps.map((step) => step.id === stepId
-            ? transcribeCancelled
-              ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result?.segments?.length ?? 0} segment(s) kept`, ...NO_DUB_COUNTS }
-              : dubCancelled
-                // Not finished: the bar stays where the dub stopped and says how to go on.
-                ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result?.segments?.length ?? 0} line(s) kept. Press Dub to resume`, ...NO_DUB_COUNTS }
-                : { ...step, status: 'Completed', detail: `${label} complete`, progress: 100, ...NO_DUB_COUNTS }
-            : step),
+          // Transcribe only succeeds after the backend has separated the audio,
+          // so the workflow card and export mix are separated from here on.
+          ...(workflow === 'transcribe' ? { separated: true } : {}),
+          workflowSteps: state.workflowSteps.map((step) => {
+            if (step.id === stepId) {
+              return transcribeCancelled
+                ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result?.segments?.length ?? 0} segment(s) kept`, ...NO_DUB_COUNTS }
+                : dubCancelled
+                  // Not finished: the bar stays where the dub stopped and says how to go on.
+                  ? { ...step, status: 'Completed', detail: `Cancelled — ${payload.result?.segments?.length ?? 0} line(s) kept. Press Dub to resume`, ...NO_DUB_COUNTS }
+                  : { ...step, status: 'Completed', detail: `${label} complete`, progress: 100, ...NO_DUB_COUNTS };
+            }
+            if (workflow === 'transcribe' && step.id === 'separate' && step.status !== 'Completed') {
+              return { ...step, status: 'Completed', detail: 'Original voice extracted', progress: 100 };
+            }
+            return step;
+          }),
           transcript: workflow === 'transcribe' && Array.isArray(payload.result?.segments)
             ? payload.result.segments.map((segment: any, index: number) => {
               const detectedGender = genderOf(segment.gender);
@@ -2004,9 +2049,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
       set((state) => (state.project.id === currentProjectId ? {
         project: { ...state.project, status: 'Ready' },
-        workflowSteps: state.workflowSteps.map((step) => step.id === stepId
-          ? { ...step, status: 'Failed', detail: error instanceof Error ? error.message : 'Workflow failed', ...NO_DUB_COUNTS }
-          : step),
+        workflowSteps: state.workflowSteps.map((step) => {
+          if (step.id === stepId) {
+            return { ...step, status: 'Failed', detail: error instanceof Error ? error.message : 'Workflow failed', ...NO_DUB_COUNTS };
+          }
+          if (workflow === 'transcribe' && step.id === 'separate' && step.status === 'Active') {
+            return { ...step, status: 'Failed', detail: error instanceof Error ? error.message : 'Audio separation failed' };
+          }
+          return step;
+        }),
       } : state));
       throw error;
     } finally {

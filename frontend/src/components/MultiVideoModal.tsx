@@ -172,8 +172,6 @@ interface MultiVideoModalProps {
   activeStepDetail?: string;
   autoExport: boolean;
   onAutoExportChange: (value: boolean) => void;
-  autoSeparate: boolean;
-  onAutoSeparateChange: (value: boolean) => void;
   outputFolder: string;
   onOutputFolderChange: (value: string) => void;
   pickedOutputFolder: FileSystemDirectoryHandle | null;
@@ -231,8 +229,6 @@ export function MultiVideoModal({
   activeStepDetail = '',
   autoExport,
   onAutoExportChange,
-  autoSeparate,
-  onAutoSeparateChange,
   outputFolder,
   onOutputFolderChange,
   pickedOutputFolder,
@@ -429,16 +425,6 @@ export function MultiVideoModal({
                     className="h-3.5 w-3.5 accent-emerald-500"
                   />
                   <span>Auto-export each video (<span className="font-mono text-slate-400">&lt;name&gt;_dubbed.mp4</span>)</span>
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={autoSeparate}
-                    disabled={busy}
-                    onChange={(event) => onAutoSeparateChange(event.target.checked)}
-                    className="h-3.5 w-3.5 accent-violet-500"
-                  />
-                  <span>Separate vocals &amp; SFX before transcribing</span>
                 </label>
               </div>
               {autoExport && (

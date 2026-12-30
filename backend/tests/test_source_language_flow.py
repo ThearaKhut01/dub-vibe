@@ -73,6 +73,12 @@ def transcribe_env(tmp_path, monkeypatch):
     monkeypatch.setattr(main.model_manager, 'ensure_selected_ready', lambda cb: ('fake-model', 'cpu'))
     media = tmp_path / 'movie.mp4'
     media.write_bytes(b'fake')
+
+    # These tests focus on language voting; skip the mandatory Demucs pass.
+    async def _no_separation(project_id: str, project: dict) -> None:
+        return None
+
+    monkeypatch.setattr(main, '_ensure_audio_separation', _no_separation)
     return media
 
 

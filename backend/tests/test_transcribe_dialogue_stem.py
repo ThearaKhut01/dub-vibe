@@ -54,9 +54,19 @@ def test_transcribe_uses_separated_dialogue_stem_when_present(tmp_path, monkeypa
         main.projects.pop(pid, None)
 
 
-def test_transcribe_falls_back_to_raw_media_without_stems(tmp_path, monkeypatch):
+def test_transcribe_automatically_separates_before_stt_without_stems(tmp_path, monkeypatch):
     seen, media, _vocals = _setup(tmp_path, monkeypatch)
-    pid = 'transcribe-no-stem'
+    separated_calls: list[str] = []
+    auto_vocals = tmp_path / 'auto-original-voices.wav'
+    auto_vocals.write_bytes(b'vocals')
+
+    async def fake_separate(project_id: str, project: dict) -> dict:
+        separated_calls.append(project_id)
+        project['stems'] = {'voices': str(auto_vocals)}
+        return {'project_id': project_id, 'status': 'ok'}
+
+    monkeypatch.setattr(main, '_separate_audio', fake_separate)
+    pid = 'transcribe-auto-separate'
     main.projects[pid] = {
         'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': str(media),
         'duration': '00:00:10', 'target_language': 'Khmer',
@@ -65,7 +75,34 @@ def test_transcribe_falls_back_to_raw_media_without_stems(tmp_path, monkeypatch)
     try:
         response = TestClient(main.app).post('/api/process/transcribe', json={'project_id': pid})
         assert response.status_code == 200, response.text
-        assert seen == [str(media)]
+        # Audio separation -> STT is mandatory: Demucs is triggered first and
+        # Whisper receives the extracted Original voice stem, never the raw mix.
+        assert separated_calls == [pid]
+        assert seen == [str(auto_vocals)]
+    finally:
+        main.projects.pop(pid, None)
+
+
+def test_transcribe_stops_when_required_separation_fails(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    seen, media, _vocals = _setup(tmp_path, monkeypatch)
+
+    async def failing_separate(project_id: str, project: dict) -> dict:
+        raise HTTPException(status_code=503, detail='Demucs model is not downloaded yet.')
+
+    monkeypatch.setattr(main, '_separate_audio', failing_separate)
+    pid = 'transcribe-separate-fails'
+    main.projects[pid] = {
+        'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': str(media),
+        'duration': '00:00:10', 'target_language': 'Khmer',
+        'segments': [], 'audio_segments': [],
+    }
+    try:
+        response = TestClient(main.app).post('/api/process/transcribe', json={'project_id': pid})
+        assert response.status_code == 503
+        assert 'Demucs model' in response.json()['detail']
+        assert seen == [], 'STT must not run before mandatory audio separation succeeds'
     finally:
         main.projects.pop(pid, None)
 

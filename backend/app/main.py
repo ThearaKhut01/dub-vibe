@@ -3802,17 +3802,13 @@ async def process_chunk(payload: ProcessingRequest) -> dict[str, Any]:
 _DEMUCS_RUN_LOCK = threading.Lock()
 
 
-@app.post('/api/process/separate')
-async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
-    """Split the original audio into a voice stem and a sound-effects/music bed.
+async def _separate_audio(project_id: str, project: dict[str, Any]) -> dict[str, Any]:
+    """Split the project's original audio into voice, music, and SFX stems.
 
-    After separation, exports use the bed as the original-audio source: the dub
-    replaces the original voices while effects and music stay intact (and the
-    auto-duck dips the bed under dub lines instead of the full soundtrack).
+    Shared by the manual separation endpoint and the mandatory
+    Audio separation -> STT step: after separation, transcription listens to
+    the Original voice stem and exports mix the music/SFX bed under the dub.
     """
-    project = projects.get(payload.project_id)
-    if project is None:
-        raise HTTPException(status_code=404, detail='Project not found')
     media_path = project.get('media_path')
     if not media_path or not Path(media_path).is_file():
         raise HTTPException(status_code=409, detail='Import a video before separating its audio')
@@ -3832,13 +3828,13 @@ async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
     if not ffmpeg:
         raise HTTPException(status_code=503, detail='FFmpeg must be installed and available on PATH to separate audio')
 
-    await emit_progress(payload.project_id, 'Separating audio', 5,
+    await emit_progress(project_id, 'Separating audio', 5,
                         'Extracting voice and sound effects from the original audio...',
                         engine='demucs')
-    update_project(payload.project_id, status='Processing')
+    update_project(project_id, status='Processing')
 
     loop = asyncio.get_running_loop()
-    stems_dir = DATA_ROOT / payload.project_id / 'stems'
+    stems_dir = DATA_ROOT / project_id / 'stems'
     stems_dir.mkdir(parents=True, exist_ok=True)
     work_dir = stems_dir / 'separate'
     await run_in_threadpool(shutil.rmtree, work_dir, True)
@@ -3861,7 +3857,7 @@ async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
                         self._last = percent
                         _emit_progress_from_thread(
                             loop,
-                            payload.project_id, 'Separating audio',
+                            project_id, 'Separating audio',
                             5 + int(90 * percent / 100),
                             f'Separating voice from sound effects: {percent}%...',
                             engine='demucs',
@@ -3919,12 +3915,12 @@ async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
     try:
         await run_in_threadpool(run_separation)
     except Exception as error:
-        update_project(payload.project_id, status='Ready')
+        update_project(project_id, status='Ready')
         raise HTTPException(status_code=500, detail=f'Audio separation failed: {error}') from error
 
     produced = list(work_dir.glob('**/vocals.wav'))
     if not produced:
-        update_project(payload.project_id, status='Ready')
+        update_project(project_id, status='Ready')
         raise HTTPException(status_code=500, detail='Audio separation produced no stems')
     stems_out = produced[0].parent
     voices_path = stems_dir / 'original-voices.wav'
@@ -3958,16 +3954,43 @@ async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
     try:
         await run_in_threadpool(_finalize_stems)
     except Exception as error:
-        update_project(payload.project_id, status='Ready')
+        update_project(project_id, status='Ready')
         raise HTTPException(status_code=500, detail=f'Audio separation failed: {error}') from error
 
     project['stems'] = {'voices': str(voices_path), 'music': str(music_path), 'sfx': str(sfx_path)}
-    persist_project(payload.project_id)
+    project['separated'] = True
+    persist_project(project_id)
     final_message = ('Voice, music, and sound effects separated. Exports now replace the original '
                      'dialogue with the dub while SFX/music stay on and duck under it.')
-    await emit_progress(payload.project_id, 'Separating audio', 100, final_message, engine='demucs')
-    update_project(payload.project_id, status='Ready')
-    return {'project_id': payload.project_id, 'status': 'ok', 'stems': project['stems'], 'message': final_message}
+    await emit_progress(project_id, 'Separating audio', 100, final_message, engine='demucs')
+    update_project(project_id, status='Ready')
+    return {'project_id': project_id, 'status': 'ok', 'stems': project['stems'], 'message': final_message}
+
+
+async def _ensure_audio_separation(project_id: str, project: dict[str, Any]) -> None:
+    """Mandatory Audio separation -> STT gate.
+
+    Transcription must always read the Demucs "Original voice" stem. If the
+    project has not been separated yet (or its stem vanished after a media
+    change), Demucs runs automatically before STT starts.
+    """
+    if _dialogue_stem(project) is not None:
+        return
+    await _separate_audio(project_id, project)
+
+
+@app.post('/api/process/separate')
+async def process_separate(payload: ProcessingRequest) -> dict[str, Any]:
+    """Split the original audio into a voice stem and a sound-effects/music bed.
+
+    After separation, exports use the bed as the original-audio source: the dub
+    replaces the original voices while effects and music stay intact (and the
+    auto-duck dips the bed under dub lines instead of the full soundtrack).
+    """
+    project = projects.get(payload.project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    return await _separate_audio(payload.project_id, project)
 
 
 _MAJORITY_SHARE = 0.6
@@ -4218,6 +4241,11 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
     if not media_path or not Path(media_path).is_file():
         raise HTTPException(status_code=409, detail='Import a video before transcribing')
 
+    # Audio separation -> STT is mandatory: run Demucs first when needed and
+    # transcribe from the extracted Original voice stem, never the raw mix.
+    await _ensure_audio_separation(payload.project_id, project)
+    dialogue_stem = _dialogue_stem(project)
+
     _transcribe_cancelled.discard(payload.project_id)
     should_cancel = lambda: payload.project_id in _transcribe_cancelled  # noqa: E731
 
@@ -4258,7 +4286,6 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
             detail=f'Transcription model "{model_id}" failed to prepare: {error}',
         ) from error
 
-    dialogue_stem = _dialogue_stem(project)
     await emit_progress(
         payload.project_id, 'Transcribing', 18,
         (f'Detecting speech from separated vocals · model {model_id} · {device_label}...'
