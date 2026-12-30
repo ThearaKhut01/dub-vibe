@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Loader2, Mic, Plus, Trash2, AlertTriangle, Sparkles } from 'lucide-react';
+import { ChevronDown, ChevronUp, Loader2, MessageSquare, Mic, Plus, Trash2, AlertTriangle, Sparkles } from 'lucide-react';
 import type { TimelineSegment } from '../types';
 import { useStudioStore } from '../store/useStudioStore';
 
@@ -28,6 +28,7 @@ interface DubbingTrackEditorProps {
   onMeasureMaxHeight?: () => void;
   onSeek: (time: number) => void;
   onNotice: (message: string) => void;
+  onOpenWebGemini?: () => void;
 }
 
 function formatTimecode(seconds: number): string {
@@ -50,6 +51,7 @@ export function DubbingTrackEditor({
   onMeasureMaxHeight,
   onSeek,
   onNotice,
+  onOpenWebGemini,
 }: DubbingTrackEditorProps) {
   const generateSegmentAudio = useStudioStore((state) => state.generateSegmentAudio);
   const detectSegmentGenders = useStudioStore((state) => state.detectSegmentGenders);
@@ -303,6 +305,16 @@ export function DubbingTrackEditor({
               aria-label="Dubbing track height"
             />
           </label>
+          {onOpenWebGemini && (
+            <button
+              type="button"
+              onClick={onOpenWebGemini}
+              className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20"
+              title="Free assisted translation via gemini.google.com (Copy prompt & paste reply)"
+            >
+              <MessageSquare size={12} /> Web Gemini Chat
+            </button>
+          )}
           {detectAllButton}
           <button
             onClick={() => addSegmentAfter(null)}
@@ -372,6 +384,14 @@ export function DubbingTrackEditor({
                       <td className="px-2 py-2 font-mono text-slate-500 whitespace-nowrap">{(segment.end - segment.start).toFixed(2)}s</td>
                       <td className="px-2 py-2" onClick={(event) => event.stopPropagation()}>
                         <div className="flex items-start gap-2">
+                          {segment.leak_warning && (
+                            <span
+                              className="mt-1 inline-flex shrink-0 text-amber-300"
+                              title="Possible Thai/CJK script leak in this Khmer translation"
+                            >
+                              <AlertTriangle size={13} />
+                            </span>
+                          )}
                           <textarea
                             value={draft}
                             onChange={(event) => setDrafts((current) => ({ ...current, [segment.id]: event.target.value }))}

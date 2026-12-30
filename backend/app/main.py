@@ -1143,6 +1143,12 @@ async def provider_keys_status() -> dict[str, Any]:
         'key_count': 0,
         'keys': [],
     }
+    # Manual copy/paste mode: no key, no browser session, always ready.
+    status['web_gemini'] = {
+        'has_key': True,
+        'key_count': 0,
+        'keys': [],
+    }
     return status
 
 
@@ -2000,6 +2006,8 @@ async def update_segment(project_id: str, segment_id: str, payload: SegmentUpdat
         audio_stale = True
     if payload.gender is not None:
         segment['gender'] = payload.gender
+    if payload.leak_warning is not None:
+        segment['leak_warning'] = bool(payload.leak_warning)
     new_start = float(payload.start) if payload.start is not None else None
     new_end = float(payload.end) if payload.end is not None else None
     if new_start is not None:
@@ -4587,6 +4595,16 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
     segments = project.get('segments', [])
     if not segments:
         raise HTTPException(status_code=409, detail='Transcribe the imported video before translating')
+
+    if payload.translation_provider == 'web_gemini':
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                'Web Gemini Chat is manual Copy/Paste. Open Web Gemini Chat from the Dubbing Track '
+                'or choose an automated provider (Local Web Gemini, Gemini API, OpenAI, Google Translate) '
+                'for automatic translation.'
+            ),
+        )
 
     project['target_language'] = payload.target_language or project.get('target_language') or 'Khmer'
     await emit_progress(payload.project_id, 'Translating', 52, 'Interpreting with global terminology context...')

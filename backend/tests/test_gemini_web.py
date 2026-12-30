@@ -623,4 +623,80 @@ def test_conversation_reuses_one_browser_session_and_one_chat_across_batches(mon
     assert len(navigations) == 2, '1 initial chat for turns 1-3, then 1 fresh chat rotation on turn 4'
 
 
+def test_web_gemini_copy_paste_prompt_has_khmer_rules_and_tags() -> None:
+    segments = [
+        SimpleNamespace(source_text='Hello everyone', gender='Female', gender_source='model'),
+        SimpleNamespace(source_text='Welcome back', gender='Male', gender_source='pitch'),
+        SimpleNamespace(source_text='Bye', gender='male', gender_source='default'),
+    ]
+
+    prompt = gemini_web.build_web_gemini_prompt(segments, target_lang='km')
+
+    assert '[1] Hello everyone  [speaker: female]' in prompt
+    assert '[2] Welcome back  [speaker: male]' in prompt
+    assert '[3] Bye  [speaker: unknown]' in prompt
+    assert 'Use Khmer (Cambodian) Unicode letters' in prompt
+    assert 'NEVER guess or change the speaker\'s gender' in prompt
+    assert 'Do NOT include the [speaker: ...] tags in your translated output.' in prompt
+    assert 'Khmer khan "។"' in prompt
+    assert 'Never start a line with "..."' in prompt
+    assert 'concise for dubbing' in prompt
+    assert 'same count and order' in prompt
+    assert 'JSON array of 3 translated strings' in prompt
+
+
+def test_web_gemini_parser_accepts_all_copy_paste_shapes() -> None:
+    assert gemini_web.parse_web_gemini_reply(
+        '```json\n["សួស្តី", "លាហើយ"]\n```', 2,
+    ) == ['សួស្តី', 'លាហើយ']
+    assert gemini_web.parse_web_gemini_reply(
+        'Here you go:\n["សួស្តី", "លាហើយ"]\nEnjoy!', 2,
+    ) == ['សួស្តី', 'លាហើយ']
+    assert gemini_web.parse_web_gemini_reply('["សួស្តី", "លាហើយ"]', 2) == ['សួស្តី', 'លាហើយ']
+    assert gemini_web.parse_web_gemini_reply('[1] សួស្តី\n[2] លាហើយ', 2) == ['សួស្តី', 'លាហើយ']
+    assert gemini_web.parse_web_gemini_reply('1. សួស្តី\n2) លាហើយ', 2) == ['សួស្តី', 'លាហើយ']
+    assert gemini_web.parse_web_gemini_reply('1- សួស្តី\n2: លាហើយ', 2) == ['សួស្តី', 'លាហើយ']
+    assert gemini_web.parse_web_gemini_reply('សួស្តី\nលាហើយ', 2) == ['សួស្តី', 'លាហើយ']
+    assert gemini_web.parse_web_gemini_reply('```\nសួស្តី\n\nលាហើយ\n```', 2) == ['សួស្តី', 'លាហើយ']
+    with pytest.raises(ValueError, match='Expected 2 translated lines, got 1'):
+        gemini_web.parse_web_gemini_reply('["សួស្តី"]', 2)
+    with pytest.raises(ValueError, match='Expected 2 translated lines'):
+        gemini_web.parse_web_gemini_reply('1. សួស្តី', 2)
+
+
+def test_web_gemini_apply_strips_tags_and_flags_khmer_script_leaks() -> None:
+    segments = [
+        SimpleNamespace(source_text='Hello', translated_text='', leak_warning=True),
+        SimpleNamespace(source_text='Thanks', translated_text='', leak_warning=False),
+        SimpleNamespace(source_text='Bye', translated_text='', leak_warning=False),
+    ]
+
+    result, warnings = gemini_web.apply_web_gemini_reply(
+        segments,
+        '["សួស្តី  [speaker: female]", "ขอบคุณ", "再见"]',
+        target_lang='km',
+    )
+
+    assert result is segments
+    assert [seg.translated_text for seg in segments] == ['សួស្តី', 'ขอบคุณ', '再见']
+    assert [seg.leak_warning for seg in segments] == [False, True, True]
+    assert warnings == 2
+
+    dict_segments = [{'source_text': 'Hi', 'translated_text': '', 'leak_warning': False}]
+    updated, dict_warnings = gemini_web.apply_web_gemini_reply(
+        dict_segments, '1. សួស្តី  [Speaker: MALE]', target_lang='Khmer',
+    )
+    assert updated[0]['translated_text'] == 'សួស្តី'
+    assert updated[0]['leak_warning'] is False
+    assert dict_warnings == 0
+
+
+def test_web_gemini_provider_is_registered_as_ready_copy_paste() -> None:
+    from backend.app import providers
+
+    rows = {row['id']: row for row in providers.get_provider_status()}
+    assert rows['web_gemini']['name'] == 'Web Gemini Chat (Free Copy / Paste)'
+    assert rows['web_gemini']['connected'] is True
+
+
 

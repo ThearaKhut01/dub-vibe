@@ -89,7 +89,7 @@ class ProcessingRequest(BaseModel):
     beam_size: int = Field(default=5, ge=1, le=10)
     word_timestamps: bool = True
     # Translation engine: which provider goes first (the chain still falls back).
-    translation_provider: str = 'auto'   # auto | qwen | nllb | argos | google | gemini | openai | codecraft | gemini_web
+    translation_provider: str = 'auto'   # auto | qwen | nllb | argos | google | gemini | openai | codecraft | gemini_web | web_gemini
     # Ignore both the saved translations on the segments and the translation
     # memory: every line goes to the engine again (used to force a fresh run).
     retranslate: bool = False
@@ -155,6 +155,7 @@ class SegmentUpdate(BaseModel):
     start: float | None = Field(default=None, ge=0)
     end: float | None = Field(default=None, ge=0)
     gender: Literal['Male', 'Female'] | None = None
+    leak_warning: bool | None = None
 
 
 class SegmentSplit(BaseModel):

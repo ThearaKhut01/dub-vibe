@@ -4577,6 +4577,14 @@ def get_provider_status() -> list[dict]:
             'fallback': CustomAPITranslationProvider.is_available(),
         },
         {
+            'id': 'web_gemini',
+            'name': 'Web Gemini Chat (Free Copy / Paste)',
+            'mode': 'FREE ONLINE',
+            'connected': True,
+            'primary': False,
+            'fallback': False,
+        },
+        {
             'id': 'speaker-diarization',
             'name': 'Speaker Detection',
             'mode': 'LOCAL AI',

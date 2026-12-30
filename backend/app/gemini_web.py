@@ -15,6 +15,7 @@ what the Live tab draws.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import random
 import re
 import threading
@@ -31,6 +32,7 @@ from backend.app.providers import (
     _resolve_lang_code,
     _translation_script_ok,
     build_gender_instruction,
+    foreign_script_leaks,
     segment_gender_hint,
 )
 
@@ -167,12 +169,100 @@ def strip_echoed_speaker_tag(value: str) -> str:
     return _SPEAKER_TAG_SUFFIX.sub('', str(value or '')).strip()
 
 
-def apply_web_gemini_reply(reply: str) -> str:
-    """Strip echoed ``[speaker: ...]`` suffixes from a Web Gemini reply."""
+_FENCE_LINE = re.compile(r'^\s*```[A-Za-z0-9_-]*\s*$')
+_NUMBERED_WEB = re.compile(
+    r'^\s*(?:\[(\d{1,4})\]|(\d{1,4})\s*[.)\]:-])\s*(.+?)\s*$'
+)
+
+
+def _strip_echoed_speaker_tags_in_block(text: str) -> str:
     return '\n'.join(
         _SPEAKER_TAG_SUFFIX.sub('', line).rstrip()
-        for line in str(reply or '').splitlines()
+        for line in str(text or '').splitlines()
     )
+
+
+def parse_web_gemini_reply(raw_text: str, expected_count: int) -> list[str]:
+    """Parse a copy-paste Gemini reply into exactly ``expected_count`` strings.
+
+    Accepts a JSON array (bare, fenced, or surrounded by prose), numbered lines
+    in the common shapes (``[1] ...``, ``1. ...``, ``1) ...``, ``1- ...``,
+    ``1: ...``), or exactly N plain non-empty lines. Raises ValueError when the
+    reply has a different number of usable lines.
+    """
+    text = _ZERO_WIDTH.sub('', str(raw_text or '')).strip()
+    if not text:
+        raise ValueError(f'Expected {expected_count} translated lines, got 0.')
+
+    # 1) JSON array anywhere in the reply. raw_decode lets prose/fences wrap it
+    # without accepting a random bracketed sentence as a translation array.
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'\[', text):
+        try:
+            candidate, _end = decoder.raw_decode(text[match.start():])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, list) and all(isinstance(item, str) for item in candidate):
+            if len(candidate) != expected_count:
+                raise ValueError(
+                    f'Expected {expected_count} translated lines, got {len(candidate)}.'
+                )
+            return [str(item).strip() for item in candidate]
+
+    # 2) Fence lines are never translations; numbered lines win over plain text.
+    body_lines = [line for line in text.splitlines() if not _FENCE_LINE.match(line)]
+    numbered: list[str] = []
+    for line in body_lines:
+        match = _NUMBERED_WEB.match(line)
+        if match:
+            numbered.append(match.group(3).strip())
+    if numbered:
+        if len(numbered) != expected_count:
+            raise ValueError(
+                f'Expected {expected_count} translated lines, got {len(numbered)}.'
+            )
+        return numbered
+
+    # 3) Exactly N plain non-empty lines.
+    plain = [line.strip() for line in body_lines if line.strip()]
+    if len(plain) != expected_count:
+        raise ValueError(
+            f'Expected {expected_count} translated lines, got {len(plain)}.'
+        )
+    return plain
+
+
+def _set_segment_field(segment: Any, name: str, value: Any) -> None:
+    if isinstance(segment, dict):
+        segment[name] = value
+    else:
+        setattr(segment, name, value)
+
+
+def apply_web_gemini_reply(segments: Any, raw_text: str | None = None, target_lang: str = 'km') -> Any:
+    """Apply a copy-paste Gemini reply to segments.
+
+    Legacy one-argument call: ``apply_web_gemini_reply(reply)`` strips echoed
+    ``[speaker: ...]`` suffixes. Segment call:
+    ``apply_web_gemini_reply(segments, raw_text, target_lang="km")`` returns
+    ``(segments, warnings_count)`` after parsing, stripping echoed tags, writing
+    ``translated_text`` and flagging Khmer mixed-script leaks.
+    """
+    if raw_text is None and isinstance(segments, str):
+        return _strip_echoed_speaker_tags_in_block(segments)
+    segment_list = segments if isinstance(segments, list) else list(segments)
+    translations = parse_web_gemini_reply(str(raw_text or ''), len(segment_list))
+    is_khmer = _resolve_lang_code(str(target_lang or 'km')) == 'km'
+    warnings = 0
+    for index, segment in enumerate(segment_list):
+        clean = strip_echoed_speaker_tag(translations[index])
+        _set_segment_field(segment, 'translated_text', clean)
+        if is_khmer and foreign_script_leaks(clean, str(target_lang or 'km')):
+            _set_segment_field(segment, 'leak_warning', True)
+            warnings += 1
+        else:
+            _set_segment_field(segment, 'leak_warning', False)
+    return segment_list, warnings
 
 
 def _prompt_line_text(item: Any) -> str:
@@ -292,14 +382,66 @@ def build_batch_prompt(lines: list[Any], target_language: str = 'Khmer', source_
     )
 
 
-def build_web_gemini_prompt(lines: list[Any], target_language: str = 'Khmer', source_language: str = '',
+def build_web_gemini_prompt(segments: list[Any], target_lang: str = 'km',
+                            source_language: str = '',
                             glossary: str = '', cues: list[tuple[float, float]] | None = None,
                             context: list[str] | None = None, strict: bool = False,
-                            gender_hints: list[str] | None = None) -> str:
-    """Named alias for the copy-paste Web Gemini prompt builder."""
-    return build_batch_prompt(
-        lines, target_language, source_language, glossary,
-        cues=cues, context=context, strict=strict, gender_hints=gender_hints,
+                            gender_hints: list[str] | None = None,
+                            *, target_language: str | None = None) -> str:
+    """Prompt for manual copy/paste into gemini.google.com.
+
+    Each input line ends with a ``[speaker: male|female|unknown]`` tag from
+    voice detection (default-source or missing gender -> ``unknown``). The
+    output instruction asks for a JSON array of strings or numbered lines.
+    """
+    target = str(target_language or target_lang or 'km')
+    segment_list = list(segments)
+    hints = _batch_hints(segment_list, gender_hints)
+    if hints is None:
+        hints = [
+            segment_gender_hint(item) if not isinstance(item, (str, bytes)) else 'unknown'
+            for item in segment_list
+        ]
+    lines = [_prompt_line_text(item) for item in segment_list]
+    label = _language_label(target) or 'Khmer'
+    code = _resolve_lang_code(target)
+    numbered = '\n'.join(
+        f'[{index + 1}] {line}  [speaker: {hint}]'
+        for index, (line, hint) in enumerate(zip(lines, hints))
+    )
+    gender_rules = (
+        '- Each input line ends with a [speaker: male|female|unknown] tag from voice detection. '
+        'NEVER guess or change the speaker\'s gender: use the tagged gender for pronouns, '
+        'grammatical gender, titles, and address terms in the translation. If the tag is '
+        '\'unknown\', do not invent a gender; use neutral wording where possible.\n'
+        '- Do NOT include the [speaker: ...] tags in your translated output.'
+    )
+    if code == 'km':
+        script_rules = (
+            '- Use Khmer (Cambodian) Unicode letters (U+1780–U+17FF). Write natural spoken Khmer (Cambodian script), 100% pure Khmer output only.\n'
+            '- NEVER use Thai, Chinese, Japanese, or Korean characters.\n'
+            '- Put natural spaces between clauses and phrases (not between every word).\n'
+            '- End statements with the Khmer khan "។" (no space before it).\n'
+            '- Never start a line with "...".\n'
+            '- Keep every line concise for dubbing.'
+        )
+    else:
+        guard = _script_guard(target)
+        script_rules = (
+            f'- Write natural spoken {label} only.'
+            + (f' {guard}' if guard else '')
+            + '\n- Keep every line concise for dubbing.'
+        )
+    glossary_line = f'\n- Use these term translations exactly: {str(glossary).strip()}' if str(glossary or '').strip() else ''
+    return (
+        f'Translate the subtitle lines below into {label} for dubbing.\n\n'
+        'Rules:\n'
+        f'{script_rules}\n'
+        f'{gender_rules}{glossary_line}\n'
+        '- Keep the exact same count and order as the input lines: never merge, skip, or reorder lines.\n'
+        f'- Reply ONLY with a valid JSON array of {len(lines)} translated strings '
+        f'(or numbered [1]..[{len(lines)}] lines), no extra explanation.\n\n'
+        f'Input:\n{numbered}'
     )
 
 

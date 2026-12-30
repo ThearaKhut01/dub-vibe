@@ -53,6 +53,10 @@ export interface TimelineSegment {
   path?: string;
   /** Speaker gender chosen for this line's voice in the Dubbing Track editor. */
   gender?: 'Male' | 'Female';
+  /** Where the gender came from; "default" means it was never detected. */
+  gender_source?: string;
+  /** Set by manual Web Gemini apply when a Khmer line contains Thai/CJK characters. */
+  leak_warning?: boolean;
   /** Generated clip length compared with its time slot (set after audio generation). */
   fit?: { clip_seconds: number | null; slot_seconds: number; overrun_seconds: number; fits: boolean };
 }

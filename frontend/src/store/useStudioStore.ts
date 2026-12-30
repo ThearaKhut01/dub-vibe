@@ -75,7 +75,7 @@ interface StudioState {
    * preview discards audio elements holding the previous clip.
    */
   dubAudioVersion: number;
-  providerKeys: Record<'gemini' | 'openai' | 'codecraft' | 'custom' | 'gemini_web', ProviderKeyStatus>;
+  providerKeys: Record<'gemini' | 'openai' | 'codecraft' | 'custom' | 'gemini_web' | 'web_gemini', ProviderKeyStatus>;
   customApi: CustomApiConfig | null;
   /** Chrome profiles detected on this PC (null until the panel first asks). */
   chromeProfiles: ChromeProfilesSnapshot | null;
@@ -134,12 +134,12 @@ interface StudioState {
   deleteCudaPack: () => Promise<void>;
   detectSpeakers: () => Promise<{ speakers: string[]; message: string }>;
   cutRange: (start: number, end: number, mode: 'remove' | 'keep') => Promise<{ message: string }>;
-  patchSegmentLocal: (segmentId: string, patch: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female' }) => void;
+  patchSegmentLocal: (segmentId: string, patch: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female'; leak_warning?: boolean }) => void;
   updateSegment: (
     projectId: string,
     segmentId: string,
-    patch: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female' },
-    rollbackPrevious?: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female' },
+    patch: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female'; leak_warning?: boolean },
+    rollbackPrevious?: { text?: string; translation?: string; start?: number; end?: number; gender?: 'Male' | 'Female'; leak_warning?: boolean },
   ) => Promise<void>;
   splitSegment: (projectId: string, segmentId: string, at: number) => Promise<void>;
   mergeSegmentWithNext: (projectId: string, segmentId: string) => Promise<void>;
@@ -340,6 +340,8 @@ const workspaceToPatch = (workspace: WorkspacePayload, state: StudioState) => ({
     voice: String(segment.voice ?? 'Male Voice A'),
     color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
     gender: genderOf(segment.gender),
+    gender_source: segment.gender_source ? String(segment.gender_source) : undefined,
+    leak_warning: Boolean(segment.leak_warning),
   })),
   dubAudioSegments: mapDubAudioSegments(workspace.audio_segments),
   workflowSteps: initialWorkflowSteps.map((baseStep) => {
@@ -533,7 +535,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   genderModel: null,
   genderXlsr53Model: null,
   cudaPack: null,
-  providerKeys: { gemini: { has_key: false }, openai: { has_key: false }, codecraft: { has_key: false }, custom: { has_key: false }, gemini_web: { has_key: false } },
+  providerKeys: { gemini: { has_key: false }, openai: { has_key: false }, codecraft: { has_key: false }, custom: { has_key: false }, gemini_web: { has_key: false }, web_gemini: { has_key: true } },
   customApi: null,
   chromeProfiles: null,
   translationCache: null,
@@ -939,7 +941,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     // `rollbackPrevious` with the true pre-edit values.
     const before = get().transcript.find((segment) => segment.id === segmentId);
     const previous = rollbackPrevious ?? (before
-      ? { translation: before.translation, text: before.text, start: before.start, end: before.end, gender: before.gender }
+      ? { translation: before.translation, text: before.text, start: before.start, end: before.end, gender: before.gender, leak_warning: before.leak_warning }
       : null);
     get().patchSegmentLocal(segmentId, patch);
     let response: Response;
@@ -1192,7 +1194,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   refreshVoiceConfig: async () => {
     try {
       const [keys, capabilities, customConfig] = await Promise.all([
-        readJson<Record<'gemini' | 'openai' | 'codecraft' | 'custom' | 'gemini_web', ProviderKeyStatus>>('/api/providers/keys').catch(() => null),
+        readJson<Record<'gemini' | 'openai' | 'codecraft' | 'custom' | 'gemini_web' | 'web_gemini', ProviderKeyStatus>>('/api/providers/keys').catch(() => null),
         readJson<Record<string, { voices: Array<{ id: string; style: string }>; emotions: string[]; style_control: boolean; khmer_supported: boolean; languages: string[]; default_model: string; label: string; installed?: boolean; voices_by_language?: Record<string, Array<{ id: string; label: string; voice: string; gender: string }>> }> & { emotions?: string[] }>('/api/tts/capabilities').catch(() => null),
         readJson<CustomApiConfig>('/api/providers/custom/config').catch(() => null),
       ]);
@@ -1977,6 +1979,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
                     : (options?.voice ?? (index % 2 === 0 ? 'Male Voice A' : 'Female Voice B')),
                 color: index % 2 === 0 ? '#38bdf8' : '#a78bfa',
                 gender: detectedGender,
+                gender_source: segment.gender_source ? String(segment.gender_source) : undefined,
+                leak_warning: false,
               };
             })
             : workflow === 'translate' && Array.isArray(payload.translation)

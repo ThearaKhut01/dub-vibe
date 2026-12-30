@@ -37,6 +37,7 @@ import {
   KeyRound,
   Globe,
   Activity,
+  MessageSquare,
   X,
 } from 'lucide-react';
 import { fetchWithTimeout, useStudioStore, type LocalPickedVideo } from './store/useStudioStore';
@@ -53,6 +54,7 @@ import StorageCleanerPanel from './components/StorageCleanerPanel';
 import { DesignBar } from './components/DesignBar';
 import { PreviewCanvas, DubbedPreviewFrame } from './components/PreviewCanvas';
 import { DubbingTrackEditor } from './components/DubbingTrackEditor';
+import { WebGeminiAssistDialog, type WebGeminiApplyRow } from './components/WebGeminiAssistDialog';
 import { TimelineEditor } from './components/TimelineEditor';
 import { VoxCpmGpuRuntimeCard, VoxCpmOnnxGpuRuntimeCard, VoxCpmStudioModal } from './components/VoxCpmStudioPanel';
 import {
@@ -322,6 +324,7 @@ function App() {
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
   const [showClearAllConfirm, setShowClearAllConfirm] = useState(false);
   const [showApiKeys, setShowApiKeys] = useState(false);
+  const [showWebGeminiAssist, setShowWebGeminiAssist] = useState(false);
   const [showVoxCpmStudio, setShowVoxCpmStudio] = useState(false);
   const [showMultiVideo, setShowMultiVideo] = useState(false);
   const [multiVideoMode, setMultiVideoMode] = useState<'batch' | 'merge'>('batch');
@@ -1076,9 +1079,10 @@ function App() {
   const hasMedia = Boolean(importedFile || project.hasMedia);
   // The engine picker offers a provider when its single saved key exists; the
   // browser engine is "ready" when a Chrome profile is selected instead.
-  const engineReady = (provider: 'gemini' | 'openai' | 'codecraft' | 'gemini_web'): boolean =>
-    Boolean(providerKeys[provider]?.has_key);
-  const engineSuffix = (provider: 'gemini' | 'openai' | 'codecraft' | 'gemini_web'): string => {
+  const engineReady = (provider: 'gemini' | 'openai' | 'codecraft' | 'gemini_web' | 'web_gemini'): boolean =>
+    provider === 'web_gemini' ? true : Boolean(providerKeys[provider]?.has_key);
+  const engineSuffix = (provider: 'gemini' | 'openai' | 'codecraft' | 'gemini_web' | 'web_gemini'): string => {
+    if (provider === 'web_gemini') return ' — Copy/Paste';
     if (provider === 'gemini_web') {
       return providerKeys.gemini_web?.has_key
         ? ' — Chrome profile ready'
@@ -1354,6 +1358,10 @@ function App() {
   };
 
   const handleStartBatchDub = async () => {
+    if (translationProvider === 'web_gemini') {
+      setNotice('Web Gemini Chat is manual copy/paste — select an automated provider (Local Web Gemini, Gemini API, OpenAI, Google Translate) for Batch Queue.');
+      return;
+    }
     const snapshot = multiVideoItems.filter((item) => item.status === 'queued');
     if (!snapshot.length || batchRunning) return;
     resetWorkspaceUi();
@@ -1676,8 +1684,51 @@ function App() {
     }
   };
 
+  const openWebGeminiAssist = () => {
+    const fresh = useStudioStore.getState();
+    if (!fresh.transcript.length) {
+      setNotice('No Segments Yet — run Transcribe first.');
+      return;
+    }
+    setShowWebGeminiAssist(true);
+  };
+
+  const handleApplyWebGemini = async (rows: WebGeminiApplyRow[], warningsCount: number) => {
+    const projectId = useStudioStore.getState().project.id;
+    if (!projectId) throw new Error('No active project.');
+    await Promise.all(rows.map((row) => updateSegment(projectId, row.segmentId, {
+      translation: row.translation,
+      leak_warning: row.leakWarning,
+    })));
+    const state = useStudioStore.getState();
+    // Autosave the refreshed track so a reload keeps the pasted translations.
+    localStorage.setItem('dubvibe-project', JSON.stringify({
+      project: state.project,
+      transcript: state.transcript,
+      workflowSteps: state.workflowSteps,
+    }));
+    localStorage.setItem('dubvibe-project-id', state.project.id);
+    useStudioStore.setState((current) => ({
+      project: { ...current.project, status: 'Ready' },
+      workflowSteps: current.workflowSteps.map((step) => step.id === 'translate'
+        ? { ...step, status: 'Completed' as const, detail: `Web Gemini Chat applied ${rows.length} line(s)`, progress: 100 }
+        : step),
+    }));
+    const warningText = warningsCount > 0
+      ? ` ${warningsCount} mixed-script warning${warningsCount === 1 ? '' : 's'} flagged — check the amber markers.`
+      : '';
+    appendLog(`Web Gemini Chat applied ${rows.length} line(s).${warningText}`, warningsCount > 0 ? 'info' : 'success');
+    setNotice(`Web Gemini Chat applied ${rows.length} line(s).${warningText}`);
+    setShowWebGeminiAssist(false);
+  };
+
   const handleWorkflow = async (action: string) => {
     if (busy) return;
+    if (action === 'Translate' && translationProvider === 'web_gemini') {
+      // Manual copy/paste mode: never start the background translator worker.
+      openWebGeminiAssist();
+      return;
+    }
     if (!hasMedia) {
       setNotice('Import a video before running this step.');
       return;
@@ -2143,6 +2194,10 @@ function App() {
 
   const handleStartDub = async (options?: { forceStart?: boolean }) => {
     if (busy && !options?.forceStart) return;
+    if (translationProvider === 'web_gemini') {
+      setNotice('Web Gemini Chat is manual copy/paste — select an automated provider (Local Web Gemini, Gemini API, OpenAI, Google Translate) for Auto Dub.');
+      return;
+    }
     // Read fresh store state so callers like handleMergeMultiVideos (which create +
     // merge a project right before invoking handleStartDub in the same render turn)
     // never read stale closure values for hasMedia, videoChunks, or separated.
@@ -2882,6 +2937,15 @@ function App() {
                 </button>
               ))}
               <button
+                type="button"
+                onClick={openWebGeminiAssist}
+                disabled={busy}
+                title="Free assisted translation via gemini.google.com (Copy prompt & paste reply)"
+                className="inline-flex items-center gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-sm font-medium text-sky-200 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <MessageSquare size={15} /> Web Gemini Chat
+              </button>
+              <button
                 onClick={() => void handleQualityCheck()}
                 disabled={qualityBusy || !project.id}
                 className="ml-auto inline-flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200 hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-40"
@@ -3376,6 +3440,7 @@ function App() {
                   onMeasureMaxHeight={measureWorkflowCard}
                   onSeek={seekTo}
                   onNotice={setNotice}
+                  onOpenWebGemini={openWebGeminiAssist}
                 />
               )}
 
@@ -3671,6 +3736,9 @@ function App() {
                   <option value="gemini_web" disabled={!engineReady('gemini_web')}>
                     Gemini web (Chrome profile){engineSuffix('gemini_web')}
                   </option>
+                  <option value="web_gemini">
+                    Web Gemini Chat (Free Copy / Paste){engineSuffix('web_gemini')}
+                  </option>
                   <option value="custom" disabled={!customApi?.configured}>
                     Custom API (online){customApi?.configured
                       ? ` — ${customApi.primary || customApi.model}${customApi.models.length > 1 ? ` +${customApi.models.length - 1} fallback` : ''}`
@@ -3682,6 +3750,8 @@ function App() {
                     ? 'Paid engine: every translated line is a billed API request. Uses the same key as the voice engine.'
                     : translationProvider === 'codecraft'
                       ? 'CodeCraft free tier: 1M tokens/month, no card required. Translation only — it has no voice engine.'
+                      : translationProvider === 'web_gemini'
+                        ? 'Web Gemini Chat: free manual Copy/Paste — builds the prompt, opens gemini.google.com, and applies your pasted reply with Khmer mixed-script checks. No API key, no network request from the app.'
                       : translationProvider === 'gemini_web'
                         ? 'Gemini web: one Chrome window types a batch of subtitle lines into gemini.google.com and reads the answer. Signed-in profile only, nothing is uploaded, and it runs one batch at a time.'
                       : translationProvider === 'custom'
@@ -3689,7 +3759,9 @@ function App() {
                         : translationProvider === 'qwen'
                         ? 'Local and free: Qwen3 4B only. If it cannot start, translation stops with an error — Google is never contacted.'
                         : 'Auto tries Qwen3 4B (local) first, then Argos, then Google Translate. Online API keys are only used when you pick that engine.'}
-                  {' '}A line that fails moves to the next engine in this chain.
+                  {translationProvider !== 'web_gemini' && (
+                    <> A line that fails moves to the next engine in this chain.</>
+                  )}
                 </p>
                 <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500">
                   <label className="flex items-center gap-1.5" title="Ignore the saved translations and the memory for this run">
@@ -6081,6 +6153,16 @@ function App() {
           <span>Auto-Fix failed: {fixError}</span>
           <button onClick={() => setFixError(null)} className="text-slate-500 hover:text-slate-400">✕</button>
         </div>
+      )}
+
+      {showWebGeminiAssist && transcript.length > 0 && (
+        <WebGeminiAssistDialog
+          segments={transcript}
+          targetLanguage={targetLanguage}
+          appName="DubVibe Studio"
+          onClose={() => setShowWebGeminiAssist(false)}
+          onApply={handleApplyWebGemini}
+        />
       )}
 
       <MultiVideoModal
