@@ -874,6 +874,7 @@ class GoogleTranslateProvider(TranslationProvider):
         tone: str = 'natural and consistent',
         usage: dict[str, int] | None = None,
         meta: dict[str, Any] | None = None,
+        gender_hints: list[str] | None = None,
     ) -> list[str | None]:
         """Translate lines in ~15-line newline-joined groups to cut requests by ~10-15x.
 
@@ -995,10 +996,70 @@ def translation_target_label(target_language: str) -> tuple[str, str]:
     return name, name
 
 
+def _segment_field(seg: Any, key: str) -> Any:
+    if isinstance(seg, dict):
+        return seg.get(key)
+    return getattr(seg, key, None)
+
+
+def segment_gender_hint(seg: Any) -> str:
+    """Voice-detected speaker gender for a subtitle segment: male/female/unknown.
+
+    ``gender_source == 'default'`` means no detector ever ran (segments are
+    created with gender='male' and gender_source='default'), so it must never
+    steer translation grammar. Model/neighbor/pitch/manual/forced are trusted.
+    """
+    gender = str(_segment_field(seg, 'gender') or '').strip().lower()
+    source = str(_segment_field(seg, 'gender_source') or '').strip().lower()
+    if source == 'default' or gender not in ('male', 'female'):
+        return 'unknown'
+    return gender
+
+
+def _normalise_gender_hint(value: Any) -> str:
+    hint = str(value or '').strip().lower()
+    return hint if hint in ('male', 'female', 'unknown') else 'unknown'
+
+
+def _valid_gender_hints(gender_hints: Any, count: int) -> list[str] | None:
+    """Sanitised hints when one-per-line was provided, else None."""
+    if gender_hints is None:
+        return None
+    try:
+        hints = list(gender_hints)
+    except TypeError:
+        return None
+    if len(hints) != count:
+        return None
+    return [_normalise_gender_hint(hint) for hint in hints]
+
+
+def build_gender_instruction(gender_hints: list[str] | None,
+                             ids: list[int] | None = None) -> str:
+    """The prompt clause mapping each input line to its trusted gender tag."""
+    if not gender_hints:
+        return ''
+    hints = [_normalise_gender_hint(hint) for hint in gender_hints]
+    identifiers = (
+        list(ids) if ids is not None and len(ids) == len(hints)
+        else list(range(1, len(hints) + 1))
+    )
+    tag_list = '[' + ', '.join(
+        f'{identifier}:{hint}' for identifier, hint in zip(identifiers, hints)
+    ) + ']'
+    return (
+        'Speaker gender tags come from voice detection and apply to each matching input line '
+        f'(never guess, swap, or ignore them): {tag_list}. Use the speaker\'s tagged gender for '
+        'pronouns, grammatical gender, titles, and address terms in the translation. If a tag is '
+        '\'unknown\', do NOT invent a gender — use neutral wording where the target language allows.'
+    )
+
+
 def build_translation_system_prompt(
     glossary: str = '',
     tone: str = 'natural and consistent',
     target_language: str = 'Khmer',
+    gender_hints: list[str] | None = None,
 ) -> str:
     """The batch instruction block, sent once per request (never per line).
 
@@ -1019,20 +1080,81 @@ def build_translation_system_prompt(
             '\n\nScript rule: Write every translated phrase completely in Khmer Unicode '
             '(ក-អ). Never output Thai letters (ก-ฮ) or leave Chinese characters untranslated.'
         )
+    if gender_hints:
+        prompt += '\n\n' + build_gender_instruction(gender_hints)
     return prompt
 
 
 def build_translation_user_message(lines: list[str], context: list[str] | None = None,
-                                  ids: list[int] | None = None) -> str:
+                                  ids: list[int] | None = None,
+                                  gender_hints: list[str] | None = None) -> str:
     """``CONTEXT:`` (previous lines, never translated) + ``TRANSLATE:`` with IDs.
 
     ``ids`` keeps a line's id stable when only the failed lines are re-sent; by
-    default the lines are numbered 1..n.
+    default the lines are numbered 1..n. The gender instruction is prepended
+    only when one hint per line was supplied, so the numbered input block stays
+    the last thing in the message and existing callers see the exact old shape.
     """
     context_block = '\n'.join(str(line) for line in (context or [])[-TRANSLATION_CONTEXT_LINES:] if str(line).strip())
     identifiers = list(ids) if ids is not None else list(range(1, len(lines) + 1))
+    hints = _valid_gender_hints(gender_hints, len(lines))
+    gender_block = (
+        build_gender_instruction(hints, identifiers) + '\n\n'
+        if hints is not None else ''
+    )
     numbered = '\n'.join(f'{identifier}|{line}' for identifier, line in zip(identifiers, lines))
-    return f'CONTEXT:\n{context_block or "none"}\n\nTRANSLATE:\n{numbered}'
+    return f'{gender_block}CONTEXT:\n{context_block or "none"}\n\nTRANSLATE:\n{numbered}'
+
+
+def _build_prompt(
+    lines: list[Any],
+    *,
+    target_language: str = 'Khmer',
+    source_language: str = 'auto',
+    context: list[str] | None = None,
+    glossary: str = '',
+    tone: str = 'natural and consistent',
+    gender_hints: list[str] | None = None,
+) -> str:
+    """Compatibility JSON-input prompt with optional speaker-gender clause.
+
+    The live batch path uses :func:`build_translation_system_prompt` and
+    :func:`build_translation_user_message`; this helper keeps the original
+    ``Input JSON:`` contract available (last block, byte-identical payload).
+    """
+    texts: list[str] = []
+    for item in lines:
+        if isinstance(item, dict):
+            texts.append(str(item.get('source_text') or item.get('text') or ''))
+        elif hasattr(item, 'source_text') or hasattr(item, 'text'):
+            texts.append(str(_segment_field(item, 'source_text') or _segment_field(item, 'text') or ''))
+        else:
+            texts.append(str(item or ''))
+    target, native = translation_target_label(target_language)
+    prompt = (
+        f'Translate each subtitle line into {target} ({native}) for voice-over. '
+        f'Keep it natural and spoken. Tone: {str(tone or "natural and consistent").strip()}. '
+        f'Glossary: {str(glossary or "").strip() or "none"}.'
+    )
+    context_block = '\n'.join(str(line) for line in (context or [])[-TRANSLATION_CONTEXT_LINES:] if str(line).strip())
+    if context_block:
+        prompt += f'\n\nCONTEXT:\n{context_block}'
+    hints = _valid_gender_hints(gender_hints, len(texts))
+    if hints is not None:
+        prompt += '\n\n' + build_gender_instruction(hints)
+    return f'{prompt}\n\nInput JSON:\n{json.dumps(texts, ensure_ascii=False)}'
+
+
+def accepts_keyword_argument(func: Any, name: str) -> bool:
+    """True when calling ``func(..., name=...)`` is accepted (explicit or **kwargs)."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in params.values()
+    )
 
 
 def estimate_tokens(text: str) -> int:
@@ -1187,7 +1309,24 @@ class OnlineLLMTranslationProvider(TranslationProvider):
             )
         return key
 
-    def _messages(self, text: str, target_language: str, source_language: str) -> list[dict]:
+    def _build_prompt(
+        self,
+        lines: list[Any],
+        *,
+        target_language: str = 'Khmer',
+        source_language: str = 'auto',
+        context: list[str] | None = None,
+        glossary: str = '',
+        tone: str = 'natural and consistent',
+        gender_hints: list[str] | None = None,
+    ) -> str:
+        return _build_prompt(
+            lines, target_language=target_language, source_language=source_language,
+            context=context, glossary=glossary, tone=tone, gender_hints=gender_hints,
+        )
+
+    def _messages(self, text: str, target_language: str, source_language: str,
+                  gender_hint: str | None = None) -> list[dict]:
         system = (
             'You are a professional subtitle translator for movie dubbing. '
             f"Translate the user's line from {source_language} to {target_language}. "
@@ -1205,6 +1344,8 @@ class OnlineLLMTranslationProvider(TranslationProvider):
             )
         if self.style_hint:
             system += f' Character/style direction: {self.style_hint}'
+        if gender_hint is not None:
+            system += '\n\n' + build_gender_instruction([gender_hint])
         return [
             {'role': 'system', 'content': system},
             {'role': 'user', 'content': text},
@@ -1308,6 +1449,7 @@ class OnlineLLMTranslationProvider(TranslationProvider):
         tone: str = 'natural and consistent',
         usage: dict[str, int] | None = None,
         meta: dict[str, Any] | None = None,
+        gender_hints: list[str] | None = None,
     ) -> list[str | None]:
         """Translate ``lines`` in as few requests as possible.
 
@@ -1319,6 +1461,11 @@ class OnlineLLMTranslationProvider(TranslationProvider):
         results: list[str | None] = [None] * len(lines)
         if not lines:
             return results
+        hints = _valid_gender_hints(gender_hints, len(lines))
+        hints_by_id = (
+            {index + 1: hint for index, hint in enumerate(hints)}
+            if hints is not None else {}
+        )
         system = build_translation_system_prompt(
             glossary=glossary, tone=tone, target_language=target_language,
         )
@@ -1338,7 +1485,13 @@ class OnlineLLMTranslationProvider(TranslationProvider):
             groups = [pending_ids[start:start + group_size] for start in range(0, len(pending_ids), group_size)]
             for ids in groups:
                 subset = [pending[identifier] for identifier in ids]
-                user = build_translation_user_message(subset, context=context, ids=ids)
+                subset_hints = (
+                    [hints_by_id[identifier] for identifier in ids]
+                    if hints is not None else None
+                )
+                user = build_translation_user_message(
+                    subset, context=context, ids=ids, gender_hints=subset_hints,
+                )
                 before = dict(usage) if usage is not None else {}
                 raw = self._batch_complete(
                     system, user, batch_output_token_budget(user, len(subset)), usage,
@@ -1380,12 +1533,15 @@ class OnlineLLMTranslationProvider(TranslationProvider):
                 group_size = max(4, group_size // 2)
         return results
 
-    def translate(self, text: str, target_language: str, source_language: str = 'en') -> str:
+    def translate(self, text: str, target_language: str, source_language: str = 'en',
+                  gender_hint: str | None = None) -> str:
         if not str(text or '').strip():
             return ''
         # Exactly ONE engine call per line (the normal cost): cleanup and
         # salvage below are local string work and never spend tokens or time.
-        raw = self._invoke(self._messages(text, target_language, source_language))
+        raw = self._invoke(self._messages(
+            text, target_language, source_language, gender_hint=gender_hint,
+        ))
         cleaned = self._clean_result(_strip_reasoning(raw))
         if not cleaned:
             raise RuntimeError(f'{self._provider_label()} returned an empty translation')
@@ -1640,35 +1796,41 @@ class GeminiWebTranslationProvider(TranslationProvider):
     def supports_batch(self) -> bool:
         return True
 
-    def translate(self, text: str, target_language: str, source_language: str = 'en') -> str:
+    def translate(self, text: str, target_language: str, source_language: str = 'en',
+                  gender_hint: str | None = None) -> str:
         from . import gemini_web
 
         if not str(text or '').strip():
             return ''
         automator = self._session_automator or gemini_web.GeminiWebAutomator()
         result = automator.ask(
-            gemini_web.build_translation_prompt(text, target_language, source_language),
+            gemini_web.build_translation_prompt(
+                text, target_language, source_language, gender_hint=gender_hint,
+            ),
         )
         if not result.get('success'):
             raise RuntimeError(str(result.get('message') or 'Gemini web did not answer.'))
-        return str(result.get('reply') or '').strip()
+        return gemini_web.apply_web_gemini_reply(str(result.get('reply') or '')).strip()
 
     def translate_batch(self, lines: list[str], context: list[str] | None = None,
                         glossary: str = '', *, source_language: str = 'auto',
                         target_language: str = 'Khmer', tone: str = 'natural and consistent',
                         usage: dict[str, int] | None = None,
-                        meta: dict[str, Any] | None = None) -> list[str | None]:
+                        meta: dict[str, Any] | None = None,
+                        gender_hints: list[str] | None = None) -> list[str | None]:
         from . import gemini_web
 
         if not lines:
             return []
         source = '' if source_language in ('', 'auto') else source_language
         cues = (meta or {}).get('cues') or None
+        hints = _valid_gender_hints(gender_hints, len(lines))
         results = gemini_web.translate_lines(
             list(lines), target_language, source, glossary=glossary,
             cues=[(float(start), float(end)) for start, end in cues] if cues else None,
             context=context,
             automator=self._session_automator,
+            gender_hints=hints,
         )
         if usage is not None:
             usage['lines'] = int(usage.get('lines', 0)) + len(lines)
@@ -1929,6 +2091,7 @@ class HybridTranslationProvider(TranslationProvider):
         tone: str = 'natural and consistent',
         usage: dict[str, int] | None = None,
         meta: dict[str, Any] | None = None,
+        gender_hints: list[str] | None = None,
     ) -> list[str | None]:
         """Batch translation through the chain, skipping parked engines.
 
@@ -1949,12 +2112,16 @@ class HybridTranslationProvider(TranslationProvider):
             if not getattr(provider, 'supports_batch', lambda: False)():
                 continue
             try:
-                result = provider.translate_batch(
-                    lines, context=context, glossary=glossary,
-                    source_language=source_language, target_language=target_language,
-                    tone=tone, usage=usage,
-                    meta=meta,
-                )
+                call_kwargs: dict[str, Any] = {
+                    'context': context, 'glossary': glossary,
+                    'source_language': source_language, 'target_language': target_language,
+                    'tone': tone, 'usage': usage, 'meta': meta,
+                }
+                if gender_hints is not None and accepts_keyword_argument(
+                    provider.translate_batch, 'gender_hints',
+                ):
+                    call_kwargs['gender_hints'] = gender_hints
+                result = provider.translate_batch(lines, **call_kwargs)
             except Exception as error:
                 if key in BROWSER_TRANSLATION_ENGINES and self._preference == key:
                     # The user picked this engine on purpose: a locked or signed-out
@@ -1973,7 +2140,8 @@ class HybridTranslationProvider(TranslationProvider):
             raise last_error
         raise RuntimeError('No translation provider is available for batches')
 
-    def translate(self, text: str, target_language: str, source_language: str = 'en') -> str:
+    def translate(self, text: str, target_language: str, source_language: str = 'en',
+                  gender_hint: str | None = None) -> str:
         modes = {
             'qwen': 'qwen', 'nllb': 'nllb', 'argos': 'offline', 'google': 'online',
             'gemini': 'gemini', 'openai': 'openai', 'codecraft': 'codecraft',
@@ -1982,7 +2150,15 @@ class HybridTranslationProvider(TranslationProvider):
         last_error: Exception | None = None
         for key, provider in self._chain():
             try:
-                result = provider.translate(text, target_language, source_language)
+                if gender_hint is not None and accepts_keyword_argument(
+                    provider.translate, 'gender_hint',
+                ):
+                    result = provider.translate(
+                        text, target_language, source_language,
+                        gender_hint=gender_hint,
+                    )
+                else:
+                    result = provider.translate(text, target_language, source_language)
                 self._mode = modes[key]
                 return result
             except Exception as error:

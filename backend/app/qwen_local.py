@@ -297,7 +297,8 @@ class QwenTranslationProvider(TranslationProvider):
     def __init__(self, style_hint: str | None = None) -> None:
         self.style_hint = style_hint
 
-    def translate(self, text: str, target_language: str, source_language: str = 'en') -> str:
+    def translate(self, text: str, target_language: str, source_language: str = 'en',
+                  gender_hint: str | None = None) -> str:
         llm = _get_llm()
         system = (
             'You are a professional subtitle translator for movie dubbing. '
@@ -308,13 +309,15 @@ class QwenTranslationProvider(TranslationProvider):
         )
         if self.style_hint:
             system += f' Character/style direction: {self.style_hint}'
-        from .providers import target_uses_non_latin_script
+        from .providers import build_gender_instruction, target_uses_non_latin_script
 
         if target_uses_non_latin_script(target_language):
             system += (
                 f' Write the line in {target_language} native script only — never '
                 f'transliterate, never repeat the {source_language} text, never explain.'
             )
+        if gender_hint is not None:
+            system += '\n\n' + build_gender_instruction([gender_hint])
         with _INFERENCE_LOCK:
             previous_priority = _lower_thread_priority()
             try:

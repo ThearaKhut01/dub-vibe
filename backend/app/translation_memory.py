@@ -46,16 +46,26 @@ def cache_key(
     target_lang: str = '',
     model: str = '',
     glossary: str = '',
+    gender_hint: str | None = None,
 ) -> str:
-    """The key described in the module docstring."""
-    payload = '\x1f'.join((
+    """The key described in the module docstring.
+
+    Knowable speaker gender is part of the key so a gendered translation is
+    never replayed for another speaker. ``unknown`` stays byte-identical to the
+    legacy key, so existing caches remain valid when no gender was detected.
+    """
+    hint = str(gender_hint or '').strip().lower()
+    payload_parts = [
         cache.PROMPT_VERSION,
         _normalise(model).lower() or 'any',
         cache._language(source_lang),
         cache._language(target_lang),
         glossary_hash(glossary),
         _normalise(text),
-    ))
+    ]
+    if hint in ('male', 'female'):
+        payload_parts.append(f'gender:{hint}')
+    payload = '\x1f'.join(payload_parts)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
@@ -82,12 +92,16 @@ def lookup(
     model: str = '',
     glossary: str = '',
     ttl_days: int = DEFAULT_TTL_DAYS,
+    gender_hint: str | None = None,
 ) -> str | None:
     """A previously validated translation for this exact text, or None."""
     if not enabled() or not _normalise(text):
         return None
     try:
-        return cache.lookup(cache_key(text, source_lang, target_lang, model, glossary), ttl_days)
+        return cache.lookup(
+            cache_key(text, source_lang, target_lang, model, glossary, gender_hint),
+            ttl_days,
+        )
     except Exception:  # a broken cache must never fail a translation run
         return None
 
@@ -100,13 +114,14 @@ def remember(
     model: str = '',
     glossary: str = '',
     provider: str = '',
+    gender_hint: str | None = None,
 ) -> None:
     """Store a translation that already passed the script/length validators."""
     if not enabled() or not _normalise(translation):
         return
     try:
         cache.store(
-            cache_key(text, source_lang, target_lang, model, glossary),
+            cache_key(text, source_lang, target_lang, model, glossary, gender_hint),
             translation=translation,
             source_text=text,
             source_lang=source_lang,

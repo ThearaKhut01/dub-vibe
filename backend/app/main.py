@@ -78,7 +78,9 @@ from backend.app.providers import (
     VoiceCatalog,
     _resolve_lang_code,
     _translation_script_ok,
+    accepts_keyword_argument,
     foreign_script_leaks,
+    segment_gender_hint,
     edge_fast_enabled,
     edge_gender_voice,
     edge_proxies,
@@ -4661,10 +4663,14 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
         # Dialogue repeats short lines constantly ("Yes.", "No.", "What?",
         # someone's name). Identical source lines share one paid request instead
         # of each costing their own: on a long video that is a real slice of the
-        # bill, and the translation would be the same anyway.
-        groups: dict[str, list[dict[str, Any]]] = {}
+        # bill, and the translation would be the same anyway. Lines with a known
+        # differing gender hint keep separate groups so one speaker's grammar is
+        # never replayed for another.
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for segment in pending:
-            groups.setdefault(segment['text'], []).append(segment)
+            hint = segment_gender_hint(segment)
+            groups.setdefault((segment['text'], hint), []).append(segment)
+        supports_single_hint = accepts_keyword_argument(translator.translate, 'gender_hint')
 
         # A small bounded pool keeps long runs several times faster, but only a
         # paid keyed engine benefits: Google's free endpoint throttles parallel
@@ -4677,13 +4683,20 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
         else:
             workers = 1 if translator.first_engine() in serial_engines else min(4, max(1, len(groups)))
 
-        def work(text: str) -> str:
+        def work(key: tuple[str, str]) -> str:
+            text, hint = key
+            if supports_single_hint:
+                # 'unknown' reaches the prompt too, so the model uses neutral
+                # wording instead of inventing a gender from the text.
+                return translator.translate(
+                    text, payload.target_language, source_language, gender_hint=hint,
+                )
             return translator.translate(text, payload.target_language, source_language)
 
         with ThreadPoolExecutor(max_workers=min(workers, max(1, len(groups)))) as pool:
-            futures = {pool.submit(work, text): text for text in groups}
+            futures = {pool.submit(work, key): key for key in groups}
             for future in as_completed(futures):
-                text = futures[future]
+                key = futures[future]
                 try:
                     translation = future.result()
                 except Exception as error:
@@ -4691,9 +4704,9 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
                     if first_error is None:
                         first_error = error
                     continue
-                for segment in groups[text]:
+                for segment in groups[key]:
                     segment['translation'] = translation
-                translated_count += len(groups[text])
+                translated_count += len(groups[key])
                 if translated_count % 5 == 0 or translated_count == len(pending):
                     done = already_done + translated_count
                     _emit_progress_from_thread(
@@ -4708,15 +4721,21 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
         nonlocal translated_count, first_error
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        remaining: dict[str, list[dict[str, Any]]] = {}
+        remaining: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for segment in pending:
-            remaining.setdefault(segment['text'], []).append(segment)
+            hint = segment_gender_hint(segment)
+            remaining.setdefault((segment['text'], hint), []).append(segment)
+        supports_batch_hints = accepts_keyword_argument(translator.translate_batch, 'gender_hints')
+        supports_single_hint = accepts_keyword_argument(translator.translate, 'gender_hint')
 
-        # 1) Cache: a line this model already translated (same glossary) is free.
-        # A re-translate run skips it, otherwise the "fresh" run would be a no-op.
-        for text in ([] if payload.retranslate else list(remaining)):
+        # 1) Cache: a line this model already translated (same glossary, same
+        # known speaker gender) is free. A re-translate run skips it, otherwise
+        # the "fresh" run would be a no-op.
+        for key in ([] if payload.retranslate else list(remaining)):
+            text, hint = key
             cached = translation_memory.lookup(
                 text, source_language, payload.target_language, model_hint, glossary,
+                gender_hint=hint,
             )
             # A cache entry must clear the same bar a fresh answer must: an old
             # echo stored by an earlier version is re-translated, not replayed.
@@ -4724,7 +4743,7 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
                 text, cached, source_language, payload.target_language,
             ):
                 continue
-            members = remaining.pop(text)
+            members = remaining.pop(key)
             for member in members:
                 member['translation'] = cached
             translated_count += len(members)
@@ -4739,61 +4758,74 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
 
         positions = {id(segment): index for index, segment in enumerate(segments)}
         engine_name = getattr(translator, 'first_engine', lambda: None)()
+        ordered_texts = [text for text, _hint in ordered]
         if engine_name in BROWSER_TRANSLATION_ENGINES:
             from backend.app import gemini_web
-            batches = split_translation_batches(ordered, max_lines=gemini_web.BATCH_SIZE, max_chars=4500)
+            text_batches = split_translation_batches(ordered_texts, max_lines=gemini_web.BATCH_SIZE, max_chars=4500)
         elif engine_name == 'google':
             from backend.app.providers import GoogleTranslateProvider
-            batches = split_translation_batches(
-                ordered,
+            text_batches = split_translation_batches(
+                ordered_texts,
                 max_lines=GoogleTranslateProvider.GOOGLE_BATCH_MAX_LINES,
                 max_chars=GoogleTranslateProvider.GOOGLE_BATCH_MAX_CHARS,
             )
         else:
-            batches = split_translation_batches(ordered)
+            text_batches = split_translation_batches(ordered_texts)
 
-        def context_for(batch: list[str]) -> list[str]:
+        batches: list[list[tuple[str, str]]] = []
+        cursor = 0
+        for text_batch in text_batches:
+            batches.append(ordered[cursor:cursor + len(text_batch)])
+            cursor += len(text_batch)
+
+        def context_for(batch: list[tuple[str, str]]) -> list[str]:
             first = remaining[batch[0]][0]
             index = positions.get(id(first), 0)
             return [item['text'] for item in segments[max(0, index - TRANSLATION_CONTEXT_LINES):index]]
 
-        def run_batch(batch: list[str]):
+        def run_batch(batch: list[tuple[str, str]]):
             local: dict[str, int] = {}
+            lines = [text for text, _hint in batch]
+            hints = [hint for _text, hint in batch]
             # Real cue times: the engine renders the batch as SRT blocks so the
             # model can see how long each line has to be spoken.
             cues = [
-                (float(remaining[text][0].get('start') or 0), float(remaining[text][0].get('end') or 0))
-                for text in batch
+                (float(remaining[key][0].get('start') or 0), float(remaining[key][0].get('end') or 0))
+                for key in batch
             ]
-            result = translator.translate_batch(
-                batch,
-                context=context_for(batch),
-                glossary=glossary,
-                source_language=source_language,
-                target_language=payload.target_language,
-                tone=tone,
-                usage=local,
-                meta={'lines': len(batch), 'cues': cues},
-            )
+            call_kwargs: dict[str, Any] = {
+                'context': context_for(batch),
+                'glossary': glossary,
+                'source_language': source_language,
+                'target_language': payload.target_language,
+                'tone': tone,
+                'usage': local,
+                'meta': {'lines': len(batch), 'cues': cues},
+            }
+            if supports_batch_hints:
+                call_kwargs['gender_hints'] = hints
+            result = translator.translate_batch(lines, **call_kwargs)
             return batch, result, local
 
-        def record_batch_result(batch: list[str], result: list[str | None], local: dict[str, int],
-                                completed: int, total_batches: int) -> None:
+        def record_batch_result(batch: list[tuple[str, str]], result: list[str | None],
+                                local: dict[str, int], completed: int, total_batches: int) -> None:
             nonlocal translated_count
             usage['batches'] += 1
             usage['lines'] += len(batch)
             for field in ('requests', 'retries', 'prompt_tokens', 'candidates_tokens', 'thoughts_tokens'):
                 usage[field] += int(local.get(field, 0))
-            for text, value in zip(batch, result):
+            for key, value in zip(batch, result):
                 if not value:
                     continue
-                members = remaining.pop(text, [])
+                text, hint = key
+                members = remaining.pop(key, [])
                 for member in members:
                     member['translation'] = value
                 translated_count += len(members)
                 translation_memory.remember(
                     text, value, source_language, payload.target_language,
                     model_hint, glossary, provider=active_engine or '',
+                    gender_hint=hint,
                 )
             _emit_progress_from_thread(
                 loop,
@@ -4839,9 +4871,15 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
                 first_error = RuntimeError('the browser did not answer every line in this run')
             return
 
-        leftovers = [item for item in ordered if item in remaining]
+        leftovers = [key for key in ordered if key in remaining]
         if len(leftovers) >= 3:
-            for small_batch in split_translation_batches(leftovers, max_lines=8, max_chars=1500):
+            leftover_texts = [text for text, _hint in leftovers]
+            small_batches: list[list[tuple[str, str]]] = []
+            cursor = 0
+            for text_batch in split_translation_batches(leftover_texts, max_lines=8, max_chars=1500):
+                small_batches.append(leftovers[cursor:cursor + len(text_batch)])
+                cursor += len(text_batch)
+            for small_batch in small_batches:
                 try:
                     b, result, local = run_batch(small_batch)
                 except Exception as error:
@@ -4850,28 +4888,36 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
                     continue
                 for field in ('requests', 'retries', 'prompt_tokens', 'candidates_tokens', 'thoughts_tokens'):
                     usage[field] += int(local.get(field, 0))
-                for text, value in zip(b, result):
+                for key, value in zip(b, result):
                     if not value:
                         continue
-                    members = remaining.pop(text, [])
+                    text, hint = key
+                    members = remaining.pop(key, [])
                     for member in members:
                         member['translation'] = value
                     translated_count += len(members)
                     translation_memory.remember(
                         text, value, source_language, payload.target_language,
                         model_hint, glossary, provider=active_engine or '',
+                        gender_hint=hint,
                     )
 
-        for text in [item for item in ordered if item in remaining]:
+        for key in [item for item in ordered if item in remaining]:
+            text, hint = key
             try:
-                value = translator.translate(text, payload.target_language, source_language)
+                if supports_single_hint:
+                    value = translator.translate(
+                        text, payload.target_language, source_language, gender_hint=hint,
+                    )
+                else:
+                    value = translator.translate(text, payload.target_language, source_language)
             except Exception as error:
                 if first_error is None:
                     first_error = error
                 continue
             if not str(value or '').strip():
                 continue
-            members = remaining.pop(text, [])
+            members = remaining.pop(key, [])
             for member in members:
                 member['translation'] = value
             translated_count += len(members)
@@ -4879,6 +4925,7 @@ async def process_translate(payload: ProcessingRequest) -> dict[str, Any]:
             translation_memory.remember(
                 text, value, source_language, payload.target_language,
                 model_hint, glossary, provider=active_engine or '',
+                gender_hint=hint,
             )
 
     if pending:

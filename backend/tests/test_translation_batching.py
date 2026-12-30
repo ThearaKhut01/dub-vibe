@@ -18,7 +18,9 @@ from backend.app.providers import (
     build_translation_system_prompt,
     build_translation_user_message,
     batch_output_token_budget,
+    build_gender_instruction,
     parse_batch_reply,
+    segment_gender_hint,
     split_translation_batches,
 )
 
@@ -74,6 +76,68 @@ def test_user_message_has_context_block_and_numbered_lines():
 
 def test_user_message_without_context_says_none():
     assert build_translation_user_message(['Hi']).startswith('CONTEXT:\nnone')
+
+
+def test_segment_gender_hint_trusts_detected_genders_and_ignores_defaults():
+    assert segment_gender_hint({'gender': 'Male', 'gender_source': 'model'}) == 'male'
+    assert segment_gender_hint({'gender': ' FEmale ', 'gender_source': 'pitch'}) == 'female'
+    assert segment_gender_hint({'gender': 'male', 'gender_source': 'neighbor'}) == 'male'
+    assert segment_gender_hint({'gender': 'female', 'gender_source': 'manual'}) == 'female'
+    assert segment_gender_hint({'gender': 'male', 'gender_source': 'forced'}) == 'male'
+    assert segment_gender_hint({'gender': 'male', 'gender_source': 'default'}) == 'unknown'
+    assert segment_gender_hint({'gender': 'male'}) == 'male'
+    assert segment_gender_hint({'gender': 'other', 'gender_source': 'model'}) == 'unknown'
+    assert segment_gender_hint({}) == 'unknown'
+    assert segment_gender_hint(type('Seg', (), {'gender': 'Female', 'gender_source': 'model'})()) == 'female'
+
+
+def test_gender_instruction_matches_exact_contract_text():
+    expected = (
+        "Speaker gender tags come from voice detection and apply to each matching input line "
+        "(never guess, swap, or ignore them): [1:female, 2:male, 3:unknown]. Use the speaker's "
+        'tagged gender for pronouns, grammatical gender, titles, and address terms in the '
+        "translation. If a tag is 'unknown', do NOT invent a gender — use neutral wording where "
+        'the target language allows.'
+    )
+    assert build_gender_instruction(['female', 'male', 'unknown']) == expected
+    user = build_translation_user_message(
+        ['Hello', 'Bye', 'Hey'], context=['Earlier'],
+        gender_hints=['female', 'male', 'unknown'],
+    )
+    assert expected in user
+    assert user.endswith('TRANSLATE:\n1|Hello\n2|Bye\n3|Hey')
+    assert build_translation_user_message(['Hello']).startswith('CONTEXT:\nnone')
+    assert 'Speaker gender tags' not in build_translation_user_message(['Hello'])
+
+
+def test_compatibility_json_prompt_keeps_input_last_and_parses_hints():
+    import json
+
+    lines = ['Hello everyone', 'Welcome back', 'Bye']
+    prompt = providers._build_prompt(lines, gender_hints=['female', 'male', 'unknown'])
+    assert '[1:female, 2:male, 3:unknown]' in prompt
+    assert "If a tag is 'unknown', do NOT invent a gender" in prompt
+    assert 'Input JSON:\n' in prompt
+    assert json.loads(prompt.split('Input JSON:\n', 1)[1]) == lines
+    # No hints -> no gender clause; malformed length -> no gender clause.
+    assert 'Speaker gender tags' not in providers._build_prompt(lines)
+    assert 'Speaker gender tags' not in providers._build_prompt(lines, gender_hints=['male'])
+    method_prompt = GeminiTranslationProvider()._build_prompt(
+        lines, gender_hints=['female', 'male', 'unknown'],
+    )
+    assert json.loads(method_prompt.split('Input JSON:\n', 1)[1]) == lines
+
+
+def test_gender_instruction_in_system_prompt_and_single_messages():
+    prompt = build_translation_system_prompt(gender_hints=['female', 'male', 'unknown'])
+    assert '[1:female, 2:male, 3:unknown]' in prompt
+    assert 'never guess, swap, or ignore them' in prompt
+
+    provider = GeminiTranslationProvider()
+    without_hint = provider._messages('Hello', 'Khmer', 'en')
+    assert 'Speaker gender tags' not in without_hint[0]['content']
+    with_hint = provider._messages('Hello', 'Khmer', 'en', gender_hint='female')
+    assert '[1:female]' in with_hint[0]['content']
 
 
 def test_prompt_contains_exact_rules_and_glossary():
@@ -210,6 +274,17 @@ def test_cache_key_changes_with_model_glossary_and_text():
     assert base != translation_memory.cache_key('Hello', 'en', 'Khmer', 'gemini-2.5-flash')
     assert base != translation_memory.cache_key('Hello', 'fr', 'Khmer', 'gemini-2.5-flash', 'A=B')
     assert base == translation_memory.cache_key('  Hello ', 'en', 'Khmer', 'gemini-2.5-flash', 'A=B')
+    assert base == translation_memory.cache_key(
+        'Hello', 'en', 'Khmer', 'gemini-2.5-flash', 'A=B', gender_hint='unknown',
+    )
+    assert base != translation_memory.cache_key(
+        'Hello', 'en', 'Khmer', 'gemini-2.5-flash', 'A=B', gender_hint='female',
+    )
+    assert translation_memory.cache_key(
+        'Hello', 'en', 'Khmer', 'gemini-2.5-flash', 'A=B', gender_hint='female',
+    ) != translation_memory.cache_key(
+        'Hello', 'en', 'Khmer', 'gemini-2.5-flash', 'A=B', gender_hint='male',
+    )
 
 
 def test_cache_round_trip_without_a_provider_call():
@@ -303,6 +378,113 @@ def test_translate_route_batches_and_dedupes(monkeypatch, tmp_path):
     assert payload['usage']['lines'] == 3
     assert payload['usage']['prompt_tokens'] == 300
     assert payload['usage']['candidates_tokens'] == 90
+
+
+def test_translate_route_passes_gender_hints_and_keeps_distinct_genders_separate(monkeypatch, tmp_path):
+    from backend.app import main as main_module
+
+    main, project_id = _prepare_project(monkeypatch, tmp_path, ['Hello', 'Bye', 'Hey', 'Hello'])
+    segments = main.projects[project_id]['segments']
+    segments[0].update({'gender': 'female', 'gender_source': 'model'})
+    segments[1].update({'gender': 'male', 'gender_source': 'pitch'})
+    segments[2].update({'gender': 'male', 'gender_source': 'default'})
+    segments[3].update({'gender': 'male', 'gender_source': 'model'})
+    calls: list[dict] = []
+
+    class FakeTranslator:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def check_preferred_engine(self, *args, **kwargs) -> None:
+            return None
+
+        def first_engine(self) -> str:
+            return 'gemini'
+
+        def supports_batch(self) -> bool:
+            return True
+
+        def translate_batch(self, lines, context=None, glossary='', *, source_language='auto',
+                            target_language='Khmer', tone='natural and consistent', usage=None,
+                            meta=None, gender_hints=None):
+            calls.append({'lines': list(lines), 'hints': list(gender_hints or [])})
+            table = {
+                'Hello': 'សួស្តី',
+                'Bye': 'លាហើយ',
+                'Hey': 'ហេះ',
+            }
+            return [table[line] for line in lines]
+
+        def translate(self, text, target_language, source_language='en', gender_hint=None):
+            calls.append({'single': text, 'hint': gender_hint})
+            return 'សួស្តី'
+
+    monkeypatch.setattr(main_module, 'HybridTranslationProvider', FakeTranslator)
+    try:
+        from fastapi.testclient import TestClient
+
+        response = TestClient(main_module.app).post(
+            '/api/process/translate', json={'project_id': project_id, 'target_language': 'Khmer'},
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+    finally:
+        main_module.projects.pop(project_id, None)
+
+    assert len(calls) == 1
+    assert calls[0]['lines'] == ['Hello', 'Bye', 'Hey', 'Hello']
+    assert calls[0]['hints'] == ['female', 'male', 'unknown', 'male']
+    assert [item['translation'] for item in payload['translation']] == ['សួស្តី', 'លាហើយ', 'ហេះ', 'សួស្តី']
+
+
+def test_translate_route_passes_single_hint_on_leftover_retry(monkeypatch, tmp_path):
+    from backend.app import main as main_module
+
+    main, project_id = _prepare_project(monkeypatch, tmp_path, ['Hello', 'Bye'])
+    segments = main.projects[project_id]['segments']
+    segments[0].update({'gender': 'female', 'gender_source': 'model'})
+    segments[1].update({'gender': 'male', 'gender_source': 'model'})
+    single: list[tuple[str, str | None]] = []
+    batches: list[list[str]] = []
+
+    class FakeTranslator:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def check_preferred_engine(self, *args, **kwargs) -> None:
+            return None
+
+        def first_engine(self) -> str:
+            return 'gemini'
+
+        def supports_batch(self) -> bool:
+            return True
+
+        def translate_batch(self, lines, context=None, glossary='', *, source_language='auto',
+                            target_language='Khmer', tone='natural and consistent', usage=None,
+                            meta=None, gender_hints=None):
+            batches.append(list(gender_hints or []))
+            return ['សួស្តី', None]
+
+        def translate(self, text, target_language, source_language='en', gender_hint=None):
+            single.append((text, gender_hint))
+            return 'លាហើយ'
+
+    monkeypatch.setattr(main_module, 'HybridTranslationProvider', FakeTranslator)
+    try:
+        from fastapi.testclient import TestClient
+
+        response = TestClient(main_module.app).post(
+            '/api/process/translate', json={'project_id': project_id, 'target_language': 'Khmer'},
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+    finally:
+        main_module.projects.pop(project_id, None)
+
+    assert batches == [['female', 'male']]
+    assert single == [('Bye', 'male')]
+    assert [item['translation'] for item in payload['translation']] == ['សួស្តី', 'លាហើយ']
 
 
 def test_second_run_is_served_from_cache(monkeypatch, tmp_path):

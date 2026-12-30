@@ -26,7 +26,13 @@ from backend.app import account_router, api_events, chrome_profiles
 # into the source language (a mostly-Chinese batch makes Gemini answer English
 # lines in Chinese) or echo the source; such a line is a missing line, not a
 # translation, and must be re-asked before it reaches the dub.
-from backend.app.providers import LANGUAGE_CODES, _resolve_lang_code, _translation_script_ok
+from backend.app.providers import (
+    LANGUAGE_CODES,
+    _resolve_lang_code,
+    _translation_script_ok,
+    build_gender_instruction,
+    segment_gender_hint,
+)
 
 PROMPT_SELECTORS = (
     'rich-textarea div.ql-editor[contenteditable="true"]',
@@ -153,9 +159,55 @@ def srt_time(seconds: float) -> str:
     return f'{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}'
 
 
-def build_batch_prompt(lines: list[str], target_language: str = 'Khmer', source_language: str = '',
+_SPEAKER_TAG_SUFFIX = re.compile(r'\s*\[speaker:\s*(?:male|female|unknown)\]\s*$', re.IGNORECASE)
+
+
+def strip_echoed_speaker_tag(value: str) -> str:
+    """Remove an echoed trailing ``[speaker: ...]`` tag from one line."""
+    return _SPEAKER_TAG_SUFFIX.sub('', str(value or '')).strip()
+
+
+def apply_web_gemini_reply(reply: str) -> str:
+    """Strip echoed ``[speaker: ...]`` suffixes from a Web Gemini reply."""
+    return '\n'.join(
+        _SPEAKER_TAG_SUFFIX.sub('', line).rstrip()
+        for line in str(reply or '').splitlines()
+    )
+
+
+def _prompt_line_text(item: Any) -> str:
+    if isinstance(item, dict):
+        return str(item.get('source_text') or item.get('text') or '')
+    if isinstance(item, str):
+        return item
+    for key in ('source_text', 'text'):
+        if hasattr(item, key):
+            return str(getattr(item, key) or '')
+    return str(item or '')
+
+
+def _batch_hints(lines: list[Any], gender_hints: list[str] | None) -> list[str] | None:
+    """Normalised one-per-line hints; segment objects/dicts supply their own when omitted."""
+    if gender_hints is None:
+        if lines and all(not isinstance(item, (str, bytes)) for item in lines):
+            return [segment_gender_hint(item) for item in lines]
+        return None
+    try:
+        hints = list(gender_hints)
+    except TypeError:
+        return None
+    if len(hints) != len(lines):
+        return None
+    return [
+        hint if hint in ('male', 'female', 'unknown') else 'unknown'
+        for hint in (str(value or '').strip().lower() for value in hints)
+    ]
+
+
+def build_batch_prompt(lines: list[Any], target_language: str = 'Khmer', source_language: str = '',
                        glossary: str = '', cues: list[tuple[float, float]] | None = None,
-                       context: list[str] | None = None, strict: bool = False) -> str:
+                       context: list[str] | None = None, strict: bool = False,
+                       gender_hints: list[str] | None = None) -> str:
     """One message for a whole subtitle batch.
 
     With ``cues`` the batch is sent as SRT blocks — number, timecode, text — so the
@@ -164,7 +216,12 @@ def build_batch_prompt(lines: list[str], target_language: str = 'Khmer', source_
 
     ``strict`` is used for the retry of lines whose first answer was in the wrong
     language: it repeats that every block must be rewritten in the target.
+    ``gender_hints`` adds a trailing ``[speaker: male|female|unknown]`` tag to
+    every input line (never to the output) so the model never guesses pronouns,
+    titles, or address terms from the voice.
     """
+    hints = _batch_hints(list(lines), gender_hints)
+    lines = [_prompt_line_text(item) for item in lines]
     source = f' from {_language_label(source_language)}' if source_language else ''
     terms = str(glossary or '').strip()
     glossary_part = f' Use these term translations exactly: {terms}.' if terms else ''
@@ -190,30 +247,59 @@ def build_batch_prompt(lines: list[str], target_language: str = 'Khmer', source_
             f' The previous attempt for some blocks was not in {target_language}: '
             f'translate every block again, each answer in {target_language} only.'
         )
+    gender_part = ''
+    if hints is not None:
+        gender_part = (
+            '\n- Each input line ends with a [speaker: male|female|unknown] tag from voice detection. '
+            'NEVER guess or change the speaker\'s gender: use the tagged gender for pronouns, '
+            'grammatical gender, titles, and address terms in the translation. If the tag is '
+            '\'unknown\', do not invent a gender; use neutral wording where possible.'
+            '\n- Do NOT include the [speaker: ...] tags in your translated output.'
+        )
 
     if cues and len(cues) == len(lines):
-        blocks = '\n\n'.join(
-            f'{index + 1}\n{srt_time(start)} --> {srt_time(end)}\n{line}'
-            for index, (line, (start, end)) in enumerate(zip(lines, cues))
-        )
+        block_rows = []
+        for index, (line, (start, end)) in enumerate(zip(lines, cues)):
+            tag = f'  [speaker: {hints[index]}]' if hints is not None else ''
+            block_rows.append(
+                f'{index + 1}\n{srt_time(start)} --> {srt_time(end)}\n{line}{tag}'
+            )
+        blocks = '\n\n'.join(block_rows)
         return (
             f'Translate the text of each subtitle block{source} into {target_language}. '
             'Keep each block number and its timecode exactly as they are and replace only the text. '
             'The timecode tells you how long the line is spoken: keep the translation short enough to be said in '
             'that time, without adding words the speaker did not say. '
             f'Reply with the blocks only — no notes, no quotes, no explanations. '
-            f'{script_part}{glossary_part}{context_part}\n\n'
+            f'{script_part}{glossary_part}{context_part}{gender_part}\n\n'
             f'{blocks}'
         )
 
-    numbered = '\n'.join(f'{index + 1}. {line}' for index, line in enumerate(lines))
+    if hints is not None:
+        numbered = '\n'.join(
+            f'[{index + 1}] {line}  [speaker: {hints[index]}]'
+            for index, line in enumerate(lines)
+        )
+    else:
+        numbered = '\n'.join(f'{index + 1}. {line}' for index, line in enumerate(lines))
     return (
         f'Translate each numbered subtitle line{source} into {target_language}. '
         'Reply with one line per item, each starting with its number and a period — '
         'for example "1. <translation>" — in the same order, never merged, never skipped. '
         f'No quotes, no transliteration, no notes, no explanations. '
-        f'{script_part}{glossary_part}{context_part}\n'
+        f'{script_part}{glossary_part}{context_part}{gender_part}\n'
         f'{numbered}'
+    )
+
+
+def build_web_gemini_prompt(lines: list[Any], target_language: str = 'Khmer', source_language: str = '',
+                            glossary: str = '', cues: list[tuple[float, float]] | None = None,
+                            context: list[str] | None = None, strict: bool = False,
+                            gender_hints: list[str] | None = None) -> str:
+    """Named alias for the copy-paste Web Gemini prompt builder."""
+    return build_batch_prompt(
+        lines, target_language, source_language, glossary,
+        cues=cues, context=context, strict=strict, gender_hints=gender_hints,
     )
 
 
@@ -234,14 +320,21 @@ def _script_guard(target_language: str) -> str:
     return _SCRIPT_GUARDS.get(_resolve_lang_code(target_language), '')
 
 
+def _clean_web_answer(value: str) -> str:
+    text = _ZERO_WIDTH.sub('', str(value or '')).strip().strip('"“”').strip()
+    text = strip_echoed_speaker_tag(text)
+    return text.strip().strip('"“”').strip()
+
+
 def parse_numbered_answer(reply: str, count: int) -> list[str | None]:
     """Map an answer back to the lines it belongs to (None when missing).
 
     Gemini usually keeps the numbering, but it regularly answers with the
     translations alone (blank-line separated). Both shapes are accepted; a shape
     whose item count does not match is treated as unusable rather than guessed.
+    Echoed ``[speaker: ...]`` suffixes are stripped before a line is accepted.
     """
-    raw = str(reply or '')
+    raw = apply_web_gemini_reply(str(reply or ''))
     found: dict[int, str] = {}
     # SRT blocks first: "3\n00:00:04,000 --> 00:00:05,200\ntext".
     for block in re.split(r'\n\s*\n', raw):
@@ -249,7 +342,7 @@ def parse_numbered_answer(reply: str, count: int) -> list[str | None]:
         if len(rows) < 3 or not rows[0].strip().isdigit() or '-->' not in rows[1]:
             continue
         index = int(rows[0].strip())
-        text = _ZERO_WIDTH.sub('', ' '.join(rows[2:])).strip().strip('"“”').strip()
+        text = _clean_web_answer(' '.join(rows[2:]))
         if 1 <= index <= count and text and index not in found:
             found[index] = text
     if found:
@@ -257,14 +350,14 @@ def parse_numbered_answer(reply: str, count: int) -> list[str | None]:
 
     for match in _NUMBERED.finditer(raw):
         index = int(match.group(1))
-        text = match.group(2).strip().strip('"“”').strip()
+        text = _clean_web_answer(match.group(2))
         if 1 <= index <= count and text and index not in found:
             found[index] = text
     if found:
         return [found.get(index + 1) for index in range(count)]
 
     def clean(value: str) -> str:
-        return _ZERO_WIDTH.sub('', value).strip().strip('"“”').strip()
+        return _clean_web_answer(value)
 
     blocks = [clean(block) for block in re.split(r'\n\s*\n', raw) if clean(block)]
     if len(blocks) == count:
@@ -297,16 +390,21 @@ def _retry_indices(
     glossary: str,
     batch_cues: list[tuple[float, float]] | None,
     timeout_s: float,
+    batch_hints: list[str] | None = None,
 ) -> None:
     """Re-ask for `indices` in one message and keep only valid translations."""
     if not indices:
         return
     retry_cues = [batch_cues[index] for index in indices] if batch_cues else None
+    retry_hints = (
+        [batch_hints[index] for index in indices]
+        if batch_hints and len(batch_hints) == len(batch) else None
+    )
     try:
         retry = automator.ask(
             build_batch_prompt(
                 [batch[index] for index in indices], target_language, source_language,
-                glossary, cues=retry_cues, strict=True,
+                glossary, cues=retry_cues, strict=True, gender_hints=retry_hints,
             ),
             timeout_s=timeout_s,
             lines=len(indices),
@@ -384,11 +482,13 @@ def _run_batch_on_automator(
     batch_cues: list[tuple[float, float]] | None,
     batch_context: list[str] | None,
     timeout_s: float,
+    batch_hints: list[str] | None = None,
 ) -> tuple[list[str | None], int]:
     """Run one batch + tiered retries on `active_automator`. Returns (parsed, turns_used)."""
     turns_used = 0
     prompt = build_batch_prompt(batch, target_language, source_language, glossary,
-                                cues=batch_cues, context=batch_context)
+                                cues=batch_cues, context=batch_context,
+                                gender_hints=batch_hints)
     answer = active_automator.ask(prompt, timeout_s=timeout_s, lines=len(batch))
     turns_used += 1
     if not answer.get('success'):
@@ -416,7 +516,7 @@ def _run_batch_on_automator(
         for group in groups:
             _retry_indices(
                 active_automator, parsed, batch, group, target_language, source_language,
-                glossary, batch_cues, timeout_s,
+                glossary, batch_cues, timeout_s, batch_hints=batch_hints,
             )
             turns_used += 1
     # Last resort, capped: a single line at a time for at most three lines.
@@ -425,13 +525,19 @@ def _run_batch_on_automator(
         if not _answer_is_translation(item, batch[index], target_language)
     ][:3]
     for index in leftovers:
+        hint = (
+            batch_hints[index]
+            if batch_hints and len(batch_hints) == len(batch) else None
+        )
         single = active_automator.ask(
-            build_translation_prompt(batch[index], target_language, source_language),
+            build_translation_prompt(
+                batch[index], target_language, source_language, gender_hint=hint,
+            ),
             timeout_s=timeout_s,
         )
         turns_used += 1
         if single.get('success'):
-            candidate = str(single.get('reply') or '').strip().strip('"“”') or None
+            candidate = _clean_web_answer(str(single.get('reply') or '')) or None
             if _answer_is_translation(candidate, batch[index], target_language):
                 parsed[index] = candidate
     return parsed, turns_used
@@ -449,15 +555,22 @@ def _translate_lines_pooled(
     context: list[str] | None,
     automator_factory: Any | None = None,
     health_check: account_router.HealthCheckFn | None = None,
+    gender_hints: list[str] | None = None,
 ) -> list[str | None]:
     """Translate batches across an AccountPool with LRU rotation, rate caps, and failover."""
     results: list[str | None] = []
+    hints = _batch_hints(lines, gender_hints)
     batches = [
-        (start, lines[start:start + BATCH_SIZE], cues[start:start + BATCH_SIZE] if cues else None)
+        (
+            start,
+            lines[start:start + BATCH_SIZE],
+            cues[start:start + BATCH_SIZE] if cues else None,
+            hints[start:start + BATCH_SIZE] if hints is not None else None,
+        )
         for start in range(0, len(lines), BATCH_SIZE)
     ]
     max_attempts = max(2, len(pool.profile_ids()))
-    for batch_idx, (start, batch, batch_cues) in enumerate(batches):
+    for batch_idx, (start, batch, batch_cues, batch_hints) in enumerate(batches):
         if batch_idx > 0:
             _sleep_inter_batch_gap()
         batch_context = context if start == 0 else None
@@ -483,12 +596,12 @@ def _translate_lines_pooled(
                         with auto.conversation(max_turns_per_chat=pool.max_turns_per_account):
                             candidate_parsed, turns_used = _run_batch_on_automator(
                                 auto, batch, target_language, source_language, glossary,
-                                batch_cues, batch_context, timeout_s,
+                                batch_cues, batch_context, timeout_s, batch_hints,
                             )
                     else:
                         candidate_parsed, turns_used = _run_batch_on_automator(
                             auto, batch, target_language, source_language, glossary,
-                            batch_cues, batch_context, timeout_s,
+                            batch_cues, batch_context, timeout_s, batch_hints,
                         )
                     for _ in range(max(1, turns_used)):
                         pool.record_turn(pid)
@@ -534,6 +647,7 @@ def translate_lines(
     pool: account_router.AccountPool | None = None,
     automator_factory: Any | None = None,
     health_check: account_router.HealthCheckFn | None = None,
+    gender_hints: list[str] | None = None,
 ) -> list[str | None]:
     """Translate subtitle lines through the selected profile or multi-account pool.
 
@@ -543,6 +657,7 @@ def translate_lines(
     Otherwise opens one headless Chrome session and keeps subsequent batches in the
     same conversation (rotating to a fresh chat after `MAX_TURNS_PER_CHAT` turns).
     """
+    hints = _batch_hints(lines, gender_hints)
     if automator is None:
         active_pool = pool or _configured_pool(chrome_profiles.manager())
         if active_pool is not None and active_pool.profile_ids():
@@ -561,6 +676,7 @@ def translate_lines(
                 context=context,
                 automator_factory=automator_factory,
                 health_check=hc,
+                gender_hints=hints,
             )
 
     owns_session = automator is None
@@ -574,9 +690,10 @@ def translate_lines(
             batch = lines[start:start + BATCH_SIZE]
             batch_cues = cues[start:start + BATCH_SIZE] if cues else None
             batch_context = context if start == 0 else None
+            batch_hints = hints[start:start + BATCH_SIZE] if hints is not None else None
             parsed, _turns = _run_batch_on_automator(
                 active_automator, batch, target_language, source_language, glossary,
-                batch_cues, batch_context, timeout_s,
+                batch_cues, batch_context, timeout_s, batch_hints,
             )
             results.extend(parsed)
         return results
@@ -587,7 +704,8 @@ def translate_lines(
     return _run()
 
 
-def build_translation_prompt(text: str, target_language: str = 'Khmer', source_language: str = '') -> str:
+def build_translation_prompt(text: str, target_language: str = 'Khmer', source_language: str = '',
+                             gender_hint: str | None = None) -> str:
     """A subtitle-ready prompt: one line in, one translation out.
 
     Subtitles need the line itself, not a conversation about it, so the
@@ -596,11 +714,14 @@ def build_translation_prompt(text: str, target_language: str = 'Khmer', source_l
     source = f' from {_language_label(source_language)}' if source_language else ''
     guard = _script_guard(target_language)
     guard_part = f' {guard}' if guard else ''
+    gender_part = (
+        f'\n{build_gender_instruction([gender_hint])}' if gender_hint is not None else ''
+    )
     return (
         f'Translate this subtitle line{source} into {target_language}, even if the line is already in '
         'another language. '
         f'Reply with the translation only — written in {target_language}, no quotes, no transliteration, '
-        f'no notes, no explanation, nothing else.{guard_part}\n'
+        f'no notes, no explanation, nothing else.{guard_part}{gender_part}\n'
         f'Line: {text}'
     )
 

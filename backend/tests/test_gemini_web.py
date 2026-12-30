@@ -261,6 +261,67 @@ def test_a_batch_prompt_numbers_every_line() -> None:
     assert 'starting with its number' in prompt
 
 
+def test_web_gemini_prompt_tags_segments_and_strips_echoed_tags():
+    segments = [
+        {'source_text': 'Hello everyone', 'gender': 'Female', 'gender_source': 'model'},
+        {'source_text': 'Welcome back', 'gender': 'Male', 'gender_source': 'pitch'},
+        {'source_text': 'Bye', 'gender': 'male', 'gender_source': 'default'},
+    ]
+    prompt = gemini_web.build_web_gemini_prompt(segments)
+    assert '[1] Hello everyone  [speaker: female]' in prompt
+    assert '[2] Welcome back  [speaker: male]' in prompt
+    assert '[3] Bye  [speaker: unknown]' in prompt
+    assert 'NEVER guess or change the speaker\'s gender' in prompt
+    assert 'Do NOT include the [speaker: ...] tags in your translated output.' in prompt
+    assert 'Use Khmer (Cambodian) Unicode letters' in prompt
+
+    class Segment:
+        def __init__(self, source_text, gender, gender_source):
+            self.source_text = source_text
+            self.gender = gender
+            self.gender_source = gender_source
+
+    obj_prompt = gemini_web.build_web_gemini_prompt([
+        Segment('Hello everyone', 'Female', 'model'),
+        Segment('Bye', 'male', 'default'),
+    ])
+    assert '[1] Hello everyone  [speaker: female]' in obj_prompt
+    assert '[2] Bye  [speaker: unknown]' in obj_prompt
+
+    explicit = gemini_web.build_batch_prompt(
+        ['Hello everyone', 'Welcome back', 'Bye'],
+        gender_hints=['female', 'male', 'unknown'],
+    )
+    assert '[1] Hello everyone  [speaker: female]' in explicit
+    assert '[speaker: unknown]' in explicit
+    # Without hints the original prompt shape is untouched.
+    plain = gemini_web.build_batch_prompt(['One'])
+    assert '1. One' in plain and '[speaker:' not in plain
+
+    assert gemini_web.apply_web_gemini_reply('សួស្តី  [speaker: female]') == 'សួស្តី'
+    assert gemini_web.parse_numbered_answer(
+        '1. សួស្តី  [speaker: female]\n2. លាហើយ  [Speaker: MALE]', 2,
+    ) == ['សួស្តី', 'លាហើយ']
+
+
+def test_web_gemini_translate_lines_forwards_hints_per_batch(monkeypatch: pytest.MonkeyPatch):
+    prompts: list[str] = []
+
+    class FakeAutomator:
+        def ask(self, prompt, timeout_s=180.0, lines=1):
+            prompts.append(prompt)
+            return {'success': True, 'reply': '1. សួស្តី  [speaker: female]'}
+
+    monkeypatch.setattr(gemini_web, 'GeminiWebAutomator', FakeAutomator)
+    results = gemini_web.translate_lines(
+        ['Hello'],
+        'Khmer',
+        gender_hints=['female'],
+    )
+    assert results == ['សួស្តី']
+    assert '[1] Hello  [speaker: female]' in prompts[0]
+
+
 def test_a_saved_conversation_is_waited_for(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(chrome_profiles, 'playwright_available', lambda: True)
     monkeypatch.setattr(chrome_profiles, 'gemini_state', lambda page: ('ready', 'signed in', page.url))
