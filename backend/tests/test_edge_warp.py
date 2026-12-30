@@ -236,6 +236,71 @@ def test_exhausted_retries_and_block_detection(tmp_path, monkeypatch):
     assert not edge_warp.is_block_like(types.SimpleNamespace(status=500))
 
 
+def test_transport_cancelled_error_is_retried_not_reported_blank(tmp_path, monkeypatch):
+    attempts = {'n': 0}
+
+    def effect(text, kwargs):
+        attempts['n'] += 1
+        if attempts['n'] == 1:
+            return asyncio.CancelledError()
+        return FRAME * 2
+
+    install_fake_tts(monkeypatch, effect=effect)
+
+    async def no_sleep(delay):
+        return None
+
+    monkeypatch.setattr(edge_warp.asyncio, 'sleep', no_sleep)
+    connectors = []
+    fake_connector_factory(monkeypatch, connectors)
+    logs: list[str] = []
+    provider = edge_warp.EdgeWarpProvider(
+        proxy='socks5://127.0.0.1:40000', cache_dir=tmp_path / 'cache',
+        retries=3, reconnect=False, log_fn=logs.append,
+    )
+    out = tmp_path / 'retry-cancel.mp3'
+    result = asyncio.run(provider.synthesize('Hello.', 'en-US-AriaNeural', str(out), 'English'))
+    assert out.is_file()
+    assert attempts['n'] == 2
+    assert result['retries'] == 1
+    assert any('ChunkCancelledError' in line for line in logs)
+
+
+def test_synthesis_error_never_has_blank_chunk_detail():
+    error = edge_warp.EdgeWarpSynthesisError([(1, asyncio.CancelledError())], 1)
+    text = str(error)
+    assert 'chunk 1 failed: CancelledError' in text
+    assert not text.endswith(': .')
+    assert 'CancelledError' in edge_warp.describe_error(asyncio.CancelledError())
+
+
+def test_real_outer_cancellation_still_propagates(tmp_path, monkeypatch):
+    started = asyncio.Event()
+
+    async def effect(text, kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    install_fake_tts(monkeypatch, effect=effect)
+    connectors = []
+    fake_connector_factory(monkeypatch, connectors)
+    provider = edge_warp.EdgeWarpProvider(
+        proxy='socks5://127.0.0.1:40000', cache_dir=tmp_path / 'cache',
+        retries=5, reconnect=False,
+    )
+
+    async def scenario():
+        task = asyncio.create_task(
+            provider.synthesize('Hello.', 'en-US-AriaNeural', str(tmp_path / 'cancel.mp3'), 'English')
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+
+
 def test_warp_reconnect_after_block_error(tmp_path, monkeypatch):
     calls = {'n': 0}
 

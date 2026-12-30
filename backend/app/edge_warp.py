@@ -138,10 +138,25 @@ class EdgeWarpSynthesisError(EdgeWarpError):
         self.transient = bool(failures) and all(
             _is_transient_failure(exc) for _, exc in failures
         )
-        detail = '; '.join(f'chunk {index} failed: {exc}' for index, exc in failures[:4])
+        parts: list[str] = []
+        for index, exc in failures[:4]:
+            try:
+                text = str(exc).strip()
+            except Exception:  # noqa: BLE001 - an exception must never hide the real failure
+                text = ''
+            # Exceptions without text (for example a bare CancelledError) still
+            # have to name their type instead of leaving "chunk 1 failed: .".
+            if not text:
+                text = describe_error(exc)
+            parts.append(f'chunk {index} failed: {text}')
+        detail = '; '.join(parts)
         if len(failures) > 4:
             detail += f'; ... (+{len(failures) - 4} more)'
         super().__init__(f'{len(failures)}/{total} chunk(s) failed: {detail}')
+
+
+class ChunkCancelledError(ConnectionError):
+    """A chunk connection cancelled itself (transport timeout race), not the run."""
 
 
 # --------------------------------------------------------------------------- #
@@ -608,8 +623,10 @@ def describe_error(exc: BaseException) -> str:
         raw_text = str(exc)
     except Exception:  # noqa: BLE001 - some aiohttp errors cannot render a URL
         raw_text = ''
-    text = re.sub(r'\s+', ' ', raw_text)[:180]
+    text = re.sub(r'\s+', ' ', raw_text).strip()[:180]
     prefix = f'HTTP {status} ' if status else ''
+    if not text:
+        return f'{prefix}{type(exc).__name__}'
     return f'{prefix}{type(exc).__name__}: {text}'
 
 
@@ -637,7 +654,7 @@ _TRANSIENT_NAMES = frozenset({
     'ConnectionClosedBeforeAudio', 'NoAudioReceived', 'IncompleteAudio',
     'WebSocketError', 'ClientError', 'ClientConnectionError',
     'ClientConnectorError', 'ServerDisconnectedError', 'ClientPayloadError',
-    'ClientOSError', 'TimeoutError',
+    'ClientOSError', 'TimeoutError', 'CancelledError', 'ChunkCancelledError',
 })
 
 
@@ -780,9 +797,36 @@ def _notify_rate_limit(args: argparse.Namespace, seconds: float) -> None:
         pass
 
 
+async def _stream_guarded(text: str, options: argparse.Namespace, connector: Any | None,
+                          owner_task: asyncio.Task[Any] | None) -> bytes:
+    """Stream one chunk, treating a transport's own task cancellation as retryable.
+
+    aiohttp/async-timeout can cancel the current task on a timeout race and leak
+    the CancelledError instead of TimeoutError. Only cancellation of the owning
+    synthesis task is a real stop; anything else is a dropped connection.
+    """
+    try:
+        return await stream_once(text, options, connector)
+    except asyncio.CancelledError as exc:
+        current = asyncio.current_task()
+        if (owner_task is not None and owner_task is not current
+                and not owner_task.cancelling()):
+            if current is not None:
+                uncancel = getattr(current, 'uncancel', None)
+                if callable(uncancel):
+                    try:
+                        uncancel()
+                    except Exception:  # noqa: BLE001
+                        pass
+            raise ChunkCancelledError(
+                'connection attempt was cancelled before audio arrived'
+            ) from exc
+        raise
+
+
 async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
                       connector: Any | None, sem: asyncio.Semaphore,
-                      stats: dict) -> bytes:
+                      stats: dict, owner_task: asyncio.Task[Any] | None = None) -> bytes:
     options = normalize_options(args)
     cache_path = _cache_path(options, text)
     if not options.no_cache and cache_path.is_file() and cache_path.stat().st_size > 0:
@@ -804,7 +848,7 @@ async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
         for attempt in range(1, options.retries + 1):
             started = time.perf_counter()
             try:
-                audio = await stream_once(text, options, connector)
+                audio = await _stream_guarded(text, options, connector, owner_task)
                 if not audio:
                     raise NoAudioReceived('service returned no audio')
                 save(audio)
@@ -813,8 +857,6 @@ async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
                 _log(options, f'[{idx}/{total}] ok  {len(audio) / 1024:.0f} KB in '
                      f'{time.perf_counter() - started:.1f}s')
                 return audio
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 stats['retries'] = stats.get('retries', 0) + 1
@@ -835,7 +877,7 @@ async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
             note: dict[str, str] = {}
             if await maybe_reconnect_warp(options, stats, note=note):
                 try:
-                    audio = await stream_once(text, options, connector)
+                    audio = await _stream_guarded(text, options, connector, owner_task)
                     if not audio:
                         raise NoAudioReceived('service returned no audio')
                     save(audio)
@@ -874,8 +916,9 @@ async def _run_core(args: argparse.Namespace, chunks: list[str], *,
     sem = asyncio.Semaphore(options.concurrency)
     stats: dict[str, Any] = {'cached': 0, 'net': 0, 'retries': 0, 'reconnects': 0}
     try:
+        owner_task = asyncio.current_task()
         tasks = [
-            asyncio.create_task(synth_chunk(i, total, chunk, options, connector, sem, stats))
+            asyncio.create_task(synth_chunk(i, total, chunk, options, connector, sem, stats, owner_task))
             for i, chunk in enumerate(chunks, 1)
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)

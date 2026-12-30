@@ -2355,7 +2355,7 @@ async def get_segment_audio(project_id: str, segment_id: str, request: Request):
     media_type = 'audio/wav' if str(clip['path']).lower().endswith('.wav') else 'audio/mpeg'
     return _file_response_with_range(request, Path(str(clip['path'])), media_type)
 
-def _error_text(error: BaseException | None) -> str:
+def _error_text(error: BaseException | None, retry: str = 'Translate') -> str:
     """An exception that carries no text still has to say what it was."""
     if error is None:
         return 'no error reported'
@@ -2363,7 +2363,7 @@ def _error_text(error: BaseException | None) -> str:
         # The thread pool was shut down under the run: the backend reloaded
         # (dev --reload) or the browser request was cancelled.
         return ('the run was interrupted (the backend restarted or the request was cancelled); '
-                'finished lines are kept, press Translate again')
+                f'finished lines are kept, press {retry} again')
     text = str(error).strip()
     return text or f'{error.__class__.__name__} (no message)'
 
@@ -5822,7 +5822,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         if isinstance(failure, SpeechRateLimitedError):
             detail = f'{failure} {kept} of {total_segments} line(s) are saved.'
         else:
-            detail = f'Voice generation failed: {failure}. Press Dub again to resume where it stopped.'
+            detail = f'Voice generation failed: {_error_text(failure, "Dub")}. Press Dub again to resume where it stopped.'
         raise HTTPException(status_code=502, detail=detail) from failure
     if cancelled:
         # The lines finished so far are kept as they are. The next Dub run fits them
