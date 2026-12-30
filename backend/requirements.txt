@@ -8,7 +8,10 @@ requests>=2.31
 # Direct dependency: speaker_diarization/gender_classifier import numpy at module
 # level. It also arrives via torch, but a direct import must be declared.
 numpy>=1.26,<3
-edge-tts>=7.3.1,<8
+edge-tts>=7.4.3,<8
+# SOCKS5 connector for the separate "Edge TTS (WARP)" engine, which routes
+# Edge TTS through the Cloudflare One Client local proxy (127.0.0.1:40000).
+aiohttp-socks>=0.8
 faster-whisper==1.2.1
 # Direct dependency: the VoxCPM2 ONNX engine imports onnxruntime and tokenizers
 # at runtime (both also arrive indirectly via faster-whisper/transformers).

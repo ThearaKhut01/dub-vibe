@@ -93,6 +93,37 @@ While a workflow runs, progress streams live over WebSocket into the workflow pa
 
 Projects (media, transcripts, translations, dub audio, chunk and export state) persist in a local SQLite database and restore when the app reopens. The sidebar lists every project — click to switch, trash to delete (media and exports included). Each export's destination folder is remembered.
 
+## Edge TTS (WARP) engine
+
+**Edge TTS (WARP)** (`edge_warp`) is a separate, optional voice engine that routes Edge TTS requests through the Cloudflare One Client (WARP) app's **Local proxy** SOCKS5 endpoint (`socks5://127.0.0.1:40000`, remote DNS). The existing **Edge TTS (free · Fast)** engine is untouched and remains the Auto default; nothing switches to WARP unless you pick it.
+
+1. Open **Cloudflare One Client** (WARP) → **Connected**, and set **Mode = Local proxy**. Keep it running.
+2. In the app, open **Inspector → Voice engine** and choose **Edge TTS (WARP · via Cloudflare local proxy)** (`edge_warp`). It offers the same per-language Edge voices as the direct engine (Khmer: `km-KH-PisethNeural` male, `km-KH-SreymomNeural` female).
+3. If the local proxy port is closed, synthesis stops with a clear message telling you to open Cloudflare One Client → Connected → Mode = Local proxy. The engine never silently falls back to direct mode unless you pass `--no-proxy` / `EdgeWarpProvider(direct=True)`.
+
+```powershell
+# self-test: local proxy + Cloudflare trace (warp=on), prints loc/colo/ip + edge-tts version
+.venv\Scripts\python.exe -m backend.app.edge_warp --check
+
+# Khmer examples (UTF-8 text/files supported on Windows)
+.venv\Scripts\python.exe -m backend.app.edge_warp "សួស្តី" -v km-KH-PisethNeural -o khmer_m.mp3
+.venv\Scripts\python.exe -m backend.app.edge_warp "សួស្តី" -v km-KH-SreymomNeural -o khmer_f.mp3
+.venv\Scripts\python.exe -m backend.app.edge_warp --file book.txt -v km-KH-SreymomNeural -o book.mp3
+
+# list voices through the proxy (optional substring filter)
+.venv\Scripts\python.exe -m backend.app.edge_warp --list-voices km-KH
+```
+
+- **Proxy override:** `--proxy socks5://host:port`, the `WARP_PROXY` environment variable, or `data/edge_warp.json` (`{"proxy": "...", "concurrency": 4, "cache_dir": "..."}`). `--no-proxy` connects directly (fallback mode).
+- **Chunking & concurrency:** sentence-aware chunks up to 1200 characters; bounded concurrency default 4 (max 8); one shared `aiohttp_socks.ProxyConnector` per run passed as `connector=` to `edge_tts.Communicate` (`connect_timeout=15`, `receive_timeout=90`, `max_retries=0`).
+- **Retries:** 5 attempts per chunk with exponential backoff (base 1.5 s, cap 30 s, jitter 0.7–1.3) and `Retry-After` respected on HTTP 429. After persistent 403 / 1006 / no-audio errors in proxy mode, WARP is reconnected via `warp-cli` (serialized, ~45 s cooldown, max 2 per run, leaves WARP connected).
+- **Disk cache:** each chunk is cached at `.tts_cache/<sha256(voice|rate|pitch|volume|text)>.mp3` (atomic writes); reruns reuse chunks with no network request. Disable with `--no-cache` or `EdgeWarpProvider(use_cache=False)`.
+- **UI status:** the **Voice engine** panel and the **Provider health** list show a live **WARP: ON / OFF** badge for Edge TTS (WARP), with loc/colo/ip when on and the proxy/setup error when off. The status is polled from `GET /api/tts/edge-warp/status` (also refreshed by the Refresh button).
+- **API:** `GET /api/tts/capabilities`, `GET /api/tts/edge-warp/status`, `GET /api/tts/edge-warp/check`, and `GET /api/tts/edge-warp/voices?filter=km-KH` expose the engine status, voices, and self-test.
+- **Dependencies:** `edge-tts>=7.4.3` and `aiohttp-socks>=0.8` (see `backend/requirements.txt`). For the desktop sidecar rebuild, run `npm run build:backend-sidecar` after installing them into the build environment.
+
+Note: this engine also uses Microsoft's consumer Edge "Read Aloud" endpoint through Cloudflare egress — it is unofficial, has no SLA, and Microsoft can change the endpoint/token at any time. Default concurrency stays at 4.
+
 ## VoxCPM Voice Clone (DUB mode)
 
 Choose **VoxCPM2 Voice Clone (English, own voice)** in the DUB mode voice engine list to dub a project in each speaker's own voice. For each speaker, the app cuts a short reference clip from that speaker's longest clean line in the source video, then speaks every translated line with VoxCPM2 in clone mode. The output uses the normal dub timeline, so overlap fitting and export work as they do for other engines.

@@ -4298,6 +4298,7 @@ def get_provider_status() -> list[dict]:
     whisper_ok = importlib.util.find_spec('faster_whisper') is not None
     argos_ok = _argos_available()
     edge_ok = importlib.util.find_spec('edge_tts') is not None
+    edge_warp_ok = edge_ok and importlib.util.find_spec('aiohttp_socks') is not None
     try:
         from . import qwen_local
 
@@ -4421,6 +4422,14 @@ def get_provider_status() -> list[dict]:
             'mode': 'FREE ONLINE',
             'connected': edge_ok,
             'primary': True,
+            'fallback': False,
+        },
+        {
+            'id': 'edge_warp',
+            'name': 'Edge TTS (WARP)',
+            'mode': 'FREE ONLINE',
+            'connected': edge_warp_ok,
+            'primary': False,
             'fallback': False,
         },
         {

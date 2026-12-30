@@ -59,6 +59,9 @@ from .online_providers import (
 )
 
 QUALITY_ORDER = ['gemini', 'openai', 'edge', 'voxcpm2', 'voxcpm_onnx']
+# Additional engines that can be picked explicitly but are NOT part of the
+# automatic quality order (auto keeps its existing Edge-first routing).
+EXTRA_PROVIDERS = ['edge_warp']
 OFFLINE_MULTILINGUAL_PROVIDERS = ('voxcpm2', 'voxcpm_onnx')
 # After an engine reports "no audio" for a language, skip it for that language for
 # this long. Without this a 300-line project retries a dead voice 3x per line.
@@ -163,11 +166,11 @@ def _default_voice(provider: str, requested: str | None) -> str:
 
 def candidate_providers(pref: str, lang_code: str, profile: dict | None) -> list[str]:
     """Ordered provider candidates honoring explicit preference, character override, and capability."""
-    if pref in QUALITY_ORDER and pref != 'auto':
+    if pref != 'auto' and pref in (*QUALITY_ORDER, *EXTRA_PROVIDERS):
         return [pref] if language_supported(pref, lang_code) else ['edge']
     override = (profile or {}).get('provider')
     head: list[str] = []
-    if override and override in QUALITY_ORDER:
+    if override and override in (*QUALITY_ORDER, *EXTRA_PROVIDERS):
         head.append(override)
     ordered = head + [p for p in QUALITY_ORDER if p not in head]
     # Providers that cannot speak the target language are skipped entirely.
@@ -421,6 +424,17 @@ async def _speak(provider: str, api_key: str | None, text: str, out_path: str, *
         target_voice = voice_lock.voice_id if voice_lock is not None else voice
         await EdgeTTSProvider().synthesize(text, target_voice, out_path, language_name, **options)
         return False, None
+    if provider == 'edge_warp':
+        from .edge_warp import EdgeWarpProvider
+
+        options = {}
+        if on_rate_limited is not None:
+            options['on_rate_limited'] = on_rate_limited
+        if voice_lock is not None:
+            options['voice_lock'] = voice_lock
+        target_voice = voice_lock.voice_id if voice_lock is not None else voice
+        await EdgeWarpProvider().synthesize(text, target_voice, out_path, language_name, **options)
+        return False, None
     if provider == 'gemini':
         await _call_engine(lambda: gemini_synthesize(
             api_key, text, out_path, model=model, voice=voice, style_instruction=style,
@@ -472,7 +486,7 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
             continue
 
         model = _model_for(provider, model_pref)
-        if provider == 'edge' and voice_lock is not None:
+        if provider in ('edge', 'edge_warp') and voice_lock is not None:
             # StrictVoiceLock is immutable and takes absolute precedence over profile/UI state.
             voice = voice_lock.voice_id
         else:
@@ -501,7 +515,7 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
                 from_clip_cache, clip_seconds = await _speak(
                     provider, None, text, out_path, language_name=language_name, model=model,
                     voice=voice, style=style, speed=speed, on_rate_limited=on_rate_limited,
-                    voice_lock=voice_lock if provider == 'edge' else None,
+                    voice_lock=voice_lock if provider in ('edge', 'edge_warp') else None,
                 )
         except _EngineSkipped as reason:
             attempts.append(f'{provider}: {reason}')

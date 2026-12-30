@@ -5,6 +5,7 @@ import type {
   ChromeProfilesSnapshot,
   CudaPackInfo,
   CustomApiConfig,
+  EdgeWarpStatus,
   HardwareInfo,
   MediaAsset,
   ModelStorageInfo,
@@ -36,6 +37,10 @@ interface StudioState {
   project: ProjectSummary;
   projectList: ProjectSummary[];
   providers: ProviderStatus[];
+  /** Live Cloudflare WARP / local-proxy status for the Edge TTS (WARP) engine. */
+  edgeWarpStatus: EdgeWarpStatus | null;
+  edgeWarpStatusLoading: boolean;
+  refreshEdgeWarpStatus: () => Promise<EdgeWarpStatus | null>;
   transcript: TimelineSegment[];
   dubAudioSegments: TimelineSegment[];
   videoChunks: Array<{ index: number; start: number; duration: number }>;
@@ -481,6 +486,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   project: initialProject,
   projectList: initialProjectList,
   providers: initialProviders,
+  edgeWarpStatus: null,
+  edgeWarpStatusLoading: false,
   transcript: initialSegments,
   dubAudioSegments: [],
   videoChunks: [],
@@ -1160,6 +1167,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       });
     } catch {
       // Backend offline; keep last known state.
+    }
+  },
+  refreshEdgeWarpStatus: async () => {
+    set({ edgeWarpStatusLoading: true });
+    try {
+      const response = await fetchWithTimeout(`${apiBase}/api/tts/edge-warp/status`, undefined, 20_000);
+      if (!response.ok) throw new Error(`Request failed: ${response.status}`);
+      const status = await response.json() as EdgeWarpStatus;
+      set({ edgeWarpStatus: status, edgeWarpStatusLoading: false });
+      return status;
+    } catch {
+      set({ edgeWarpStatusLoading: false });
+      return null;
     }
   },
   setProviderKey: async (provider, key) => {

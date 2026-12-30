@@ -33,6 +33,9 @@ __pycache__/
 /data/
 backend/data/
 
+# --- Edge TTS (WARP) per-chunk disk cache ---
+.tts_cache/
+
 # --- Downloaded model cache (managed via Model Manager) ---
 /models/
 

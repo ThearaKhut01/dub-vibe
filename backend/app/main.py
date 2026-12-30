@@ -1713,6 +1713,12 @@ async def tts_capabilities(model: str | None = None) -> dict[str, Any]:
     """Honest per-provider capability tables — the UI renders exactly this."""
     gemini_model = model or 'gemini-2.5-flash-preview-tts'
     openai_model = model or 'gpt-4o-mini-tts'
+    from backend.app import edge_warp as edge_warp_module
+
+    edge_voices_by_language = {
+        language: edge_voice_options(language)
+        for language in dict.fromkeys(language for language, _ in EDGE_LANGUAGE_VOICES)
+    }
     return {
         'gemini': {
             **online_providers.gemini_capabilities(gemini_model),
@@ -1730,16 +1736,27 @@ async def tts_capabilities(model: str | None = None) -> dict[str, Any]:
             'voices': [],  # served by Edge TTS' own language voice table
             # The UI offers exactly the voices Edge TTS has for the chosen
             # language (Khmer: male + female), so a pick never changes voice.
-            'voices_by_language': {
-                language: edge_voice_options(language)
-                for language in dict.fromkeys(language for language, _ in EDGE_LANGUAGE_VOICES)
-            },
+            'voices_by_language': edge_voices_by_language,
             'emotions': [],  # no real acting control
             'style_control': False,
             'languages': ['en', 'km', 'fr', 'es', 'zh', 'ja', 'ko', 'th', 'vi', 'de', 'pt', 'ru', 'ar', 'hi', 'id'],
             'khmer_supported': True,
             'key_configured': True,
             'label': 'Edge TTS (free · Fast)',
+        },
+        'edge_warp': {
+            # Same Edge voices as the direct engine, routed through the WARP
+            # local SOCKS5 proxy (Cloudflare One Client -> Connected -> Local proxy).
+            'voices': [],
+            'voices_by_language': edge_voices_by_language,
+            'emotions': [],
+            'style_control': False,
+            'languages': ['en', 'km', 'fr', 'es', 'zh', 'ja', 'ko', 'th', 'vi', 'de', 'pt', 'ru', 'ar', 'hi', 'id'],
+            'khmer_supported': True,
+            'key_configured': True,
+            'engine_id': edge_warp_module.ENGINE_ID,
+            'proxy': edge_warp_module.default_proxy(),
+            'label': edge_warp_module.NAME,
         },
         'voxcpm2': {
             'voices': [],
@@ -1782,6 +1799,61 @@ async def tts_capabilities(model: str | None = None) -> dict[str, Any]:
             'label': 'VoxCPM2 ONNX Voice Clone (English & Khmer, own voice)',
         },
         'emotions': online_providers.EMOTIONS,
+    }
+
+
+@app.get('/api/tts/edge-warp/status')
+async def tts_edge_warp_status() -> dict[str, Any]:
+    """Live WARP status for the UI badge (always HTTP 200, never raises)."""
+    from backend.app import edge_warp as edge_warp_module
+
+    return await edge_warp_module.check_warp_status()
+
+
+@app.get('/api/tts/edge-warp/check')
+async def tts_edge_warp_check() -> dict[str, Any]:
+    """Self-test for the Cloudflare One Client local-proxy route (warp=on)."""
+    from backend.app import edge_warp as edge_warp_module
+
+    result = await edge_warp_module.check_warp_status()
+    if not result.get('ok'):
+        raise HTTPException(
+            status_code=503,
+            detail=result.get('error') or 'Edge TTS (WARP) check failed',
+        )
+    return {'status': 'ok', **result}
+
+
+@app.get('/api/tts/edge-warp/voices')
+async def tts_edge_warp_voices(filter: str = '') -> dict[str, Any]:  # noqa: A002
+    """List Edge voices fetched through the WARP proxy connector."""
+    from backend.app import edge_warp as edge_warp_module
+
+    try:
+        rows = await edge_warp_module.list_voices_filtered(filter or '')
+    except edge_warp_module.WarpProxyUnavailableError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except Exception as error:  # noqa: BLE001
+        raise HTTPException(
+            status_code=502,
+            detail=f'Could not list Edge TTS voices through WARP: {error}',
+        ) from error
+    voices = [
+        {
+            'id': str(item.get('ShortName') or ''),
+            'voice': str(item.get('ShortName') or ''),
+            'name': str(item.get('FriendlyName') or item.get('ShortName') or ''),
+            'gender': str(item.get('Gender') or ''),
+            'locale': str(item.get('Locale') or ''),
+        }
+        for item in rows
+    ]
+    return {
+        'status': 'ok',
+        'engine': edge_warp_module.ENGINE_ID,
+        'filter': filter or '',
+        'count': len(voices),
+        'voices': voices,
     }
 
 
@@ -4923,7 +4995,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
     audio_dir.mkdir(parents=True, exist_ok=True)
     # Purge leftover VoxCPM .wav clips when running an explicit non-VoxCPM engine (e.g. Edge TTS)
     # so old clone/offline WAVs cannot linger on disk across engine switches.
-    if payload.tts_provider in ('edge', 'gemini', 'openai') and not payload.allow_tts_fallback:
+    if payload.tts_provider in ('edge', 'edge_warp', 'gemini', 'openai') and not payload.allow_tts_fallback:
         for stale_wav in audio_dir.glob('*.wav'):
             stale_wav.unlink(missing_ok=True)
     total_segments = len(segments)
@@ -5108,6 +5180,11 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             elif payload.tts_provider == 'edge':
                 voice_matches = (
                     (stored_voice.startswith('edge:') or ':' not in stored_voice)
+                    and stored_tail in (seg_lock.voice_id, expected_voice)
+                )
+            elif payload.tts_provider == 'edge_warp':
+                voice_matches = (
+                    (stored_voice.startswith('edge_warp:') or ':' not in stored_voice)
                     and stored_tail in (seg_lock.voice_id, expected_voice)
                 )
             elif payload.tts_provider in ('gemini', 'openai'):
@@ -6009,7 +6086,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
     all_audio_segments = project.get('audio_segments', [])
     audio_segments = list(all_audio_segments)
     provider_filtered = False
-    if payload.tts_provider in ('edge', 'gemini', 'openai') and not payload.allow_tts_fallback:
+    if payload.tts_provider in ('edge', 'edge_warp', 'gemini', 'openai') and not payload.allow_tts_fallback:
         provider_filtered = True
         audio_segments = [
             item for item in audio_segments

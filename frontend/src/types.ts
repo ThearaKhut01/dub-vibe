@@ -11,6 +11,23 @@ export interface ProviderStatus {
   fallback: boolean;
 }
 
+export interface EdgeWarpStatus {
+  ok: boolean;
+  engine?: string;
+  mode?: 'proxy' | 'direct';
+  proxy?: string | null;
+  proxy_open?: boolean | null;
+  warp?: string | null;
+  warp_on?: boolean;
+  loc?: string | null;
+  colo?: string | null;
+  ip?: string | null;
+  error?: string | null;
+  exit_code?: number;
+  edge_tts_version?: string;
+  aiohttp_socks_version?: string;
+}
+
 export interface CustomApiConfig {
   base_url: string;
   /** The full chain as typed, e.g. "model-a, model-b". */

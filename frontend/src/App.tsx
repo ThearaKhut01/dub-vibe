@@ -120,6 +120,7 @@ const VOICE_ENGINE_LABELS: Record<string, string> = {
   gemini: 'Google Gemini TTS',
   openai: 'OpenAI TTS',
   edge: 'Edge TTS (fast)',
+  edge_warp: 'Edge TTS (WARP)',
   voxcpm2: 'VoxCPM2',
   voxcpm_clone: 'VoxCPM2 Voice Clone',
   voxcpm_onnx: 'VoxCPM2 ONNX 4-bit Fast',
@@ -149,6 +150,9 @@ function App() {
     project,
     projectList,
     providers,
+    edgeWarpStatus,
+    edgeWarpStatusLoading,
+    refreshEdgeWarpStatus,
     transcript,
     dubAudioSegments,
     videoChunks,
@@ -752,6 +756,7 @@ function App() {
       setApiAvailable(healthRes?.ok ?? false);
       await hydrateStudio();
       await refreshVoiceConfig();
+      await refreshEdgeWarpStatus();
       setNotice('Studio, AI engines, and timeline refreshed successfully.');
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Refresh failed.');
@@ -1795,6 +1800,7 @@ function App() {
     }
     if (activeStep.id === 'voice') {
       if (ttsProvider === 'edge') return new Set(['edge_tts']);
+      if (ttsProvider === 'edge_warp') return new Set(['edge_warp']);
       if (ttsProvider === 'voxcpm2' || ttsProvider === 'voxcpm_clone') return new Set(['voxcpm2']);
       if (ttsProvider === 'voxcpm_onnx' || ttsProvider === 'voxcpm_onnx_clone') return new Set(['voxcpm_onnx']);
       if (ttsProvider === 'gemini' || ttsProvider === 'openai') return new Set<string>();
@@ -1901,6 +1907,17 @@ function App() {
     const timer = window.setInterval(() => void refreshVoiceConfig(), 5000);
     return () => window.clearInterval(timer);
   }, [apiAvailable, capabilitiesLoaded, refreshVoiceConfig]);
+  // Live WARP / local-proxy status for the Edge TTS (WARP) engine. Polls faster
+  // while that engine is selected and refreshes immediately on selection.
+  useEffect(() => {
+    if (apiAvailable !== true) return;
+    void refreshEdgeWarpStatus();
+    const interval = window.setInterval(
+      () => void refreshEdgeWarpStatus(),
+      ttsProvider === 'edge_warp' ? 15_000 : 30_000,
+    );
+    return () => window.clearInterval(interval);
+  }, [apiAvailable, ttsProvider, refreshEdgeWarpStatus]);
   // Character list follows the loaded project.
   useEffect(() => { void refreshCharacters(); }, [project.id, refreshCharacters]);
 
@@ -2035,7 +2052,7 @@ function App() {
 
   const engineSupportsLanguage = (engine: string, language: string): boolean => {
     const caps = voiceCapabilities[engine];
-    if (!caps) return engine === 'edge';
+    if (!caps) return engine === 'edge' || engine === 'edge_warp';
     return caps.languages.includes(languageCodeOf(language));
   };
 
@@ -2056,8 +2073,8 @@ function App() {
     if (resolved === 'gemini' || resolved === 'openai') {
       return (voiceCapabilities[resolved]?.voices ?? []).map((voice) => ({ id: voice.id, label: `${voice.id} (${voice.style})` }));
     }
-    if (resolved === 'edge') {
-      const byLanguage = voiceCapabilities.edge?.voices_by_language ?? {};
+    if (resolved === 'edge' || resolved === 'edge_warp') {
+      const byLanguage = voiceCapabilities[resolved]?.voices_by_language ?? voiceCapabilities.edge?.voices_by_language ?? {};
       const voices = byLanguage[language] ?? [];
       if (voices.length > 0) return voices.map((voice) => ({ id: voice.id, label: voice.label }));
       return [{ id: 'auto', label: 'Default voice for this language' }];
@@ -2096,6 +2113,26 @@ function App() {
     return `${selectableVoices.length} voice${selectableVoices.length === 1 ? '' : 's'} available · ${engineWithModel} · ${targetLanguage}`;
   }, [effectiveVoiceEngine, selectableVoices, targetLanguage, ttsModel]);
 
+  const edgeWarpOn = edgeWarpStatus?.warp_on === true || edgeWarpStatus?.warp === 'on';
+  const edgeWarpChecking = edgeWarpStatusLoading && !edgeWarpStatus;
+  const edgeWarpDetail = edgeWarpOn
+    ? [
+        edgeWarpStatus?.proxy ? `proxy ${edgeWarpStatus.proxy}` : '',
+        edgeWarpStatus?.loc ? `loc ${edgeWarpStatus.loc}` : '',
+        edgeWarpStatus?.colo ? `colo ${edgeWarpStatus.colo}` : '',
+        edgeWarpStatus?.ip ? `ip ${edgeWarpStatus.ip}` : '',
+      ].filter(Boolean).join(' · ')
+    : edgeWarpStatus?.mode === 'direct'
+      ? 'Direct mode configured (WARP is not used).'
+      : edgeWarpStatus?.proxy_open === false
+        ? `Local proxy closed (${edgeWarpStatus?.proxy ?? 'socks5://127.0.0.1:40000'}) — open Cloudflare One Client → Connected, Mode = Local proxy.`
+        : edgeWarpStatus?.error
+          ? edgeWarpStatus.error
+          : !apiAvailable
+            ? 'Local API is offline.'
+            : edgeWarpStatus
+              ? `warp=${edgeWarpStatus.warp ?? 'off'} — traffic is not egressing via WARP.`
+              : 'Checking Cloudflare One Client local proxy…';
   const providerCaps = ttsProvider && ttsProvider !== 'auto' ? voiceCapabilities[ttsProvider] : null;
   const voxcpmLanguageOk = targetLanguage === 'English' || targetLanguage === 'Khmer';
   const voxcpmUnavailable = voiceCapabilities['voxcpm2']?.installed === false || !voxcpmLanguageOk;
@@ -3376,6 +3413,7 @@ function App() {
                   <option value="gemini">Google Gemini TTS (premium)</option>
                   <option value="openai">OpenAI TTS</option>
                   <option value="edge">Edge TTS (free · Fast)</option>
+                  <option value="edge_warp">Edge TTS (WARP · via Cloudflare local proxy)</option>
                   <option value="voxcpm2" disabled={voxcpmUnavailable}>
                     {voiceCapabilities['voxcpm2']?.installed === false
                       ? 'VoxCPM2 (offline, EN/KM) — download in AI Models'
@@ -3404,6 +3442,36 @@ function App() {
                       ? `Dubs ${targetLanguage} with ${VOICE_ENGINE_LABELS[ttsProvider] ?? ttsProvider}${ttsModel ? ` · ${ttsModel}` : ''}.`
                       : `${VOICE_ENGINE_LABELS[ttsProvider] ?? ttsProvider} does not list ${targetLanguage}; the dub falls back to another engine.`}
                 </p>
+                {ttsProvider === 'edge_warp' && (
+                  <div className={`mt-2 rounded-lg border px-2.5 py-2 text-[10px] leading-4 ${
+                    edgeWarpOn
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
+                      : 'border-orange-500/30 bg-orange-500/10 text-orange-200'
+                  }`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-semibold tracking-wide">
+                        <span className={`h-1.5 w-1.5 rounded-full ${
+                          edgeWarpChecking
+                            ? 'animate-pulse bg-amber-300'
+                            : edgeWarpOn ? 'bg-emerald-400' : 'bg-orange-400'
+                        }`} />
+                        WARP: {edgeWarpChecking ? 'CHECKING…' : edgeWarpOn ? 'ON' : 'OFF'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void refreshEdgeWarpStatus()}
+                        title="Re-check WARP status"
+                        className="flex items-center gap-1 text-[10px] text-slate-300 transition hover:text-white"
+                      >
+                        <RefreshCw size={10} className={edgeWarpStatusLoading ? 'animate-spin-fast' : ''} />
+                        Check
+                      </button>
+                    </div>
+                    <p className={`mt-1 break-words ${edgeWarpOn ? 'text-emerald-200/75' : 'text-orange-200/80'}`}>
+                      {edgeWarpDetail}
+                    </p>
+                  </div>
+                )}
                 {(ttsProvider === 'voxcpm2' || ttsProvider === 'voxcpm_clone') && (
                   <button
                     type="button"
@@ -4039,6 +4107,19 @@ function App() {
                       <span className="flex items-center gap-1.5 rounded-full bg-sky-500/20 px-2 py-1 text-[10px] font-semibold text-sky-200">
                         <RefreshCw size={10} className="animate-spin-fast" />
                         Working…
+                      </span>
+                    ) : provider.id === 'edge_warp' && provider.connected ? (
+                      <span
+                        title={edgeWarpDetail}
+                        className={`rounded-full px-2 py-1 text-[10px] font-semibold ${
+                          edgeWarpOn
+                            ? 'bg-emerald-500/20 text-emerald-200'
+                            : edgeWarpChecking
+                              ? 'bg-amber-500/20 text-amber-200'
+                              : 'bg-orange-500/20 text-orange-200'
+                        }`}
+                      >
+                        {edgeWarpChecking ? 'WARP …' : `WARP ${edgeWarpOn ? 'ON' : 'OFF'}`}
                       </span>
                     ) : (
                       <span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${provider.connected ? 'bg-emerald-500/20 text-emerald-200' : 'bg-orange-500/20 text-orange-200'}`}>
