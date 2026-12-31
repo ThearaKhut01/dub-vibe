@@ -71,6 +71,10 @@ class ProcessingRequest(BaseModel):
     # always replaced by the dub when separation is available).
     keep_music: bool = True
     keep_sfx: bool = True
+    # Preserved emotional vocalizations (screams, laughs, cries, gasps, sighs):
+    # independent layer mixed under the dub without touching the dialogue bed.
+    keep_nonverbal: bool = True
+    nonverbal_volume: float = Field(default=1.0, ge=0.0, le=1.0)
     # Video chunking: length of each part in seconds (10 s – 2 h). None clears chunking.
     chunk_seconds: float | None = Field(default=None, ge=10, le=7200)
     # Export shape: one combined MP4, one MP4 per chunked part, or both.
@@ -156,6 +160,11 @@ class SegmentUpdate(BaseModel):
     end: float | None = Field(default=None, ge=0)
     gender: Literal['Male', 'Female'] | None = None
     leak_warning: bool | None = None
+
+
+class VocalEventCorrection(BaseModel):
+    """Manual Keep/Remove override for one detected vocalization event."""
+    action: Literal['keep', 'remove']
 
 
 class SegmentSplit(BaseModel):

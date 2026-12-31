@@ -14,6 +14,7 @@ import type {
   ProviderStatus,
   TimelineSegment,
   TranslationCacheStats,
+  VocalEvent,
   WhisperModelInfo,
   WorkflowProgressMessage,
   WorkflowStep,
@@ -52,6 +53,10 @@ interface StudioState {
   defaultExportFolder: string | null;
   exportFolder: string | null;
   separated: boolean;
+  /** Detected non-speech vocalizations (screams, laughs, cries, gasps...). */
+  vocalEvents: VocalEvent[];
+  refreshVocalEvents: () => Promise<VocalEvent[]>;
+  setVocalEventAction: (eventId: string, action: 'keep' | 'remove') => Promise<void>;
   processingLog: LogEntry[];
   models: WhisperModelInfo[];
   sensevoiceModel: WhisperModelInfo | null;
@@ -188,6 +193,8 @@ interface StudioState {
     autoDuck: boolean;
     keepMusic: boolean;
     keepSfx: boolean;
+    keepNonverbal: boolean;
+    nonverbalVolume: number;
     platformStyle: 'original' | 'vertical' | 'standard' | 'square';
   }) => Promise<{ vtt: string | null; videoUrl: string | null; parts: Array<{ index: number; name: string }>; folder: string | null; files: string[] }>;
   clearProject: () => void;
@@ -218,6 +225,7 @@ interface WorkspacePayload {
   parts_count?: number;
   export_folder?: string | null;
   separated?: boolean;
+  vocal_events?: VocalEvent[];
   can_undo_overlaps?: boolean;
   workflow: { imported: boolean; chunked?: boolean; transcribed: boolean; translated: boolean; dubbed: boolean; subtitles_exported: boolean; video_ready?: boolean };
 }
@@ -381,6 +389,7 @@ const workspaceToPatch = (workspace: WorkspacePayload, state: StudioState) => ({
   defaultExportFolder: null,
   exportFolder: workspace.export_folder ?? null,
   separated: Boolean(workspace.separated),
+  vocalEvents: Array.isArray(workspace.vocal_events) ? workspace.vocal_events : [],
   canUndoOverlaps: Boolean(workspace.can_undo_overlaps),
   // The workspace reload can point every index at freshly written clips.
   dubAudioVersion: state.dubAudioVersion + 1,
@@ -518,6 +527,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   defaultExportFolder: null,
   exportFolder: null,
   separated: false,
+  vocalEvents: [],
   canUndoOverlaps: false,
   dubAudioVersion: 0,
   processingLog: [],
@@ -589,6 +599,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           ? { ...step, status: 'Completed' as const, detail: 'Original voice extracted — ready for Transcribe', progress: 100 }
           : step),
       } : state));
+      if (get().project.id === projectId) {
+        await get().refreshVocalEvents();
+      }
       return payload as { message?: string };
     } catch (error) {
       get().appendLog(error instanceof Error ? error.message : 'Audio separation failed', 'error');
@@ -602,6 +615,42 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       throw error;
     } finally {
       activeWorkflowKeys.delete(separateKey);
+    }
+  },
+  refreshVocalEvents: async () => {
+    const projectId = get().project.id;
+    if (!projectId) return [];
+    try {
+      const payload = await readJson<{ events?: VocalEvent[] }>(`/api/projects/${projectId}/vocal-events`);
+      const events = Array.isArray(payload.events) ? payload.events : [];
+      set((state) => (state.project.id === projectId ? { vocalEvents: events } : state));
+      return events;
+    } catch {
+      return get().vocalEvents;
+    }
+  },
+  setVocalEventAction: async (eventId, action) => {
+    const projectId = get().project.id;
+    if (!projectId) return;
+    try {
+      const response = await fetchWithTimeout(
+        `${apiBase}/api/projects/${projectId}/vocal-events/${encodeURIComponent(eventId)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action }),
+        },
+      );
+      if (!response.ok) {
+        const problem = await response.json().catch(() => ({}));
+        throw new Error(problem.detail ?? `Unable to update vocal event (HTTP ${response.status})`);
+      }
+      const payload = await response.json();
+      const events = Array.isArray(payload.events) ? payload.events : [];
+      set((state) => (state.project.id === projectId ? { vocalEvents: events } : state));
+    } catch (error) {
+      get().appendLog(error instanceof Error ? error.message : 'Could not update vocal event', 'error');
+      throw error;
     }
   },
   refreshModels: async () => {
@@ -1487,6 +1536,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       exportedParts: [],
       exportFolder: null,
       separated: false,
+      vocalEvents: [],
       characters: { speakers: [], characters: {} },
       activeTranslateEngine: null,
       activeSeparateEngine: null,
@@ -2031,6 +2081,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             : state.dubAudioSegments,
         };
       });
+      // Transcription re-runs acoustic/ASR vocal-event analysis on the backend.
+      if (workflow === 'transcribe' && currentProjectId) {
+        void get().refreshVocalEvents();
+      }
       // A cancelled transcribe or dub keeps its finished work: the caller stops instead of continuing.
       return { cancelled: stepCancelled, kept: payload.result?.segments?.length ?? 0 };
     } catch (error) {
@@ -2098,6 +2152,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           auto_duck: options.autoDuck,
           keep_music: options.keepMusic,
           keep_sfx: options.keepSfx,
+          keep_nonverbal: options.keepNonverbal,
+          nonverbal_volume: options.nonverbalVolume,
           platform_style: options.platformStyle,
           // The preview and this export read the same normalised design values.
           design: designPayload(useDesignStore.getState()),
@@ -2134,6 +2190,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             : { ...step, status: 'Skipped', detail: 'Subtitle sync disabled by user', progress: 0 }
           : step),
       } : state));
+      // Export may refresh a stale vocal-event layer (older analysis without
+      // ASR evidence); pull the corrected event list into the UI.
+      if (get().project.id === targetProjectId) {
+        void get().refreshVocalEvents();
+      }
       const exportBust = Date.now();
       return {
         vtt: payload.export?.payload ?? null,
@@ -2165,6 +2226,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       defaultExportFolder: null,
       exportFolder: null,
       separated: false,
+      vocalEvents: [],
       canUndoOverlaps: false,
       dubAudioVersion: 0,
       mediaLibrary: initialMedia,

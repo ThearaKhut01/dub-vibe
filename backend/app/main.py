@@ -67,7 +67,7 @@ from backend.app.chunking import SmartChunkEngine, format_timestamp, merge_split
 from backend.app import acting, api_events, api_keys, chrome_profiles, cuda_pack, export_design, gemini_web, model_manager, online_providers, sensevoice_local, speaker_diarization, translation_memory, tts_service, voxcpm_local, voxcpm_onnx
 from backend.app import segment_tts
 from backend.app import ocr_subs
-from backend.app.models import ProjectRequest, ProjectSummary, ProviderSettings, ProcessingRequest, SegmentSplit, SegmentUpdate, WorkflowProgress
+from backend.app.models import ProjectRequest, ProjectSummary, ProviderSettings, ProcessingRequest, SegmentSplit, SegmentUpdate, VocalEventCorrection, WorkflowProgress
 from backend.app.providers import (
     BROWSER_TRANSLATION_ENGINES,
     EDGE_LANGUAGE_VOICES,
@@ -498,6 +498,8 @@ async def cut_project_video(project_id: str, payload: ProcessingRequest) -> dict
     project['chunks'] = []
     project['chunk_seconds'] = None
     project['separated'] = False
+    project['stems'] = None
+    project['vocal_events'] = []
     await run_in_threadpool(shutil.rmtree, DATA_ROOT / project_id / 'stems', True)
     await run_in_threadpool(shutil.rmtree, DATA_ROOT / project_id / 'chunks', True)
 
@@ -2819,6 +2821,18 @@ async def get_project_workspace(project_id: str) -> dict[str, Any]:
     if project is None:
         raise HTTPException(status_code=404, detail=f'Project {project_id} not found')
     segments = project.get('segments', [])
+    # Heal projects whose saved nonverbal layer predates ASR-backed analysis
+    # (older analyzer kept whole non-Latin dialogues as "vocalizations").
+    if _vocal_events_need_refresh(project):
+        try:
+            refreshed = await run_in_threadpool(
+                _analyze_project_vocals, project_id, project,
+                list(segments), False,
+            )
+            if refreshed:
+                persist_project(project_id)
+        except Exception:
+            pass
     return {
         'project': ProjectSummary(**project),
         'segments': segments,
@@ -2837,6 +2851,7 @@ async def get_project_workspace(project_id: str) -> dict[str, Any]:
             (project.get('stems') or {}).get('sfx')
             and Path(str((project.get('stems') or {})['sfx'])).is_file()
         ),
+        'vocal_events': project.get('vocal_events', []),
         'workflow': {
             'imported': bool(project.get('media_path') and Path(project['media_path']).is_file()),
             'chunked': bool(project.get('chunks')),
@@ -3248,6 +3263,7 @@ async def _finalize_single_imported_media(
     project['chunk_seconds'] = None
     shutil.rmtree(DATA_ROOT / project_id / 'stems', ignore_errors=True)
     project['stems'] = None
+    project['vocal_events'] = []
     project['status'] = 'Ready'
     project['progress'] = 5
     metadata: dict[str, Any] = {'duration': '00:00:00', 'resolution': 'Unknown'}
@@ -3575,6 +3591,7 @@ async def _finalize_merged_media(
     project['chunk_seconds'] = None
     shutil.rmtree(DATA_ROOT / project_id / 'stems', ignore_errors=True)
     project['stems'] = None
+    project['vocal_events'] = []
     project['status'] = 'Ready'
     project['progress'] = 5
     project['duration'] = duration_str
@@ -4187,10 +4204,20 @@ async def _separate_audio(project_id: str, project: dict[str, Any]) -> dict[str,
 
     project['stems'] = {'voices': str(voices_path), 'music': str(music_path), 'sfx': str(sfx_path)}
     project['separated'] = True
+    # First pass analyzes the vocal stem with acoustic evidence only;
+    # transcription refines it with word-level ASR evidence afterwards.
+    try:
+        await emit_progress(project_id, 'Separating audio', 97,
+                            'Detecting non-speech vocalizations (screams, laughs, gasps)...',
+                            engine='demucs')
+        await run_in_threadpool(_analyze_project_vocals, project_id, project,
+                                list(project.get('segments') or []), False)
+    except Exception as error:  # noqa: BLE001 — separation itself succeeded
+        project['nonverbal_error'] = str(error)
     persist_project(project_id)
     final_message = ('Voice, music, and sound effects separated with the 4-stem studio separator. '
-                     'Exports replace the original dialogue with the dub while SFX/music stay on '
-                     'and mute/duck across every original dialogue span.')
+                     'Exports replace spoken dialogue with the dub while emotional vocalizations '
+                     'are preserved and SFX/music stay on.')
     await emit_progress(project_id, 'Separating audio', 100, final_message, engine='demucs')
     update_project(project_id, status='Ready')
     return {'project_id': project_id, 'status': 'ok', 'stems': project['stems'], 'message': final_message}
@@ -4258,6 +4285,101 @@ def _dialogue_stem(project: dict[str, Any]) -> str | None:
     stems = project.get('stems') or {}
     path = str(stems.get('voices') or '')
     return path if path and Path(path).is_file() else None
+
+
+def _nonverbal_stem(project: dict[str, Any]) -> str | None:
+    """Rendered emotional-vocalization layer (voices minus confirmed speech)."""
+    stems = project.get('stems') or {}
+    path = str(stems.get('nonverbal') or '')
+    return path if path and Path(path).is_file() else None
+
+
+_VOCAL_EVENTS_LOCK = threading.Lock()
+# Incremented when the vocal-event analyzer changes in a way that invalidates
+# saved events (v1 ignored non-Latin transcripts, keeping whole dialogues).
+VOCAL_ANALYSIS_VERSION = 2
+
+
+def _vocal_events_need_refresh(project: dict[str, Any]) -> bool:
+    """True when the saved nonverbal layer was built without ASR speech evidence.
+
+    Separation saves acoustic-only events; transcription refreshes them with
+    word timings. A project whose refresh never landed (older analyzer, failed
+    re-analysis) would otherwise export the untouched dialogue inside the
+    "vocalization" layer next to the dub. When the transcript has lexical
+    speech, export refreshes once before mixing so the original voice can never
+    play under the dub.
+    """
+    if _nonverbal_stem(project) is None:
+        return False
+    segments = project.get('segments') or []
+    if not segments:
+        return False
+    marker = project.get('vocal_analysis') or {}
+    if int(marker.get('version') or 0) >= VOCAL_ANALYSIS_VERSION and marker.get('has_asr'):
+        return False
+    from backend.app import vocal_events
+    for segment in segments:
+        words = segment.get('words') or []
+        tokens = (
+            [str(word.get('word') or word.get('text') or '') for word in words]
+            if words else str(segment.get('text') or '').split()
+        )
+        if any(vocal_events.is_lexical_token(token) for token in tokens):
+            return True
+    return False
+
+
+def _analyze_project_vocals(project_id: str, project: dict[str, Any],
+                            asr_segments: list[dict[str, Any]] | None = None,
+                            preserve_actions: bool = False) -> dict[str, Any] | None:
+    """Analyze the vocal stem, render the nonverbal layer, and store events.
+
+    ``asr_segments`` are taken as-facto speech evidence (Whisper word/segment
+    timestamps). Empty/None runs the acoustic-only pass (used right after
+    separation, before transcription exists).
+    """
+    voices = _dialogue_stem(project)
+    if not voices:
+        return None
+    from backend.app import vocal_events
+
+    stems_dir = DATA_ROOT / project_id / 'stems'
+    stems_dir.mkdir(parents=True, exist_ok=True)
+    existing_actions: dict[str, str] = {}
+    if preserve_actions:
+        for event in project.get('vocal_events') or []:
+            if isinstance(event, dict) and event.get('id'):
+                existing_actions[str(event['id'])] = str(event.get('action') or 'keep')
+    with _VOCAL_EVENTS_LOCK:
+        analysis = vocal_events.analyze_vocal_track(
+            voices,
+            asr_segments if asr_segments is not None else (project.get('segments') or []),
+            existing_actions or None,
+        )
+        events = vocal_events.json_events(analysis['events'])
+        out_path = stems_dir / 'original-nonverbal.wav'
+        render = vocal_events.render_nonverbal_stem(voices, events, out_path)
+        vocal_events.write_event_previews(voices, events, stems_dir / 'vocal-events')
+        (stems_dir / 'vocal-events.json').write_text(
+            json.dumps(events, ensure_ascii=False, indent=2), encoding='utf-8',
+        )
+        stems = project.setdefault('stems', {})
+        stems['nonverbal'] = str(out_path)
+        project['vocal_events'] = events
+        project['vocal_analysis'] = {
+            'version': VOCAL_ANALYSIS_VERSION,
+            'has_asr': bool(analysis.get('asr_speech_spans')),
+            'speech_spans': len(analysis.get('asr_speech_spans') or []),
+        }
+        analysis['render'] = render
+    return analysis
+
+
+def _is_nonverbal_only_segment(text: str) -> bool:
+    from backend.app import vocal_events
+
+    return vocal_events.segment_is_nonverbal_text(text)
 
 
 def _slice_audio_chunk(
@@ -4621,13 +4743,29 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
             for index, chunk in enumerate(chunks[:len(chunk_results)]):
                 offset = float(chunk.get('start') or 0)
                 for segment in chunk_results[index]['segments']:
-                    merged_segments.append({
+                    merged = {
                         'id': f'seg_{len(merged_segments) + 1}',
                         'start': round(float(segment['start']) + offset, 3),
                         'end': round(float(segment['end']) + offset, 3),
                         'speaker': segment.get('speaker', 'Speaker 1'),
                         'text': segment['text'],
-                    })
+                    }
+                    # Keep word-level timing across chunks: selective dialogue
+                    # removal uses every word's exact span as ASR evidence.
+                    chunk_words = []
+                    for word in segment.get('words') or []:
+                        try:
+                            chunk_words.append({
+                                'start': round(float(word['start']) + offset, 3),
+                                'end': round(float(word['end']) + offset, 3),
+                                'word': word.get('word', ''),
+                                'probability': round(float(word.get('probability', 0.8) or 0.8), 2),
+                            })
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                    if chunk_words:
+                        merged['words'] = chunk_words
+                    merged_segments.append(merged)
             detected = majority or next(
                 (item.get('language') for item in chunk_results if item.get('language')), None
             )
@@ -4681,10 +4819,48 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
     # saved timeline is rejoined here, before translation reads it, so a half-line
     # and its 1–2 s tail are translated and dubbed as the one sentence they are.
     merged_lines = 0
+    # Keep the raw segment/word evidence for vocal-event analysis before
+    # sentence merging can drop individual word timings.
+    analysis_segments = [dict(segment) for segment in result['segments']]
     if payload.merge_sentences and result['segments']:
         before = len(result['segments'])
         result['segments'] = merge_split_sentences(result['segments'])
         merged_lines = before - len(result['segments'])
+    if result['segments'] and not cancelled:
+        try:
+            analysis = await run_in_threadpool(
+                _analyze_project_vocals, payload.project_id, project,
+                analysis_segments, False,
+            )
+            if analysis is not None:
+                kept_events = [
+                    event for event in (project.get('vocal_events') or [])
+                    if event.get('action') == 'keep'
+                ]
+                filtered_segments: list[dict[str, Any]] = []
+                skipped_nonverbal = 0
+                for segment in result['segments']:
+                    if _is_nonverbal_only_segment(str(segment.get('text') or '')):
+                        s_start = float(segment.get('start') or 0)
+                        s_end = float(segment.get('end') or s_start)
+                        s_dur = max(0.01, s_end - s_start)
+                        matches_event = any(
+                            max(0.0, min(s_end, float(event['end'])) - max(s_start, float(event['start'])))
+                            >= 0.5 * min(s_dur, max(0.01, float(event['end']) - float(event['start'])))
+                            for event in kept_events
+                        )
+                        if matches_event:
+                            skipped_nonverbal += 1
+                        # Non-lexical lines are never translated or TTS-dubbed:
+                        # kept ones live in the preserved vocalization layer,
+                        # removed ones are dropped from the release entirely.
+                        continue
+                    filtered_segments.append(segment)
+                result['segments'] = filtered_segments
+                result['preserved_vocal_events'] = len(kept_events)
+                result['nonverbal_segments_skipped'] = skipped_nonverbal
+        except Exception as error:  # noqa: BLE001 — transcript still succeeds
+            result['nonverbal_warning'] = str(error)
     if not (cancelled and not result['segments']):
         if result['segments']:
             ffmpeg_for_gender = find_media_tool('ffmpeg')
@@ -6452,6 +6628,23 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
     export_dir.mkdir(parents=True, exist_ok=True)
     stems = project.get('stems') or {}
     separated = any(Path(str(path)).is_file() for path in stems.values())
+    # A nonverbal layer analyzed without ASR evidence can contain the entire
+    # original dialogue: rebuild it from the current transcript before mixing.
+    # If the rebuild fails, skip the layer rather than leak the original voice.
+    vocal_events_trusted = True
+    if separated and _vocal_events_need_refresh(project):
+        try:
+            refreshed = await run_in_threadpool(
+                _analyze_project_vocals, payload.project_id, project,
+                list(project.get('segments') or []), False,
+            )
+            vocal_events_trusted = bool(refreshed) and bool(
+                (project.get('vocal_analysis') or {}).get('has_asr')
+            )
+            if refreshed:
+                persist_project(payload.project_id)
+        except Exception:
+            vocal_events_trusted = False
     all_audio_segments = project.get('audio_segments', [])
     audio_segments = list(all_audio_segments)
     provider_filtered = False
@@ -6631,6 +6824,7 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
 
                 filter_parts = []
                 command = [ffmpeg, '-y', '-i', media_path]
+                next_input = 1
                 # When the audio was separated, the original dialogue layer is
                 # replaced by the dub and the "original audio" source is the
                 # SFX/music bed with per-layer toggles. The 0% rule must not
@@ -6652,22 +6846,43 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                     and ((bed_active and payload.auto_duck) or payload.original_audio_volume > 0.001)
                 )
                 original_input = '[0:a:0]'
-                group_offset = 1
                 if bed_active and use_original:
                     for layer in bed_layers:
                         command.extend(['-i', layer])
                     if len(bed_layers) == 1:
-                        filter_parts.append('[1:a]anull[bedbus]')
+                        filter_parts.append(f'[{next_input}:a]anull[bedbus]')
                     else:
-                        filter_parts.append('[1:a][2:a]amix=inputs=2:duration=longest:normalize=0[bedbus]')
+                        filter_parts.append(
+                            f'[{next_input}:a][{next_input + 1}:a]'
+                            'amix=inputs=2:duration=longest:normalize=0[bedbus]'
+                        )
                     original_input = '[bedbus]'
-                    group_offset = 1 + len(bed_layers)
+                    next_input += len(bed_layers)
+                # Preserved emotional vocalizations are an independent layer:
+                # kept out of the dialogue-bed duck envelope entirely, at their
+                # own user-set level and only when the project has one.
+                nonverbal_path = _nonverbal_stem(project) if (separated and vocal_events_trusted) else None
+                use_nonverbal = bool(
+                    payload.keep_nonverbal and nonverbal_path
+                    and payload.nonverbal_volume > 0.001
+                )
+                nonverbal_label: str | None = None
+                if use_nonverbal and nonverbal_path:
+                    command.extend(['-i', nonverbal_path])
+                    raw_label = f'[{next_input}:a]'
+                    next_input += 1
+                    filter_parts.append(
+                        f'{raw_label}volume={payload.nonverbal_volume:.3f}[nonverbal]'
+                    )
+                    nonverbal_label = '[nonverbal]'
                 group_labels = []
                 for group_index, group_path in enumerate(group_paths):
                     # Group tracks already carry absolute timing from their internal
                     # adelay chains, so they mix in at t=0 without extra delay.
                     command.extend(['-i', str(group_path)])
-                    group_labels.append(f'[{group_offset + group_index}:a]')
+                    group_labels.append(f'[{next_input + group_index}:a]')
+                group_input_offset = next_input
+                next_input += len(group_paths)
                 _append_dub_voice_bus(filter_parts, group_labels, payload.dub_voice_volume, 'voicesmix')
                 max_audio_end = max((float(seg.get('end') or 0) for seg in audio_segments), default=duration)
                 export_duration = max(duration, max_audio_end)
@@ -6687,21 +6902,21 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                         export_duration,
                         payload.original_audio_volume,
                     )
+                mix_labels = ['[voicesmix]']
+                if use_nonverbal and nonverbal_label:
+                    mix_labels.append(nonverbal_label)
                 if use_ducking and duck_envelope is not None:
                     # Movie feel: the bed plays at full level in gaps and is
                     # multiplied by a gain envelope that holds it at the chosen
                     # duck level across every original dialogue span [start, end].
-                    envelope_index = group_offset + len(group_paths)
+                    envelope_index = group_input_offset + len(group_paths)
                     command.extend(['-i', str(duck_envelope)])
                     filter_parts.append(f'{original_input}[{envelope_index}:a]amultiply[ducked]')
-                    mix_labels = ['[ducked]', '[voicesmix]']
-                else:
-                    if use_original:
-                        const_level = 1.0 if payload.auto_duck else payload.original_audio_volume
-                        filter_parts.append(f'{original_input}volume={const_level:.3f}[source]')
-                        mix_labels = ['[source]', '[voicesmix]']
-                    else:
-                        mix_labels = ['[voicesmix]']
+                    mix_labels.append('[ducked]')
+                elif use_original:
+                    const_level = 1.0 if payload.auto_duck else payload.original_audio_volume
+                    filter_parts.append(f'{original_input}volume={const_level:.3f}[source]')
+                    mix_labels.append('[source]')
 
                 filter_parts.append(
                     f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0,"
@@ -6831,8 +7046,65 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                         part_use_original and payload.auto_duck
                         and payload.original_audio_volume < 0.999
                     )
+                    nonverbal_stem_path = _nonverbal_stem(project) if (separated and vocal_events_trusted) else None
+                    part_use_nonverbal = bool(
+                        payload.keep_nonverbal and nonverbal_stem_path
+                        and payload.nonverbal_volume > 0.001
+                    )
 
-                    if not part_segments:
+                    if not part_segments and part_use_nonverbal:
+                        # No dub lines here, but this part may still contain a
+                        # scream/laugh/cry to preserve — mix the preserved vocal
+                        # layer with the bed (if kept) and loudness-normalize.
+                        part_command = [ffmpeg, '-y', '-i', str(chunk['path'])]
+                        layer_index = 1
+                        bed_labels: list[str] = []
+                        part_filters: list[str] = []
+                        if part_bed_active and part_use_original:
+                            for layer in part_bed_layers:
+                                part_command.extend([
+                                    '-ss', f'{chunk_start:.3f}', '-t', f'{chunk_duration:.3f}',
+                                    '-i', layer,
+                                ])
+                                bed_labels.append(f'[{layer_index}:a]')
+                                layer_index += 1
+                        part_command.extend([
+                            '-ss', f'{chunk_start:.3f}', '-t', f'{chunk_duration:.3f}',
+                            '-i', nonverbal_stem_path,
+                        ])
+                        nonverbal_label = f'[{layer_index}:a]'
+                        layer_index += 1
+                        mix_source_labels: list[str] = []
+                        if bed_labels:
+                            bed_gain = (
+                                '' if (payload.auto_duck or payload.original_audio_volume > 0.999)
+                                else f'volume={payload.original_audio_volume:.3f}'
+                            )
+                            if len(bed_labels) == 1:
+                                tail = f'{bed_gain},' if bed_gain else ''
+                                part_filters.append(f'{bed_labels[0]}{tail}anull[pbed]')
+                            else:
+                                tail = f',{bed_gain}' if bed_gain else ''
+                                part_filters.append(
+                                    f"{''.join(bed_labels)}amix=inputs={len(bed_labels)}:duration=longest:normalize=0{tail}[pbed]"
+                                )
+                            mix_source_labels.append('[pbed]')
+                        part_filters.append(
+                            f'{nonverbal_label}volume={payload.nonverbal_volume:.3f}[pvocal]'
+                        )
+                        mix_source_labels.append('[pvocal]')
+                        part_filters.append(
+                            f"{''.join(mix_source_labels)}amix=inputs={len(mix_source_labels)}:"
+                            'duration=longest:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[bed]'
+                        )
+                        part_command.extend([
+                            '-filter_complex', ';'.join(part_filters),
+                            '-map', '0:v:0', '-map', '[bed]',
+                            '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
+                            '-t', f'{chunk_duration:.3f}', str(part_path),
+                        ])
+                        await _run_tool(part_command)
+                    elif not part_segments:
                         # No dubbed speech in this part: still strip the original
                         # dialogue when the audio was separated — ship the chunk
                         # video with the bed layers (full volume when auto-duck is
@@ -6914,12 +7186,14 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                                 part_filters.append(f'[{pos + 1}:a]adelay={delay_ms}|{delay_ms}[v{pos}]')
                                 voice_labels.append(f'[v{pos}]')
                         part_original_input = '[0:a:0]'
+                        part_layer_input = len(tracks) + 1
                         if part_bed_active and part_use_original:
                             for layer_index, layer in enumerate(part_bed_layers):
                                 part_command.extend([
                                     '-ss', f'{chunk_start:.3f}', '-t', f'{chunk_duration:.3f}', '-i', layer,
                                 ])
-                            first_bed = len(tracks) + 1
+                            first_bed = part_layer_input
+                            part_layer_input += len(part_bed_layers)
                             if len(part_bed_layers) == 1:
                                 part_filters.append(f'[{first_bed}:a]anull[pbedbus]')
                             else:
@@ -6927,6 +7201,17 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                                     f'[{first_bed}:a][{first_bed + 1}:a]amix=inputs=2:duration=longest:normalize=0[pbedbus]'
                                 )
                             part_original_input = '[pbedbus]'
+                        part_nonverbal_label: str | None = None
+                        if part_use_nonverbal and nonverbal_stem_path:
+                            part_command.extend([
+                                '-ss', f'{chunk_start:.3f}', '-t', f'{chunk_duration:.3f}',
+                                '-i', nonverbal_stem_path,
+                            ])
+                            part_filters.append(
+                                f'[{part_layer_input}:a]volume={payload.nonverbal_volume:.3f}[pnonverbal]'
+                            )
+                            part_nonverbal_label = '[pnonverbal]'
+                            part_layer_input += 1
                         _append_dub_voice_bus(part_filters, voice_labels, payload.dub_voice_volume, 'pvoicesmix')
                         if part_use_ducking and not part_duck_envelope_built:
                             part_duck_envelope_built = True
@@ -6937,25 +7222,24 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                                 part_timeline_end,
                                 payload.original_audio_volume,
                             )
+                        mix_labels = ['[pvoicesmix]']
+                        if part_nonverbal_label:
+                            mix_labels.append(part_nonverbal_label)
                         if part_use_ducking and part_duck_envelope is not None:
                             # Same dialogue-span ducking as the combined export:
                             # this part's slice of the full-timeline gain envelope
                             # mutes/ducks the bed across every original speech span.
-                            bed_inputs_added = len(part_bed_layers) if (part_bed_active and part_use_original) else 0
-                            envelope_index = len(tracks) + 1 + bed_inputs_added
+                            envelope_index = part_layer_input
                             part_command.extend([
                                 '-ss', f'{chunk_start:.3f}', '-t', f'{chunk_duration:.3f}',
                                 '-i', str(part_duck_envelope),
                             ])
                             part_filters.append(f'{part_original_input}[{envelope_index}:a]amultiply[pducked]')
-                            mix_labels = ['[pducked]', '[pvoicesmix]']
-                        else:
-                            mix_labels = []
-                            if part_use_original:
-                                const_level = 1.0 if payload.auto_duck else payload.original_audio_volume
-                                part_filters.append(f'{part_original_input}volume={const_level:.3f}[osrc]')
-                                mix_labels.append('[osrc]')
-                            mix_labels.append('[pvoicesmix]')
+                            mix_labels.append('[pducked]')
+                        elif part_use_original:
+                            const_level = 1.0 if payload.auto_duck else payload.original_audio_volume
+                            part_filters.append(f'{part_original_input}volume={const_level:.3f}[osrc]')
+                            mix_labels.append('[osrc]')
                         part_filters.append(
                             f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0,"
                             'loudnorm=I=-16:TP=-1.5:LRA=11,'
@@ -7175,8 +7459,8 @@ async def get_project_dub_audio(project_id: str, index: int, request: Request):
 
 @app.get('/api/projects/{project_id}/stems/{stem_name}')
 async def get_project_stem(project_id: str, stem_name: str, request: Request):
-    """Stream one separated audio stem ('voices', 'music', 'sfx', or combined 'bed') for auditioning."""
-    if stem_name not in {'voices', 'music', 'sfx', 'bed'}:
+    """Stream one separated audio stem ('voices', 'music', 'sfx', 'nonverbal', or combined 'bed')."""
+    if stem_name not in {'voices', 'music', 'sfx', 'nonverbal', 'bed'}:
         raise HTTPException(status_code=404, detail='Audio stem not found')
     project = projects.get(project_id)
     if project is None:
@@ -7215,6 +7499,85 @@ async def get_project_stem(project_id: str, stem_name: str, request: Request):
             tmp_bed.unlink(missing_ok=True)
             raise HTTPException(status_code=500, detail=f'Could not build SFX/music preview: {error}') from error
     return _file_response_with_range(request, bed_path, 'audio/wav')
+
+
+@app.get('/api/projects/{project_id}/vocal-events')
+async def list_vocal_events(project_id: str) -> dict[str, Any]:
+    """Detected non-speech vocalization candidates with keep/remove actions."""
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    events = project.get('vocal_events') or []
+    return {
+        'status': 'ok',
+        'project_id': project_id,
+        'events': events,
+        'preserved': sum(1 for event in events if event.get('action') == 'keep'),
+        'has_nonverbal': bool(_nonverbal_stem(project)),
+    }
+
+
+@app.post('/api/projects/{project_id}/vocal-events/{event_id}')
+async def correct_vocal_event(project_id: str, event_id: str,
+                              payload: VocalEventCorrection) -> dict[str, Any]:
+    """Manual Keep/Remove override; re-renders the preserved vocal layer."""
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    voices = _dialogue_stem(project)
+    if not voices:
+        raise HTTPException(status_code=409, detail='Run audio separation before editing vocal events')
+    events = [dict(event) for event in (project.get('vocal_events') or []) if isinstance(event, dict)]
+    target = next((event for event in events if str(event.get('id')) == event_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail='Vocal event not found')
+    target['action'] = payload.action
+    from backend.app import vocal_events
+
+    stems_dir = DATA_ROOT / project_id / 'stems'
+    out_path = stems_dir / 'original-nonverbal.wav'
+    try:
+        await run_in_threadpool(vocal_events.render_nonverbal_stem, voices, events, out_path)
+    except Exception as error:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f'Could not rebuild the preserved vocal layer: {error}') from error
+    project['vocal_events'] = events
+    project.setdefault('stems', {})['nonverbal'] = str(out_path)
+    (stems_dir / 'vocal-events.json').write_text(
+        json.dumps(events, ensure_ascii=False, indent=2), encoding='utf-8',
+    )
+    persist_project(project_id)
+    return {
+        'status': 'ok',
+        'project_id': project_id,
+        'event': target,
+        'events': events,
+        'preserved': sum(1 for event in events if event.get('action') == 'keep'),
+    }
+
+
+@app.get('/api/projects/{project_id}/vocal-events/{event_id}/audio')
+async def get_vocal_event_audio(project_id: str, event_id: str, request: Request):
+    """Audition one detected vocal event (the raw separated vocal snippet)."""
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    events = project.get('vocal_events') or []
+    if not any(str(event.get('id')) == event_id for event in events):
+        raise HTTPException(status_code=404, detail='Vocal event not found')
+    path = DATA_ROOT / project_id / 'stems' / 'vocal-events' / f'{event_id}.wav'
+    if not path.is_file():
+        voices = _dialogue_stem(project)
+        if not voices:
+            raise HTTPException(status_code=404, detail='Vocal event audio is not available')
+        from backend.app import vocal_events
+
+        await run_in_threadpool(
+            vocal_events.write_event_previews, voices, events,
+            DATA_ROOT / project_id / 'stems' / 'vocal-events',
+        )
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail='Vocal event audio is not available')
+    return _file_response_with_range(request, path, 'audio/wav')
 
 
 @app.post('/api/process/speaker')

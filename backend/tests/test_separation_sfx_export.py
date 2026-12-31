@@ -12,7 +12,8 @@ from backend.app import main
 
 def _run_export(tmp_path: Path, monkeypatch, *, export_mode: str, auto_duck: bool,
                 original_audio_volume: float, keep_music: bool = True, keep_sfx: bool = True,
-                preserve_original_audio: bool = True) -> list[list[str]]:
+                preserve_original_audio: bool = True, keep_nonverbal: bool = False,
+                nonverbal_volume: float = 1.0) -> list[list[str]]:
     monkeypatch.setattr(main, 'DATA_ROOT', tmp_path / 'data')
     monkeypatch.setattr(main, 'find_media_tool', lambda tool: tool)
     monkeypatch.setattr(main, '_probe_audio_duration', lambda ffprobe, path: 0.5)
@@ -45,15 +46,16 @@ def _run_export(tmp_path: Path, monkeypatch, *, export_mode: str, auto_duck: boo
     voices = tmp_path / 'original-voices.wav'
     music = tmp_path / 'original-music.wav'
     sfx = tmp_path / 'original-sfx.wav'
+    nonverbal = tmp_path / 'original-nonverbal.wav'
     clip = tmp_path / 'line1.mp3'
-    for f in (media, chunk1, chunk2, voices, music, sfx, clip):
+    for f in (media, chunk1, chunk2, voices, music, sfx, nonverbal, clip):
         f.write_bytes(b'data')
 
     pid = 'sep-sfx-export'
     main.projects[pid] = {
         'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': str(media),
         'duration': '00:00:10', 'duration_seconds': 10.0, 'target_language': 'Khmer',
-        'stems': {'voices': str(voices), 'music': str(music), 'sfx': str(sfx)},
+        'stems': {'voices': str(voices), 'music': str(music), 'sfx': str(sfx), 'nonverbal': str(nonverbal)},
         'chunks': [
             # Part 1 has dialogue at t=1.0; Part 2 (5.0..10.0) is an action-only part with NO dialogue.
             {'index': 1, 'path': str(chunk1), 'start': 0.0, 'duration': 5.0},
@@ -76,6 +78,8 @@ def _run_export(tmp_path: Path, monkeypatch, *, export_mode: str, auto_duck: boo
             'auto_duck': auto_duck,
             'keep_music': keep_music,
             'keep_sfx': keep_sfx,
+            'keep_nonverbal': keep_nonverbal,
+            'nonverbal_volume': nonverbal_volume,
         })
         assert response.status_code == 200, response.text
         return commands
@@ -144,13 +148,62 @@ def test_parts_export_ducks_across_original_segment_span(tmp_path, monkeypatch):
     assert 'amultiply' not in part2[part2.index('-filter_complex') + 1]
 
 
+def test_combined_export_mixes_nonverbal_layer_independently_of_ducked_bed(tmp_path, monkeypatch):
+    commands = _run_export(
+        tmp_path, monkeypatch, export_mode='single', auto_duck=True,
+        original_audio_volume=0.0, keep_nonverbal=True, nonverbal_volume=0.8,
+    )
+    final = [cmd for cmd in commands if str(cmd[-1]).endswith('dubbed-video.mp4')][0]
+    graph = final[final.index('-filter_complex') + 1]
+    inputs = [final[i + 1] for i, arg in enumerate(final) if arg == '-i']
+    # media=0, bed music/sfx=1..2, nonverbal=3, dub group=4, duck envelope=5.
+    assert inputs[3].endswith('original-nonverbal.wav')
+    assert '[3:a]volume=0.800[nonverbal]' in graph
+    # The vocalization layer bypasses the duck multiply and enters the final mix.
+    assert '[voicesmix][nonverbal][ducked]amix=inputs=3' in graph
+    assert '[bedbus][5:a]amultiply[ducked]' in graph
+
+    # Turning the layer off restores the previous graph with no extra input.
+    plain = _run_export(
+        tmp_path, monkeypatch, export_mode='single', auto_duck=True,
+        original_audio_volume=0.0, keep_nonverbal=False,
+    )
+    plain_final = [cmd for cmd in plain if str(cmd[-1]).endswith('dubbed-video.mp4')][0]
+    plain_graph = plain_final[plain_final.index('-filter_complex') + 1]
+    assert 'nonverbal' not in plain_graph
+    assert all(not str(arg).endswith('original-nonverbal.wav') for arg in plain_final)
+
+
+def test_parts_export_adds_nonverbal_layer_and_silent_parts_keep_it(tmp_path, monkeypatch):
+    commands = _run_export(
+        tmp_path, monkeypatch, export_mode='parts', auto_duck=True,
+        original_audio_volume=0.0, keep_nonverbal=True, nonverbal_volume=0.6,
+    )
+    part1 = [cmd for cmd in commands if str(cmd[-1]).endswith('part_001.mp4')][0]
+    graph1 = part1[part1.index('-filter_complex') + 1]
+    # chunk=0, dub track=1, bed=2..3, nonverbal=4, duck envelope=5.
+    assert '[4:a]volume=0.600[pnonverbal]' in graph1
+    assert '[pbedbus][5:a]amultiply[pducked]' in graph1
+    assert '[pvoicesmix][pnonverbal][pducked]amix=inputs=3' in graph1
+
+    part2 = _part2_command(commands)
+    graph2 = part2[part2.index('-filter_complex') + 1]
+    inputs2 = [part2[i + 1] for i, arg in enumerate(part2) if arg == '-i']
+    assert any(str(path).endswith('original-nonverbal.wav') for path in inputs2)
+    assert 'pvocal' in graph2
+    assert 'loudnorm=I=-16:TP=-1.5:LRA=11' in graph2
+    assert '-an' not in part2
+
+
 def test_stem_preview_endpoint_streams_stems_and_builds_combined_bed(tmp_path, monkeypatch):
     voices = tmp_path / 'original-voices.wav'
     music = tmp_path / 'original-music.wav'
     sfx = tmp_path / 'original-sfx.wav'
+    nonverbal = tmp_path / 'original-nonverbal.wav'
     voices.write_bytes(b'RIFFvoices')
     music.write_bytes(b'RIFFmusic')
     sfx.write_bytes(b'RIFFsfx')
+    nonverbal.write_bytes(b'RIFFnonverbal')
 
     built: list[list[str]] = []
 
@@ -165,7 +218,7 @@ def test_stem_preview_endpoint_streams_stems_and_builds_combined_bed(tmp_path, m
     main.projects[pid] = {
         'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': None,
         'duration': '00:00:10', 'target_language': 'Khmer',
-        'stems': {'voices': str(voices), 'music': str(music), 'sfx': str(sfx)},
+        'stems': {'voices': str(voices), 'music': str(music), 'sfx': str(sfx), 'nonverbal': str(nonverbal)},
         'segments': [], 'audio_segments': [],
     }
     try:
@@ -173,6 +226,7 @@ def test_stem_preview_endpoint_streams_stems_and_builds_combined_bed(tmp_path, m
         assert client.get(f'/api/projects/{pid}/stems/voices').content == b'RIFFvoices'
         assert client.get(f'/api/projects/{pid}/stems/music').content == b'RIFFmusic'
         assert client.get(f'/api/projects/{pid}/stems/sfx').content == b'RIFFsfx'
+        assert client.get(f'/api/projects/{pid}/stems/nonverbal').content == b'RIFFnonverbal'
 
         # First bed request builds original-bed.wav; second reuses the cached WAV.
         bed1 = client.get(f'/api/projects/{pid}/stems/bed')

@@ -141,7 +141,7 @@ def separate_track(media_path: str | Path, out_dir: str | Path, device: str = 'c
     """Run HTDemucs 4-stem locally; returns {stem: wav path} (vocals/drums/bass/other)."""
     import torch
     from demucs.apply import apply_model
-    from demucs.audio import AudioFile, save_audio
+    from demucs.audio import AudioFile
 
     model = load_model()
     wav = AudioFile(str(media_path)).read(
@@ -182,12 +182,18 @@ def separate_track(media_path: str | Path, out_dir: str | Path, device: str = 'c
     track_dir = Path(out_dir) / DEMUCS_MODEL_NAME
     track_dir.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}
+    import numpy as np
+    import soundfile as sf
+
     for name, source in zip(model.sources, separated[0]):
         destination = track_dir / f'{name}.wav'
-        save_audio(
-            source.cpu(), str(destination),
-            samplerate=model.samplerate, clip='rescale', bits_per_sample=16,
-        )
+        # Float32 WAV preserves the model's exact stem levels and sample count:
+        # no per-stem rescale (which shifted levels in the final mix), no 16-bit
+        # quantization, and no resampling beyond the model's native rate.
+        data = source.detach().cpu().numpy().astype(np.float32, copy=False)
+        if data.ndim == 2:
+            data = data.T
+        sf.write(str(destination), data, int(model.samplerate), subtype='FLOAT')
         written[name] = destination
     del model, wav, separated
     return written

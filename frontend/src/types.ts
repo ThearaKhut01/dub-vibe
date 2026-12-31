@@ -228,6 +228,17 @@ export interface MediaAsset {
   badge: string;
 }
 
+export interface VocalEvent {
+  id: string;
+  start: number;
+  end: number;
+  type: string;
+  action: 'keep' | 'remove';
+  confidence: number;
+  reason: string;
+  text: string;
+}
+
 export interface ProjectSummary {
   id: string;
   name: string;

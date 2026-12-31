@@ -1,0 +1,303 @@
+{
+  "fixture": {
+    "total_seconds": 14.158,
+    "dialogue_spans": [
+      [
+        1.0,
+        4.654
+      ],
+      [
+        5.354,
+        8.578
+      ]
+    ],
+    "vocalization_spans": {
+      "scream": [
+        9.378,
+        10.878
+      ],
+      "laugh": [
+        11.478,
+        12.478
+      ],
+      "gasp": [
+        12.978,
+        13.158
+      ]
+    },
+    "speech_sources": [
+      "sapi:Microsoft David Desktop",
+      "sapi:Microsoft Zira Desktop"
+    ]
+  },
+  "demucs": {
+    "seconds": 16.93,
+    "stems": {
+      "drums": "C:\\Users\\OP\\AppData\\Local\\Temp\\dubvibe-vocal-eval-e_yjcxh0\\demucs\\htdemucs\\drums.wav",
+      "bass": "C:\\Users\\OP\\AppData\\Local\\Temp\\dubvibe-vocal-eval-e_yjcxh0\\demucs\\htdemucs\\bass.wav",
+      "other": "C:\\Users\\OP\\AppData\\Local\\Temp\\dubvibe-vocal-eval-e_yjcxh0\\demucs\\htdemucs\\other.wav",
+      "vocals": "C:\\Users\\OP\\AppData\\Local\\Temp\\dubvibe-vocal-eval-e_yjcxh0\\demucs\\htdemucs\\vocals.wav"
+    },
+    "sample_counts": {
+      "drums": 624358,
+      "bass": 624358,
+      "other": 624358,
+      "vocals": 624358
+    },
+    "float32_all": true
+  },
+  "whisper": {
+    "seconds": 3.76,
+    "segments": [
+      {
+        "start": 1.03,
+        "end": 3.77,
+        "text": "Hello there, it is good to see you again today.",
+        "words": [
+          {
+            "start": 1.03,
+            "end": 1.35,
+            "word": " Hello",
+            "probability": 0.9011487364768982
+          },
+          {
+            "start": 1.35,
+            "end": 1.65,
+            "word": " there,",
+            "probability": 0.9236258268356323
+          },
+          {
+            "start": 2.23,
+            "end": 2.33,
+            "word": " it",
+            "probability": 0.9260233044624329
+          },
+          {
+            "start": 2.33,
+            "end": 2.47,
+            "word": " is",
+            "probability": 0.9897288084030151
+          },
+          {
+            "start": 2.47,
+            "end": 2.67,
+            "word": " good",
+            "probability": 0.9982932209968567
+          },
+          {
+            "start": 2.67,
+            "end": 2.83,
+            "word": " to",
+            "probability": 0.9980837106704712
+          },
+          {
+            "start": 2.83,
+            "end": 3.03,
+            "word": " see",
+            "probability": 0.9986649751663208
+          },
+          {
+            "start": 3.03,
+            "end": 3.21,
+            "word": " you",
+            "probability": 0.9969695210456848
+          },
+          {
+            "start": 3.21,
+            "end": 3.41,
+            "word": " again",
+            "probability": 0.9992524981498718
+          },
+          {
+            "start": 3.41,
+            "end": 3.77,
+            "word": " today.",
+            "probability": 0.9971411228179932
+          }
+        ]
+      },
+      {
+        "start": 5.41,
+        "end": 7.75,
+        "text": "Please close the door and come inside right now.",
+        "words": [
+          {
+            "start": 5.41,
+            "end": 5.65,
+            "word": " Please",
+            "probability": 0.9414830207824707
+          },
+          {
+            "start": 5.65,
+            "end": 5.97,
+            "word": " close",
+            "probability": 0.9812563061714172
+          },
+          {
+            "start": 5.97,
+            "end": 6.21,
+            "word": " the",
+            "probability": 0.9991074204444885
+          },
+          {
+            "start": 6.21,
+            "end": 6.43,
+            "word": " door",
+            "probability": 0.9969737529754639
+          },
+          {
+            "start": 6.43,
+            "end": 6.65,
+            "word": " and",
+            "probability": 0.9956462979316711
+          },
+          {
+            "start": 6.65,
+            "end": 6.85,
+            "word": " come",
+            "probability": 0.9980524778366089
+          },
+          {
+            "start": 6.85,
+            "end": 7.21,
+            "word": " inside",
+            "probability": 0.9982189536094666
+          },
+          {
+            "start": 7.21,
+            "end": 7.49,
+            "word": " right",
+            "probability": 0.9908947944641113
+          },
+          {
+            "start": 7.49,
+            "end": 7.75,
+            "word": " now.",
+            "probability": 0.9993450045585632
+          }
+        ]
+      }
+    ]
+  },
+  "analysis": {
+    "seconds": 0.05,
+    "events": [
+      {
+        "id": "ve_001",
+        "start": 9.3,
+        "end": 10.945,
+        "type": "scream",
+        "action": "keep",
+        "confidence": 0.797,
+        "reason": "acoustic vocalization (energy/spectral/voiced evidence), no lexical speech",
+        "text": ""
+      }
+    ],
+    "sample_rate": 44100,
+    "num_samples": 624358,
+    "render": {
+      "path": "C:\\Users\\OP\\AppData\\Local\\Temp\\dubvibe-vocal-eval-e_yjcxh0\\original-nonverbal.wav",
+      "sample_rate": 44100,
+      "num_samples": 624358,
+      "kept_events": 1,
+      "duration": 14.157777777777778
+    }
+  },
+  "dialogue_removal": [
+    {
+      "span": [
+        1.0,
+        4.654
+      ],
+      "voices_rms_db": -23.59,
+      "nonverbal_rms_db": -240.0,
+      "suppression_db": 216.41
+    },
+    {
+      "span": [
+        5.354,
+        8.578
+      ],
+      "voices_rms_db": -21.99,
+      "nonverbal_rms_db": -240.0,
+      "suppression_db": 218.01
+    }
+  ],
+  "vocalization_preservation": {
+    "scream": {
+      "span": [
+        9.378,
+        10.878
+      ],
+      "detected": true,
+      "events": [
+        "ve_001"
+      ],
+      "retention_ratio": 1.0,
+      "energy_retention_db": 0.0,
+      "waveform_correlation": 1.0,
+      "sync_lag_samples": 0,
+      "types": [
+        "scream"
+      ]
+    },
+    "laugh": {
+      "span": [
+        11.478,
+        12.478
+      ],
+      "detected": false,
+      "events": [],
+      "retention_ratio": 0.0,
+      "energy_retention_db": -195.47,
+      "waveform_correlation": 0.0,
+      "sync_lag_samples": null,
+      "types": []
+    },
+    "gasp": {
+      "span": [
+        12.978,
+        13.158
+      ],
+      "detected": false,
+      "events": [],
+      "retention_ratio": 0.0,
+      "energy_retention_db": -195.28,
+      "waveform_correlation": 0.0,
+      "sync_lag_samples": null,
+      "types": []
+    }
+  },
+  "export_mix_energy_ratio": {
+    "vocalizations": {
+      "scream": 1.0232,
+      "laugh": 1.0059,
+      "gasp": 0.9998
+    },
+    "dialogue": {
+      "[1.0, 4.654]": 0.9499,
+      "[5.354, 8.578]": 0.9035
+    }
+  },
+  "summary": {
+    "event_recall_in_vocal_stem": 0.333,
+    "mean_dialogue_suppression_db": 217.21,
+    "min_event_retention_ratio": 1.0,
+    "max_abs_sync_lag_samples": 0,
+    "full_chain_preservation_rate": 1.0,
+    "min_export_mix_energy_ratio": 0.9998,
+    "event_count": 1,
+    "samples_match": true
+  },
+  "sync_and_integrity": {
+    "voices_samples": 624358,
+    "rendered_samples": 624358,
+    "sample_rate": 44100,
+    "rendered_sample_rate": 44100,
+    "bed_stems_unchanged": true
+  },
+  "nonverbal_retranscription": {
+    "segments": [],
+    "lexical_words_remaining": []
+  }
+}
