@@ -7,7 +7,7 @@ import types
 
 import pytest
 
-from backend.app import edge_warp, providers, tts_service
+from backend.app import edge_bridge, edge_warp, providers, tts_service
 
 
 FRAME = b'\xff\xf3\x64\xc4' + b'\0' * 140
@@ -408,6 +408,271 @@ def test_status_route_reports_warp_on_and_off(monkeypatch):
     assert on.json()['warp_on'] is True and on.json()['warp'] == 'on'
 
 
+def test_connector_session_shares_one_connector_and_one_preflight(tmp_path, monkeypatch):
+    install_fake_tts(monkeypatch)
+    connectors = []
+    fake_connector_factory(monkeypatch, connectors)
+    checks: list[str] = []
+
+    def counting_port_open(proxy, timeout=1.5):
+        checks.append(proxy)
+        return True
+
+    monkeypatch.setattr(edge_warp, 'proxy_port_open', counting_port_open)
+    provider = edge_warp.EdgeWarpProvider(
+        proxy='socks5://127.0.0.1:40000', cache_dir=tmp_path / 'cache',
+        retries=1, reconnect=False, use_cache=False,
+    )
+
+    async def scenario():
+        async with edge_warp.warp_connector_session('socks5://127.0.0.1:40000') as session:
+            connector = session.connector
+            await provider.synthesize('One line.', 'en-US-AriaNeural', str(tmp_path / '1.mp3'), 'English')
+            await provider.synthesize('Two line.', 'en-US-AriaNeural', str(tmp_path / '2.mp3'), 'English')
+            assert connector is not None
+            assert connector.closed is False
+            assert all(kwargs['connector'] is connector for _text, kwargs in FakeCommunicate.calls)
+        assert connector.closed is True
+
+    asyncio.run(scenario())
+    assert len(connectors) == 1, 'one SOCKS5 connector for the whole run, not one per line'
+    assert len(checks) == 1, 'the local proxy is preflighted once per run, not per line'
+    assert len(FakeCommunicate.calls) == 2
+
+
+def test_connector_session_closes_connector_on_error(tmp_path, monkeypatch):
+    install_fake_tts(monkeypatch)
+    connectors = []
+    fake_connector_factory(monkeypatch, connectors)
+    monkeypatch.setattr(edge_warp, 'proxy_port_open', lambda proxy, timeout=1.5: True)
+
+    async def scenario():
+        connector_holder = {}
+        try:
+            async with edge_warp.warp_connector_session('socks5://127.0.0.1:40000') as session:
+                connector_holder['connector'] = session.connector
+                raise RuntimeError('boom')
+        except RuntimeError:
+            pass
+        assert connector_holder['connector'].closed is True
+
+    asyncio.run(scenario())
+    assert len(connectors) == 1
+
+
+def test_trimmed_edge_clip_is_reused_by_edge_warp_without_provider_call(tmp_path, monkeypatch):
+    edge_dir = tmp_path / 'edge'
+    edge_dir.mkdir()
+    monkeypatch.setattr(tts_service, 'tts_cache_dir', lambda provider: edge_dir)
+    monkeypatch.setattr(tts_service, '_frames_without_ffprobe', lambda path: True)
+    calls: list[tuple[str, str]] = []
+
+    class FakeWarpProvider:
+        async def synthesize(self, text, voice, out_path, language, **options):
+            calls.append((text, voice))
+            from pathlib import Path
+            Path(out_path).write_bytes(FRAME * 20)
+            return {}
+
+    monkeypatch.setattr(edge_warp, 'EdgeWarpProvider', FakeWarpProvider)
+    text = 'សួស្តី។'
+    voice = 'km-KH-PisethNeural'
+    first_out = tmp_path / 'first.mp3'
+
+    async def run():
+        first = await tts_service._speak(
+            'edge_warp', None, text, str(first_out), language_name='Khmer', model=None,
+            voice=voice, style=None, speed=1.0, on_rate_limited=None, voice_lock=None,
+        )
+        assert first == (False, None)
+        tts_service._edge_remember(text, voice, 'Khmer', first_out, 1.25)
+        second_out = tmp_path / 'second.mp3'
+        second = await tts_service._speak(
+            'edge_warp', None, text, str(second_out), language_name='Khmer', model=None,
+            voice=voice, style=None, speed=1.0, on_rate_limited=None, voice_lock=None,
+        )
+        return second, second_out
+
+    second, second_out = asyncio.run(run())
+    assert second == (True, 1.25)
+    assert calls == [(text, voice)], 'saved trimmed clip must not reach the network again'
+    assert second_out.read_bytes() == first_out.read_bytes()
+
+
+def _install_multi_config(monkeypatch, tmp_path, proxies, **overrides):
+    cfg = {
+        'proxies': proxies,
+        'per_egress_concurrency': 2,
+        'cache_dir': str(tmp_path / 'cache'),
+        'retries': 1,
+        'reconnect': False,
+    }
+    cfg.update(overrides)
+    monkeypatch.setattr(edge_warp, 'load_config', lambda: cfg)
+    for name in (
+        'WARP_PROXY', 'EDGE_WARP_PROXY', 'EDGE_WARP_PROXIES', 'WARP_PROXIES',
+        'EDGE_WARP_PER_EGRESS_CONCURRENCY', 'EDGE_WARP_CONFIG',
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('EDGE_WARP_EGRESS_STATE', str(tmp_path / 'egress_state.json'))
+    return cfg
+
+
+def test_pool_rotates_403_to_healthy_egress_without_consuming_retry(tmp_path, monkeypatch):
+    install_fake_tts(monkeypatch)
+    connectors = []
+    fake_connector_factory(monkeypatch, connectors)
+    _install_multi_config(
+        monkeypatch, tmp_path,
+        ['warp-a=socks5://127.0.0.1:41001', 'warp-b=socks5://127.0.0.1:41002'],
+        retries=1,
+    )
+
+    def connector_proxy(kwargs):
+        return next(proxy for proxy, _limit, conn in connectors if conn is kwargs['connector'])
+
+    def effect(text, kwargs):
+        if connector_proxy(kwargs).endswith('41001'):
+            error = RuntimeError('forbidden')
+            error.status = 403
+            return error
+        return FRAME * 2
+
+    FakeCommunicate.effect = effect
+    provider = edge_warp.EdgeWarpProvider()
+    out = tmp_path / 'rotated.mp3'
+    result = asyncio.run(provider.synthesize('Hello.', 'en-US-AriaNeural', str(out), 'English'))
+    assert out.is_file()
+    assert result['failovers'] == 1
+    assert result['retries'] == 1
+    assert result['network'] == 1
+    used = [connector_proxy(kwargs) for _text, kwargs in FakeCommunicate.calls]
+    assert used == ['socks5://127.0.0.1:41001', 'socks5://127.0.0.1:41002']
+    assert len(connectors) == 2
+    assert all(conn.closed for _proxy, _limit, conn in connectors)
+    import json
+    saved = json.loads((tmp_path / 'egress_state.json').read_text(encoding='utf-8'))['egresses']
+    assert saved['socks5://127.0.0.1:41001']['cooldown_until'] > 0
+    assert saved['socks5://127.0.0.1:41001']['last_error'].startswith('403')
+    assert saved['socks5://127.0.0.1:41002']['consecutive_failures'] == 0
+
+
+def test_pool_per_egress_cap_waits_for_a_free_slot(tmp_path):
+    entries = edge_warp.parse_egress_specs([
+        'a=socks5://127.0.0.1:41001', 'b=socks5://127.0.0.1:41002',
+    ])
+    pool = edge_warp.WarpEgressPool(
+        entries, per_egress_concurrency=1, state_path=tmp_path / 'state.json',
+    )
+
+    async def scenario():
+        first = await pool.acquire()
+        second = await pool.acquire()
+        assert {first.label, second.label} == {'a', 'b'}
+        third_task = asyncio.create_task(pool.acquire())
+        await asyncio.sleep(0)
+        assert not third_task.done(), 'third line must wait: 2 egresses x 1 slot both busy'
+        pool.report_success(first)
+        third = await asyncio.wait_for(third_task, timeout=1.0)
+        assert third.label == first.label, 'released egress becomes available again'
+        pool.report_success(second)
+        pool.report_success(third)
+        status = pool.status()
+        assert status['summary']['total'] == 2
+        assert status['summary']['in_flight'] == 0
+
+    asyncio.run(scenario())
+
+
+def test_pool_cooldown_persists_across_restart_and_single_egress_never_cools(tmp_path):
+    entries = edge_warp.parse_egress_specs([
+        'a=socks5://127.0.0.1:41001', 'b=socks5://127.0.0.1:41002',
+    ])
+    state = tmp_path / 'state.json'
+    pool = edge_warp.WarpEgressPool(entries, per_egress_concurrency=1, state_path=state)
+
+    async def fail_a():
+        entry = await pool.acquire()
+        assert entry.label == 'a'
+        error = RuntimeError('rate limited')
+        error.status = 429
+        applied = pool.report_failure(entry, error)
+        assert applied == edge_warp.COOLDOWN_403_429_SECONDS
+
+    asyncio.run(fail_a())
+    assert state.is_file()
+    restarted = edge_warp.WarpEgressPool(entries, per_egress_concurrency=1, state_path=state)
+    status = restarted.status()
+    by_label = {item['label']: item for item in status['egresses']}
+    assert by_label['a']['state'] == 'cooldown'
+    assert by_label['a']['cooldown_remaining_s'] > 0
+    assert by_label['b']['state'] == 'ready'
+    later = restarted.status(now=__import__('time').time() + edge_warp.COOLDOWN_403_429_SECONDS + 1)
+    assert {item['label']: item['state'] for item in later['egresses']}['a'] == 'ready'
+
+    single = edge_warp.WarpEgressPool(entries[:1], per_egress_concurrency=1, state_path=tmp_path / 'single.json')
+
+    async def single_fail():
+        entry = await single.acquire()
+        error = RuntimeError('rate limited')
+        error.status = 429
+        assert single.report_failure(entry, error) == 0.0, 'the only egress stays retryable'
+
+    asyncio.run(single_fail())
+    assert single.status()['egresses'][0]['state'] == 'ready'
+
+
+def test_pool_session_skips_closed_proxy_and_uses_open_one(tmp_path, monkeypatch):
+    install_fake_tts(monkeypatch)
+    connectors = []
+    fake_connector_factory(monkeypatch, connectors)
+    _install_multi_config(
+        monkeypatch, tmp_path,
+        ['warp-a=socks5://127.0.0.1:41001', 'warp-b=socks5://127.0.0.1:41002'],
+        retries=1,
+    )
+    checks: list[str] = []
+
+    def port_open(proxy, timeout=1.5):
+        checks.append(proxy)
+        return proxy.endswith('41002')
+
+    monkeypatch.setattr(edge_warp, 'proxy_port_open', port_open)
+    provider = edge_warp.EdgeWarpProvider(use_cache=False)
+
+    async def scenario():
+        async with edge_warp.warp_connector_session() as session:
+            assert [entry.label for entry in session.entries] == ['warp-b']
+            assert [proxy for proxy, _limit, _conn in connectors] == ['socks5://127.0.0.1:41002']
+            await provider.synthesize('Hello.', 'en-US-AriaNeural', str(tmp_path / 'b.mp3'), 'English')
+
+    asyncio.run(scenario())
+    assert sorted(checks) == ['socks5://127.0.0.1:41001', 'socks5://127.0.0.1:41002']
+    assert len(connectors) == 1 and connectors[0][2].closed is True
+    _text, kwargs = FakeCommunicate.calls[0]
+    assert kwargs['connector'] is connectors[0][2]
+
+
+def test_status_reports_pool_egresses_and_top_level_warp(tmp_path, monkeypatch):
+    _install_multi_config(
+        monkeypatch, tmp_path,
+        ['warp-a=socks5://127.0.0.1:41001', 'warp-b=socks5://127.0.0.1:41002'],
+    )
+
+    async def fake_trace(proxy):
+        return {'warp': 'on', 'loc': 'KH', 'colo': 'SIN', 'ip': '1.2.3.4'}
+
+    monkeypatch.setattr(edge_warp, 'trace_through', fake_trace)
+    result = asyncio.run(edge_warp.check_warp_status())
+    assert result['ok'] is True and result['warp_on'] is True
+    assert result['proxy'] == 'socks5://127.0.0.1:41001'
+    pool = result['pool']
+    assert pool['summary']['total'] == 2
+    assert [item['label'] for item in pool['egresses']] == ['warp-a', 'warp-b']
+    assert all(item['ok'] for item in pool['egresses'])
+    assert all(item['state'] == 'ready' for item in pool['egresses'])
+
+
 def test_engine_registration_and_capabilities(monkeypatch):
     assert edge_warp.ENGINE_ID == 'edge_warp'
     assert edge_warp.NAME == 'Edge TTS (WARP)'
@@ -427,3 +692,133 @@ def test_engine_registration_and_capabilities(monkeypatch):
     assert [v['voice'] for v in caps['edge_warp']['voices_by_language']['Khmer']] == [
         'km-KH-PisethNeural', 'km-KH-SreymomNeural',
     ]
+
+
+def test_parse_egress_specs_recognizes_chrome_bridge():
+    entries = edge_warp.parse_egress_specs([
+        'chrome-bridge', 'bridge://some-label', 'direct', 'b=socks5://127.0.0.1:40000',
+    ])
+    assert [entry.label for entry in entries][0] == 'chrome-bridge'
+    assert entries[0].is_bridge is True and entries[0].is_direct is False
+    assert entries[0].key == edge_bridge.BRIDGE_SPEC
+    # All bridge spellings collapse to one egress.
+    assert sum(1 for entry in entries if entry.is_bridge) == 1
+    assert entries[1].is_direct is True
+    assert entries[2].proxy == 'socks5://127.0.0.1:40000' and entries[2].is_bridge is False
+
+    as_dict = edge_warp.parse_egress_specs([{'label': 'my-chrome', 'bridge': True}])
+    assert len(as_dict) == 1
+    assert as_dict[0].is_bridge is True and as_dict[0].label == 'my-chrome'
+
+
+def test_bridge_egress_synthesizes_without_proxy_connector(tmp_path, monkeypatch):
+    connectors = []
+    fake_connector_factory(monkeypatch, connectors)
+    _install_multi_config(monkeypatch, tmp_path, ['chrome-bridge'], retries=1)
+    monkeypatch.setattr(edge_bridge, 'bridge_available', lambda: True)
+    calls = []
+
+    async def fake_bridge(text, voice, rate='+0%', pitch='+0Hz', volume='+0%'):
+        calls.append((text, voice, rate, pitch, volume))
+        return FRAME * 3
+
+    monkeypatch.setattr(edge_bridge, 'synthesize_via_bridge', fake_bridge)
+    provider = edge_warp.EdgeWarpProvider(use_cache=False)
+    out = tmp_path / 'bridge.mp3'
+    result = asyncio.run(provider.synthesize(
+        'Hello from the bridge.', 'en-US-AriaNeural', str(out), 'English',
+    ))
+    assert out.is_file() and out.read_bytes().startswith(b'\xff\xf3')
+    assert calls and calls[0][0] == 'Hello from the bridge.'
+    assert calls[0][1] == 'en-US-AriaNeural'
+    assert connectors == [], 'bridge egress must not allocate a SOCKS/HTTP connector'
+    assert result['network'] == 1
+
+
+def test_bridge_egress_unavailable_gives_bridge_specific_message(tmp_path, monkeypatch):
+    _install_multi_config(monkeypatch, tmp_path, ['chrome-bridge'], retries=1)
+    monkeypatch.setattr(edge_bridge, 'bridge_available', lambda: False)
+    provider = edge_warp.EdgeWarpProvider(
+        proxy='chrome-bridge', cache_dir=tmp_path / 'cache',
+    )
+    with pytest.raises(edge_warp.WarpProxyUnavailableError) as info:
+        asyncio.run(provider.synthesize(
+            'Hello.', 'en-US-AriaNeural', str(tmp_path / 'x.mp3'), 'English',
+        ))
+    message = str(info.value)
+    assert 'Chrome VPN bridge is not connected' in message
+    assert 'Launch Chrome bridge' in message
+
+
+def test_session_with_bridge_and_proxy_shares_only_proxy_connector(tmp_path, monkeypatch):
+    connectors = []
+    fake_connector_factory(monkeypatch, connectors)
+    _install_multi_config(
+        monkeypatch, tmp_path,
+        ['chrome-bridge', 'warp-a=socks5://127.0.0.1:41001'],
+        retries=1,
+    )
+    monkeypatch.setattr(edge_bridge, 'bridge_available', lambda: True)
+    provider = edge_warp.EdgeWarpProvider(use_cache=False)
+
+    async def scenario():
+        async with edge_warp.warp_connector_session() as session:
+            assert [entry.label for entry in session.entries] == ['chrome-bridge', 'warp-a']
+            assert list(session.connectors) == ['socks5://127.0.0.1:41001']
+            assert session.pool is not None
+            assert session.pool.status()['summary']['total'] == 2
+
+    asyncio.run(scenario())
+    assert len(connectors) == 1 and connectors[0][2].closed is True
+
+
+def test_status_reports_bridge_egress_health(monkeypatch, tmp_path):
+    _install_multi_config(monkeypatch, tmp_path, ['chrome-bridge'], retries=1)
+    bridge_state = {
+        'running': True, 'host': '127.0.0.1', 'port': 20199, 'url': 'ws://127.0.0.1:20199',
+        'worker_count': 1, 'workers': [{
+            'worker_id': 'w1', 'country': 'US', 'ip': '9.9.9.9', 'colo': 'LAX',
+            'served': 4, 'avg_ms': 310, 'in_flight': 0, 'connected_at': 1.0,
+        }],
+        'extension_dir': str(tmp_path), 'extension_webstore_url': 'https://example.invalid',
+        'error': None,
+    }
+    monkeypatch.setattr(edge_bridge, 'bridge_status', lambda: bridge_state)
+    monkeypatch.setattr(edge_bridge, 'bridge_available', lambda: True)
+    result = asyncio.run(edge_warp.check_warp_status())
+    assert result['ok'] is True
+    assert result['mode'] == 'bridge'
+    assert result['warp'] == 'bridge'
+    item = result['pool']['egresses'][0]
+    assert item['label'] == 'chrome-bridge'
+    assert item['ok'] is True and item['proxy_open'] is True
+    assert item['loc'] == 'US' and item['ip'] == '9.9.9.9'
+
+    bridge_state.update({'worker_count': 0, 'workers': [], 'running': False})
+    offline = asyncio.run(edge_warp.check_warp_status())
+    assert offline['ok'] is False
+    assert 'bridge' in (offline['error'] or '').lower()
+
+
+def test_save_egress_config_persists_pool_and_keeps_other_keys(tmp_path, monkeypatch):
+    config_file = tmp_path / 'edge_warp.json'
+    config_file.write_text('{"retries": 5, "voice": "km-KH-PisethNeural"}', encoding='utf-8')
+    monkeypatch.setattr(edge_warp, 'config_path', lambda: config_file)
+    for name in ('EDGE_WARP_PROXIES', 'WARP_PROXIES', 'WARP_PROXY', 'EDGE_WARP_PROXY',
+                 'EDGE_WARP_PER_EGRESS_CONCURRENCY'):
+        monkeypatch.delenv(name, raising=False)
+
+    view = edge_warp.save_egress_config(
+        ['warp-a = socks5://127.0.0.1:40000', 'chrome-bridge', 'direct'], per_egress_concurrency=99,
+    )
+    assert view['proxies'] == ['warp-a=socks5://127.0.0.1:40000', 'chrome-bridge', 'direct']
+    assert view['per_egress_concurrency'] == 8  # clamped to MAX_PER_EGRESS_CONCURRENCY
+    import json
+    saved = json.loads(config_file.read_text(encoding='utf-8'))
+    assert saved['retries'] == 5
+    assert saved['voice'] == 'km-KH-PisethNeural'
+    assert saved['proxies'] == ['warp-a=socks5://127.0.0.1:40000', 'chrome-bridge', 'direct']
+    assert 'proxy' not in saved and 'direct' not in saved
+
+    with pytest.raises(ValueError):
+        edge_warp.save_egress_config([])

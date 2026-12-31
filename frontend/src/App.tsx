@@ -51,6 +51,7 @@ import { useDragResize } from './hooks/useDragResize';
 import ChromeProfilesPanel from './components/ChromeProfilesPanel';
 import ApiLiveView from './components/ApiLiveView';
 import StorageCleanerPanel from './components/StorageCleanerPanel';
+import EdgeWarpPoolPanel from './components/EdgeWarpPoolPanel';
 import { DesignBar } from './components/DesignBar';
 import { PreviewCanvas, DubbedPreviewFrame } from './components/PreviewCanvas';
 import { DubbingTrackEditor } from './components/DubbingTrackEditor';
@@ -2167,26 +2168,51 @@ function App() {
     return `${selectableVoices.length} voice${selectableVoices.length === 1 ? '' : 's'} available · ${engineWithModel} · ${targetLanguage}`;
   }, [effectiveVoiceEngine, selectableVoices, targetLanguage, ttsModel]);
 
-  const edgeWarpOn = edgeWarpStatus?.warp_on === true || edgeWarpStatus?.warp === 'on';
+  const edgeWarpBridge = edgeWarpStatus?.bridge;
+  const edgeWarpBridgeLive = Boolean(edgeWarpBridge?.running && (edgeWarpBridge?.worker_count ?? 0) > 0);
+  const edgeWarpOn = edgeWarpStatus?.warp_on === true || edgeWarpStatus?.warp === 'on'
+    || (
+      edgeWarpStatus?.ok === true
+      && (edgeWarpStatus?.mode === 'bridge' || edgeWarpStatus?.warp === 'bridge')
+      && edgeWarpBridgeLive
+    );
   const edgeWarpChecking = edgeWarpStatusLoading && !edgeWarpStatus;
-  const edgeWarpDetail = edgeWarpOn
+  const edgeWarpPool = edgeWarpStatus?.pool;
+  const edgeWarpPoolEgresses = edgeWarpPool?.egresses ?? [];
+  const edgeWarpPoolLine = edgeWarpPoolEgresses.length > 0
     ? [
-        edgeWarpStatus?.proxy ? `proxy ${edgeWarpStatus.proxy}` : '',
-        edgeWarpStatus?.loc ? `loc ${edgeWarpStatus.loc}` : '',
-        edgeWarpStatus?.colo ? `colo ${edgeWarpStatus.colo}` : '',
-        edgeWarpStatus?.ip ? `ip ${edgeWarpStatus.ip}` : '',
+        `pool ${edgeWarpPoolEgresses.filter((egress) => (egress.state ?? 'ready') === 'ready').length}/${edgeWarpPoolEgresses.length} ready`,
+        edgeWarpPool?.per_egress_concurrency ? `×${edgeWarpPool.per_egress_concurrency} per egress` : '',
+        edgeWarpPool?.rotation_count
+          ? `${edgeWarpPool.rotation_count} failover${edgeWarpPool.rotation_count === 1 ? '' : 's'}`
+          : '',
       ].filter(Boolean).join(' · ')
-    : edgeWarpStatus?.mode === 'direct'
-      ? 'Direct mode configured (WARP is not used).'
-      : edgeWarpStatus?.proxy_open === false
-        ? `Local proxy closed (${edgeWarpStatus?.proxy ?? 'socks5://127.0.0.1:40000'}) — open Cloudflare One Client → Connected, Mode = Local proxy.`
-        : edgeWarpStatus?.error
-          ? edgeWarpStatus.error
-          : !apiAvailable
-            ? 'Local API is offline.'
-            : edgeWarpStatus
-              ? `warp=${edgeWarpStatus.warp ?? 'off'} — traffic is not egressing via WARP.`
-              : 'Checking Cloudflare One Client local proxy…';
+    : '';
+  const edgeWarpBridgeLine = edgeWarpBridge?.running
+    ? (edgeWarpBridge.worker_count > 0
+        ? `chrome bridge ${edgeWarpBridge.worker_count} worker${edgeWarpBridge.worker_count === 1 ? '' : 's'}`
+        : 'chrome bridge hub up — no worker')
+    : '';
+  const edgeWarpDetail = `${
+    edgeWarpOn
+      ? [
+          edgeWarpStatus?.mode === 'bridge' ? 'chrome bridge' : (edgeWarpStatus?.proxy ? `proxy ${edgeWarpStatus.proxy}` : ''),
+          edgeWarpStatus?.loc ? `loc ${edgeWarpStatus.loc}` : '',
+          edgeWarpStatus?.colo ? `colo ${edgeWarpStatus.colo}` : '',
+          edgeWarpStatus?.ip ? `ip ${edgeWarpStatus.ip}` : '',
+        ].filter(Boolean).join(' · ')
+      : edgeWarpStatus?.mode === 'direct'
+        ? 'Direct mode configured (WARP is not used).'
+        : edgeWarpStatus?.proxy_open === false
+          ? `Local proxy closed (${edgeWarpStatus?.proxy ?? 'socks5://127.0.0.1:40000'}) — open Cloudflare One Client → Connected, Mode = Local proxy.`
+          : edgeWarpStatus?.error
+            ? edgeWarpStatus.error
+            : !apiAvailable
+              ? 'Local API is offline.'
+              : edgeWarpStatus
+                ? `warp=${edgeWarpStatus.warp ?? 'off'} — traffic is not egressing via WARP.`
+                : 'Checking Cloudflare One Client local proxy…'
+  }${edgeWarpPoolLine ? ` · ${edgeWarpPoolLine}` : ''}${edgeWarpBridgeLine ? ` · ${edgeWarpBridgeLine}` : ''}`;
   const providerCaps = ttsProvider && ttsProvider !== 'auto' ? voiceCapabilities[ttsProvider] : null;
   const voxcpmLanguageOk = targetLanguage === 'English' || targetLanguage === 'Khmer';
   const voxcpmUnavailable = voiceCapabilities['voxcpm2']?.installed === false || !voxcpmLanguageOk;
@@ -3522,34 +3548,37 @@ function App() {
                       : `${VOICE_ENGINE_LABELS[ttsProvider] ?? ttsProvider} does not list ${targetLanguage}; the dub falls back to another engine.`}
                 </p>
                 {ttsProvider === 'edge_warp' && (
-                  <div className={`mt-2 rounded-lg border px-2.5 py-2 text-[10px] leading-4 ${
-                    edgeWarpOn
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
-                      : 'border-orange-500/30 bg-orange-500/10 text-orange-200'
-                  }`}>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 font-semibold tracking-wide">
-                        <span className={`h-1.5 w-1.5 rounded-full ${
-                          edgeWarpChecking
-                            ? 'animate-pulse bg-amber-300'
-                            : edgeWarpOn ? 'bg-emerald-400' : 'bg-orange-400'
-                        }`} />
-                        WARP: {edgeWarpChecking ? 'CHECKING…' : edgeWarpOn ? 'ON' : 'OFF'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void refreshEdgeWarpStatus()}
-                        title="Re-check WARP status"
-                        className="flex items-center gap-1 text-[10px] text-slate-300 transition hover:text-white"
-                      >
-                        <RefreshCw size={10} className={edgeWarpStatusLoading ? 'animate-spin-fast' : ''} />
-                        Check
-                      </button>
+                  <>
+                    <div className={`mt-2 rounded-lg border px-2.5 py-2 text-[10px] leading-4 ${
+                      edgeWarpOn
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
+                        : 'border-orange-500/30 bg-orange-500/10 text-orange-200'
+                    }`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-semibold tracking-wide">
+                          <span className={`h-1.5 w-1.5 rounded-full ${
+                            edgeWarpChecking
+                              ? 'animate-pulse bg-amber-300'
+                              : edgeWarpOn ? 'bg-emerald-400' : 'bg-orange-400'
+                          }`} />
+                          WARP: {edgeWarpChecking ? 'CHECKING…' : edgeWarpOn ? 'ON' : 'OFF'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void refreshEdgeWarpStatus()}
+                          title="Re-check WARP status"
+                          className="flex items-center gap-1 text-[10px] text-slate-300 transition hover:text-white"
+                        >
+                          <RefreshCw size={10} className={edgeWarpStatusLoading ? 'animate-spin-fast' : ''} />
+                          Check
+                        </button>
+                      </div>
+                      <p className={`mt-1 break-words ${edgeWarpOn ? 'text-emerald-200/75' : 'text-orange-200/80'}`}>
+                        {edgeWarpDetail}
+                      </p>
                     </div>
-                    <p className={`mt-1 break-words ${edgeWarpOn ? 'text-emerald-200/75' : 'text-orange-200/80'}`}>
-                      {edgeWarpDetail}
-                    </p>
-                  </div>
+                    <EdgeWarpPoolPanel />
+                  </>
                 )}
                 {(ttsProvider === 'voxcpm2' || ttsProvider === 'voxcpm_clone') && (
                   <button

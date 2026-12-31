@@ -8,10 +8,17 @@ standalone Edge-TTS-over-WARP reference implementation with these properties:
     remote DNS via ``rdns=True``), overridable with ``WARP_PROXY``, a config
     file (``data/edge_warp.json``) or engine/CLI options. Direct mode is also
     supported (``--no-proxy`` / ``EdgeWarpProvider(direct=True)``).
-  * One shared ``aiohttp_socks.ProxyConnector`` per run, passed to
-    ``edge_tts.Communicate(..., connector=..., connect_timeout=15,
-    receive_timeout=90, max_retries=0)``. ``proxy=`` is never passed alongside
-    the connector.
+  * Smart egress pool: ``proxies`` in ``data/edge_warp.json`` or
+    ``EDGE_WARP_PROXIES`` (comma/newline list, optional ``label=url``) gives
+    several WARP/proxy egresses. Each egress gets one shared
+    ``aiohttp_socks.ProxyConnector`` per run and its own concurrency cap
+    (``per_egress_concurrency``). Lines are rotated LRU, a throttled/dropped
+    egress is cooled down and the same chunk retries on the next healthy one;
+    cooldowns persist to ``data/edge_warp_egress_state.json``. A pool of one is
+    the classic single-WARP behaviour.
+  * ``edge_tts.Communicate(..., connector=..., connect_timeout=15,
+    receive_timeout=90, max_retries=0)`` is called per chunk through that
+    connector. ``proxy=`` is never passed alongside the connector.
   * Sentence-aware chunking (default 1200 chars, safe for Khmer/Chinese/English
     text under edge-tts' 4096-byte split).
   * Bounded concurrency (default 4, clamped to 8).
@@ -35,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import hashlib
 import importlib
 import json
@@ -45,8 +53,10 @@ import re
 import shutil
 import socket
 import sys
+import threading
 import time
 import uuid
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Callable
@@ -76,6 +86,7 @@ try:  # Imported as part of the backend package (normal app/test path).
         UnspeakableTextError,
         _text_speakable,
         get_app_root,
+        get_storage_dir,
     )
 except ImportError:  # pragma: no cover - direct `python backend/app/edge_warp.py`
     _backend_dir = Path(__file__).resolve().parents[1]
@@ -89,7 +100,13 @@ except ImportError:  # pragma: no cover - direct `python backend/app/edge_warp.p
         UnspeakableTextError,
         _text_speakable,
         get_app_root,
+        get_storage_dir,
     )
+
+try:
+    from . import edge_bridge
+except ImportError:  # pragma: no cover - direct script path
+    from app import edge_bridge  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +126,13 @@ RECONNECT_COOLDOWN = 45.0
 RECONNECT_POLL_INTERVAL = 2.0
 RECONNECT_POLL_ATTEMPTS = 10
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / '.tts_cache'
+SHARED_CONNECTOR_LIMIT = 32
+DEFAULT_PER_EGRESS_CONCURRENCY = 3
+MAX_PER_EGRESS_CONCURRENCY = 8
+EGRESS_STATE_FILENAME = 'edge_warp_egress_state.json'
+COOLDOWN_403_429_SECONDS = 10 * 60
+COOLDOWN_1006_SECONDS = 5 * 60
+COOLDOWN_TRANSIENT_SECONDS = 60
 TRACE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
 WARP_CLI_FALLBACK = r'C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe'
 CONFIG_ENV = 'EDGE_WARP_CONFIG'
@@ -157,6 +181,10 @@ class EdgeWarpSynthesisError(EdgeWarpError):
 
 class ChunkCancelledError(ConnectionError):
     """A chunk connection cancelled itself (transport timeout race), not the run."""
+
+
+class AllEgressesCoolingError(ConnectionError):
+    """Every egress in the WARP pool is in cooldown right now."""
 
 
 # --------------------------------------------------------------------------- #
@@ -212,6 +240,265 @@ def clamp_concurrency(value: Any) -> int:
     except (TypeError, ValueError):
         number = DEFAULT_CONCURRENCY
     return max(1, min(MAX_CONCURRENCY, number))
+
+
+def clamp_per_egress_concurrency(value: Any) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = DEFAULT_PER_EGRESS_CONCURRENCY
+    return max(1, min(MAX_PER_EGRESS_CONCURRENCY, number))
+
+
+@dataclass(frozen=True)
+class WarpEgress:
+    """One egress path for Edge TTS: a proxy URL, Chrome bridge, or direct."""
+
+    label: str
+    proxy: str | None
+    bridge: bool = False
+
+    @property
+    def is_direct(self) -> bool:
+        return self.proxy is None and not self.bridge
+
+    @property
+    def is_bridge(self) -> bool:
+        return self.bridge
+
+    @property
+    def key(self) -> str:
+        return self.proxy or 'direct'
+
+
+def _as_bridge_proxy(token: str) -> str | None:
+    low = token.strip().lower()
+    if low in ('bridge', 'chrome-bridge', 'chrome_bridge', 'bridge://'):
+        return edge_bridge.BRIDGE_SPEC
+    if low.startswith('bridge://'):
+        return edge_bridge.BRIDGE_SPEC
+    return None
+
+
+def parse_egress_specs(raw: Any) -> list[WarpEgress]:
+    """Parse proxy specs (str or list) into unique WarpEgress entries.
+
+    A token is ``url``, ``label=url``, or a dict with ``label`` and
+    ``proxy``/``url``. ``direct``/``none``/``off`` adds a direct egress.
+    ``chrome-bridge`` / ``bridge://chrome`` adds the Chrome VPN bridge egress.
+    """
+    if isinstance(raw, str):
+        items: list[Any] = [tok.strip() for tok in re.split(r'[,\r\n]+', raw) if tok.strip()]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        items = []
+    entries: list[WarpEgress] = []
+    seen: set[str] = set()
+    for index, item in enumerate(items, 1):
+        if isinstance(item, dict):
+            label = str(item.get('label') or '').strip()
+            proxy_raw = item.get('proxy', item.get('url'))
+            token = '' if proxy_raw is None else str(proxy_raw).strip()
+            if not token and item.get('bridge'):
+                token = edge_bridge.BRIDGE_SPEC
+        else:
+            token = str(item).strip()
+            label = ''
+            if token and '=' in token and not token.lower().startswith(
+                    ('http://', 'https://', 'socks5://', 'socks5h://', 'socks4://', 'socks4a://',
+                     'bridge://')):
+                label, token = token.split('=', 1)
+                label, token = label.strip(), token.strip()
+        if not token and not label:
+            continue
+        low = token.lower()
+        bridge_proxy = _as_bridge_proxy(token) if token else None
+        if bridge_proxy:
+            proxy: str | None = bridge_proxy
+            bridge = True
+            label = label or edge_bridge.BRIDGE_LABEL
+            key = bridge_proxy
+        elif low in ('', 'direct', 'none', 'off'):
+            proxy = None
+            bridge = False
+            label = label or 'direct'
+            key = 'direct'
+        else:
+            proxy = normalize_proxy(token)
+            bridge = False
+            label = label or f'warp-{index}'
+            key = proxy
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(WarpEgress(label=label, proxy=proxy, bridge=bridge))
+    return entries
+
+
+def _active_pool() -> 'WarpEgressPool | None':
+    return _WARP_POOL
+
+
+def resolve_egress_list(proxy: Any = _UNSET, *, direct: bool = False) -> list[WarpEgress]:
+    """Resolve the WARP egress pool from explicit option, env, config, or default.
+
+    Order of precedence: explicit option > EDGE_WARP_PROXIES / WARP_PROXIES >
+    WARP_PROXY / EDGE_WARP_PROXY > data/edge_warp.json > default single WARP.
+    """
+    if direct:
+        return [WarpEgress('direct', None)]
+    if isinstance(proxy, str) and proxy.strip():
+        parsed = parse_egress_specs(proxy)
+        return parsed or [WarpEgress('direct', None)]
+    if isinstance(proxy, (list, tuple)) and proxy:
+        parsed = parse_egress_specs(proxy)
+        return parsed or [WarpEgress('direct', None)]
+
+    for env_name in ('EDGE_WARP_PROXIES', 'WARP_PROXIES'):
+        raw = os.environ.get(env_name)
+        if raw and raw.strip():
+            parsed = parse_egress_specs(raw)
+            if parsed:
+                return parsed
+
+    env = os.environ.get('WARP_PROXY') or os.environ.get('EDGE_WARP_PROXY')
+    if env and env.strip():
+        parsed = parse_egress_specs(env.strip())
+        if parsed:
+            return parsed
+
+    cfg = load_config()
+    if cfg.get('direct'):
+        return [WarpEgress('direct', None)]
+    configured_list = cfg.get('proxies')
+    if configured_list:
+        parsed = parse_egress_specs(configured_list)
+        if cfg.get('allow_direct') and not any(entry.is_direct for entry in parsed):
+            parsed.append(WarpEgress('direct', None))
+        if parsed:
+            return parsed
+    configured = cfg.get('proxy')
+    if isinstance(configured, str) and configured.strip():
+        parsed = parse_egress_specs(configured.strip())
+        if parsed:
+            return parsed
+    return [WarpEgress('warp-1', normalize_proxy(DEFAULT_PROXY))]
+
+
+def resolve_per_egress_concurrency() -> int:
+    """Per-egress concurrency cap from config/env, clamped 1..8."""
+    env = os.environ.get('EDGE_WARP_PER_EGRESS_CONCURRENCY')
+    if env and env.strip():
+        return clamp_per_egress_concurrency(env)
+    cfg = load_config()
+    return clamp_per_egress_concurrency(cfg.get('per_egress_concurrency', DEFAULT_PER_EGRESS_CONCURRENCY))
+
+
+def configured_egress_count() -> int:
+    return len(resolve_egress_list())
+
+
+def _env_pool_override() -> str | None:
+    for env_name in (
+        'EDGE_WARP_PROXIES', 'WARP_PROXIES', 'WARP_PROXY', 'EDGE_WARP_PROXY',
+        'EDGE_WARP_PER_EGRESS_CONCURRENCY',
+    ):
+        raw = os.environ.get(env_name)
+        if raw is not None and raw.strip():
+            return env_name
+    return None
+
+
+def egress_spec_string(entry: WarpEgress) -> str:
+    """Serialize an egress entry for data/edge_warp.json."""
+    if entry.is_bridge:
+        if entry.label and entry.label != edge_bridge.BRIDGE_LABEL:
+            return f'{entry.label}=chrome-bridge'
+        return 'chrome-bridge'
+    if entry.is_direct:
+        return 'direct'
+    return f'{entry.label}={entry.proxy}'
+
+
+def egress_config_view() -> dict[str, Any]:
+    """Current saved + resolved egress pool configuration for the UI."""
+    cfg = load_config()
+    env_name = _env_pool_override()
+    saved_raw = cfg.get('proxies')
+    saved_entries = parse_egress_specs(saved_raw) if saved_raw else []
+    resolved = resolve_egress_list()
+    return {
+        'config_path': str(config_path()),
+        'proxies': [egress_spec_string(entry) for entry in resolved],
+        'saved_proxies': [
+            egress_spec_string(entry) for entry in (saved_entries or resolved)
+        ],
+        'resolved': [
+            {
+                'label': entry.label,
+                'proxy': entry.proxy,
+                'is_bridge': entry.is_bridge,
+                'is_direct': entry.is_direct,
+            }
+            for entry in resolved
+        ],
+        'per_egress_concurrency': resolve_per_egress_concurrency(),
+        'env_override': env_name,
+        'bridge_port': edge_bridge.bridge_port(),
+    }
+
+
+def save_egress_config(proxies: Any, per_egress_concurrency: Any = None) -> dict[str, Any]:
+    """Persist ``proxies`` (and optional per-egress cap) to data/edge_warp.json.
+
+    Writes atomically and leaves unrelated config keys (retries, cache_dir,
+    voice, ...) untouched. Clears legacy ``direct`` / ``allow_direct`` flags so
+    the saved pool list is authoritative.
+    """
+    entries = parse_egress_specs(proxies)
+    if not entries:
+        raise ValueError('At least one valid egress is required '
+                         '(proxy URL, label=url, chrome-bridge, or direct).')
+    path = config_path()
+    cfg = load_config()
+    cfg['proxies'] = [egress_spec_string(entry) for entry in entries]
+    for stale in ('proxy', 'direct', 'allow_direct'):
+        cfg.pop(stale, None)
+    if per_egress_concurrency is not None:
+        cfg['per_egress_concurrency'] = clamp_per_egress_concurrency(per_egress_concurrency)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+    tmp_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    os.replace(tmp_path, path)
+    view = egress_config_view()
+    view['saved'] = True
+    if view.get('env_override'):
+        view['notice'] = (
+            f'{view["env_override"]} is set and overrides the saved pool in this process; '
+            'unset it to use the saved list.'
+        )
+    return view
+
+
+def egress_state_path() -> Path:
+    env = os.environ.get('EDGE_WARP_EGRESS_STATE')
+    if env and env.strip():
+        return Path(env.strip()).expanduser()
+    return get_storage_dir('data') / EGRESS_STATE_FILENAME
+
+
+def _egress_signature(entries: list[WarpEgress] | tuple[WarpEgress, ...]) -> tuple[tuple[str, str | None], ...]:
+    return tuple((entry.label, entry.proxy) for entry in entries)
+
+
+def _mask_proxy_url(proxy: str | None) -> str:
+    if not proxy:
+        return 'direct'
+    if '@' in proxy:
+        scheme, rest = proxy.split('://', 1) if '://' in proxy else ('', proxy)
+        return f'{scheme}://***@{rest.rsplit("@", 1)[-1]}'
+    return proxy
 
 
 def make_connector(proxy: str, limit: int) -> Any:
@@ -296,29 +583,15 @@ def load_config() -> dict[str, Any]:
 
 
 def resolve_proxy(proxy: Any = _UNSET) -> str | None:
-    """Resolve the proxy URL: explicit option > env WARP_PROXY > config > default.
-
-    Returns None for direct mode (``direct``/``none``/``off``/empty values).
-    """
+    """First proxy URL of the resolved egress list, or None for direct mode."""
     if isinstance(proxy, str):
         text = proxy.strip()
         if text.lower() in ('direct', 'none', 'off'):
             return None
         if text:
             return text
-    env = os.environ.get('WARP_PROXY') or os.environ.get('EDGE_WARP_PROXY')
-    if env:
-        text = env.strip()
-        if text.lower() in ('direct', 'none', 'off', ''):
-            return None
-        return text
-    cfg = load_config()
-    if cfg.get('direct'):
-        return None
-    configured = cfg.get('proxy')
-    if isinstance(configured, str) and configured.strip():
-        return configured.strip()
-    return DEFAULT_PROXY
+    entries = resolve_egress_list()
+    return next((entry.proxy for entry in entries if entry.proxy), None)
 
 
 def default_proxy() -> str:
@@ -350,20 +623,25 @@ def normalize_options(args: Any) -> argparse.Namespace:
 
     direct = bool(data.get('no_proxy') or data.get('direct'))
     proxy_value = data.get('proxy', _UNSET)
+    raw_proxies = data.get('proxies')
     if direct:
-        no_proxy = True
-        proxy = (
-            proxy_value if isinstance(proxy_value, str) and proxy_value.strip()
-            and proxy_value is not _UNSET else DEFAULT_PROXY
-        )
+        entries = [WarpEgress('direct', None)]
+    elif (isinstance(raw_proxies, list) and raw_proxies
+          and all(isinstance(item, dict) and ('proxy' in item or 'url' in item) for item in raw_proxies)):
+        # Already normalized by an earlier pass: keep the full pool.
+        entries = parse_egress_specs(raw_proxies) or [WarpEgress('direct', None)]
+    elif (raw_proxies not in (None, '', [])
+          and (proxy_value is _UNSET or proxy_value is None or proxy_value == '')):
+        entries = resolve_egress_list(raw_proxies)
     else:
-        resolved = resolve_proxy(proxy_value)
-        if resolved is None:
-            no_proxy = True
-            proxy = DEFAULT_PROXY
-        else:
-            no_proxy = False
-            proxy = normalize_proxy(resolved)
+        entries = resolve_egress_list(proxy_value)
+    first_proxy = next((entry.proxy for entry in entries if entry.proxy), None)
+    no_proxy = first_proxy is None
+    proxy = first_proxy or DEFAULT_PROXY
+    proxies = [
+        {'label': entry.label, 'proxy': entry.proxy}
+        for entry in entries
+    ]
 
     voice = data.get('voice') or cfg.get('voice') or DEFAULT_VOICE
     rate = data.get('rate')
@@ -380,6 +658,11 @@ def normalize_options(args: Any) -> argparse.Namespace:
     if concurrency is None:
         concurrency = cfg.get('concurrency', DEFAULT_CONCURRENCY)
     concurrency = clamp_concurrency(concurrency)
+
+    per_egress = data.get('per_egress_concurrency')
+    if per_egress is None:
+        per_egress = resolve_per_egress_concurrency()
+    per_egress = clamp_per_egress_concurrency(per_egress)
 
     chunk_chars = data.get('chunk_chars')
     if chunk_chars is None:
@@ -436,8 +719,10 @@ def normalize_options(args: Any) -> argparse.Namespace:
         'pitch': pitch,
         'volume': volume,
         'proxy': proxy,
+        'proxies': proxies,
         'no_proxy': no_proxy,
         'concurrency': concurrency,
+        'per_egress_concurrency': per_egress,
         'chunk_chars': chunk_chars,
         'retries': retries,
         'retry_base': retry_base,
@@ -489,6 +774,415 @@ def ensure_proxy_available(proxy: str) -> None:
     raise WarpProxyUnavailableError(_proxy_closed_message(proxy))
 
 
+def _fresh_egress_state() -> dict[str, Any]:
+    return {
+        'cooldown_until': 0.0,
+        'last_used': 0.0,
+        'last_error': '',
+        'consecutive_failures': 0,
+        'total_success': 0,
+        'total_failures': 0,
+    }
+
+
+def _failure_reason(exc: BaseException) -> tuple[str, float]:
+    """Classify a chunk failure into a pool reason and cooldown seconds."""
+    status = err_status(exc)
+    if status in (403, 429):
+        return str(status), float(COOLDOWN_403_429_SECONDS)
+    if is_block_like(exc):
+        return '1006', float(COOLDOWN_1006_SECONDS)
+    return 'transient', float(COOLDOWN_TRANSIENT_SECONDS)
+
+
+class WarpEgressPool:
+    """Per-run egress pool with LRU rotation, per-egress caps and cooldowns.
+
+    Health state (cooldown, failure counters, last error) for multi-egress
+    pools is persisted atomically so a restart does not immediately hammer a
+    throttled tunnel. A failed egress is only cooled when another healthy
+    egress exists to take over; a single-WARP install keeps its retry/backoff
+    behaviour instead of locking itself out.
+    """
+
+    def __init__(
+        self,
+        entries: list[WarpEgress],
+        *,
+        per_egress_concurrency: int | None = None,
+        state_path: Path | None = None,
+    ) -> None:
+        self.entries = list(entries)
+        if not self.entries:
+            self.entries = [WarpEgress('direct', None)]
+        self.per_egress_concurrency = clamp_per_egress_concurrency(
+            per_egress_concurrency if per_egress_concurrency is not None
+            else DEFAULT_PER_EGRESS_CONCURRENCY
+        )
+        self.state_path = Path(state_path) if state_path is not None else egress_state_path()
+        # A single egress never rotates, so it needs no disk state; skipping it
+        # also keeps standalone CLI runs and tests from writing into data/.
+        self._persist = len(self.entries) > 1
+        self._lock = threading.Lock()
+        self._state: dict[str, dict[str, Any]] = {}
+        self._in_flight: dict[str, int] = {entry.key: 0 for entry in self.entries}
+        self._wake: asyncio.Event | None = None
+        self._wake_loop: asyncio.AbstractEventLoop | None = None
+        self.rotation_count = 0
+        self._load_state()
+
+    def _load_state(self) -> None:
+        for entry in self.entries:
+            self._state.setdefault(entry.key, _fresh_egress_state())
+        if not self._persist:
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return
+        saved = raw.get('egresses') if isinstance(raw, dict) else None
+        if not isinstance(saved, dict):
+            return
+        for key, item in saved.items():
+            if key not in self._state or not isinstance(item, dict):
+                continue
+            self._state[key].update({
+                'cooldown_until': float(item.get('cooldown_until') or 0.0),
+                'last_used': float(item.get('last_used') or 0.0),
+                'last_error': str(item.get('last_error') or ''),
+                'consecutive_failures': int(item.get('consecutive_failures') or 0),
+                'total_success': int(item.get('total_success') or 0),
+                'total_failures': int(item.get('total_failures') or 0),
+            })
+
+    def _save_locked(self) -> None:
+        if not self._persist:
+            return
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {'egresses': self._state}
+            tmp = self.state_path.with_name(f'{self.state_path.name}.{os.getpid()}.tmp')
+            tmp.write_text(json.dumps(payload, indent=2), encoding='utf-8')
+            os.replace(tmp, self.state_path)
+        except OSError as exc:
+            logger.debug('[edge_warp] could not persist egress state: %s', exc)
+
+    @staticmethod
+    def _refresh_locked(st: dict[str, Any], now: float) -> None:
+        if float(st.get('cooldown_until') or 0.0) and now >= float(st['cooldown_until']):
+            st['cooldown_until'] = 0.0
+            st['last_error'] = ''
+
+    def _notify(self) -> None:
+        event = self._wake
+        if event is not None:
+            try:
+                event.set()
+            except RuntimeError:
+                pass
+
+    async def _wait_for_change(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self._wake is None or self._wake_loop is not loop:
+            self._wake = asyncio.Event()
+            self._wake_loop = loop
+        self._wake.clear()
+        await self._wake.wait()
+
+    def _sync_in_flight_locked(self) -> None:
+        for entry in self.entries:
+            self._in_flight.setdefault(entry.key, 0)
+
+    async def acquire(self, *, exclude: set[str] | None = None) -> WarpEgress | None:
+        """Pick the least-loaded healthy egress (LRU tiebreak) or wait for one.
+
+        Returns None when every egress outside ``exclude`` is cooling down.
+        Waits only while healthy egresses are all at their concurrency cap.
+        """
+        skip = set(exclude or ())
+        while True:
+            now = time.time()
+            with self._lock:
+                self._sync_in_flight_locked()
+                candidates: list[tuple[int, float, int, WarpEgress]] = []
+                healthy_waiting = False
+                for order, entry in enumerate(self.entries):
+                    if entry.key in skip or entry.label in skip:
+                        continue
+                    st = self._state.setdefault(entry.key, _fresh_egress_state())
+                    self._refresh_locked(st, now)
+                    if float(st.get('cooldown_until') or 0.0) > now:
+                        continue
+                    busy = self._in_flight.get(entry.key, 0)
+                    if busy >= self.per_egress_concurrency:
+                        healthy_waiting = True
+                        continue
+                    candidates.append((busy, float(st.get('last_used') or 0.0), order, entry))
+                if candidates:
+                    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+                    chosen = candidates[0][3]
+                    self._in_flight[chosen.key] = self._in_flight.get(chosen.key, 0) + 1
+                    self._state[chosen.key]['last_used'] = now
+                    return chosen
+            if not healthy_waiting:
+                return None
+            await self._wait_for_change()
+
+    def release(self, entry: WarpEgress, *, success: bool) -> None:
+        """Free an acquired egress slot without changing its health state."""
+        del success
+        with self._lock:
+            self._in_flight[entry.key] = max(0, self._in_flight.get(entry.key, 0) - 1)
+        self._notify()
+
+    def report_success(self, entry: WarpEgress) -> None:
+        now = time.time()
+        with self._lock:
+            self._in_flight[entry.key] = max(0, self._in_flight.get(entry.key, 0) - 1)
+            st = self._state.setdefault(entry.key, _fresh_egress_state())
+            had_failures = bool(st.get('consecutive_failures') or st.get('last_error')
+                                or float(st.get('cooldown_until') or 0.0) > 0)
+            st['consecutive_failures'] = 0
+            st['last_error'] = ''
+            st['cooldown_until'] = 0.0
+            st['last_used'] = now
+            st['total_success'] = int(st.get('total_success') or 0) + 1
+            if had_failures:
+                self._save_locked()
+        self._notify()
+
+    def report_failure(self, entry: WarpEgress, exc: BaseException) -> float:
+        """Record a failed attempt and cool the egress when failover is possible.
+
+        Returns the cooldown applied in seconds (0.0 when the egress stays in
+        rotation because it is the only healthy one left).
+        """
+        now = time.time()
+        reason, cooldown_s = _failure_reason(exc)
+        applied = 0.0
+        with self._lock:
+            self._in_flight[entry.key] = max(0, self._in_flight.get(entry.key, 0) - 1)
+            st = self._state.setdefault(entry.key, _fresh_egress_state())
+            st['consecutive_failures'] = int(st.get('consecutive_failures') or 0) + 1
+            st['total_failures'] = int(st.get('total_failures') or 0) + 1
+            st['last_error'] = f'{reason}: {describe_error(exc)}'[:200]
+            alternative = False
+            for other in self.entries:
+                if other.key == entry.key:
+                    continue
+                other_st = self._state.setdefault(other.key, _fresh_egress_state())
+                self._refresh_locked(other_st, now)
+                if float(other_st.get('cooldown_until') or 0.0) <= now:
+                    alternative = True
+                    break
+            if alternative and cooldown_s > 0:
+                st['cooldown_until'] = now + cooldown_s
+                applied = cooldown_s
+                self.rotation_count += 1
+            self._save_locked()
+        self._notify()
+        return applied
+
+    def status(self, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        items: list[dict[str, Any]] = []
+        ready = cooling = in_flight = total_success = total_failures = 0
+        with self._lock:
+            self._sync_in_flight_locked()
+            for entry in self.entries:
+                st = self._state.setdefault(entry.key, _fresh_egress_state())
+                self._refresh_locked(st, ts)
+                rem = max(0.0, float(st.get('cooldown_until') or 0.0) - ts)
+                state_str = 'cooldown' if rem > 0 else 'ready'
+                if rem > 0:
+                    cooling += 1
+                else:
+                    ready += 1
+                busy = int(self._in_flight.get(entry.key, 0))
+                in_flight += busy
+                total_success += int(st.get('total_success') or 0)
+                total_failures += int(st.get('total_failures') or 0)
+                items.append({
+                    'label': entry.label,
+                    'proxy': _mask_proxy_url(entry.proxy),
+                    'is_direct': entry.is_direct,
+                    'state': state_str,
+                    'in_flight': busy,
+                    'cooldown_remaining_s': round(rem, 1),
+                    'consecutive_failures': int(st.get('consecutive_failures') or 0),
+                    'total_success': int(st.get('total_success') or 0),
+                    'total_failures': int(st.get('total_failures') or 0),
+                    'last_error': str(st.get('last_error') or ''),
+                })
+        return {
+            'summary': {
+                'ready': ready,
+                'cooldown': cooling,
+                'total': len(self.entries),
+                'in_flight': in_flight,
+                'total_success': total_success,
+                'total_failures': total_failures,
+            },
+            'per_egress_concurrency': self.per_egress_concurrency,
+            'rotation_count': self.rotation_count,
+            'egresses': items,
+        }
+
+
+# One shared connector per egress per dub run: every line's WSS handshake goes
+# through its egress pool instead of paying SOCKS5 setup + connector teardown
+# per subtitle line. The session also preflights local proxy ports once, so
+# each line does not spawn another blocking socket check.
+_WARP_SESSION: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    'edge_warp_session', default=None,
+)
+_WARP_POOL: WarpEgressPool | None = None
+_WARP_POOL_LOCK = threading.Lock()
+
+
+def warp_pool_status(*, now: float | None = None) -> dict[str, Any]:
+    """Status of the active run's pool, or the configured pool when idle."""
+    pool = _WARP_POOL
+    if pool is None:
+        entries = resolve_egress_list()
+        pool = WarpEgressPool(entries, per_egress_concurrency=resolve_per_egress_concurrency())
+    return pool.status(now=now)
+
+
+class WarpConnectorSession:
+    """Shared per-egress connectors + pool + one preflight for a whole dub run.
+
+    Entered once by the dub endpoint. Inside the session, EdgeWarpProvider calls
+    reuse the pool and connectors (closed when the block exits) and skip the
+    per-line socket preflight. Outside a session every call keeps the standalone
+    behaviour: create a pool/connectors, use them, close them.
+    """
+
+    def __init__(
+        self,
+        proxy: Any = _UNSET,
+        *,
+        per_egress_concurrency: int | None = None,
+    ) -> None:
+        self._requested_proxy = proxy
+        self._requested_per_egress = per_egress_concurrency
+        self.configured_entries: list[WarpEgress] = []
+        self.entries: list[WarpEgress] = []
+        self.proxy: str | None = None
+        self.connector: Any | None = None       # first proxy connector (compat)
+        self.connectors: dict[str, Any] = {}
+        self.pool: WarpEgressPool | None = None
+        self.per_egress_concurrency = DEFAULT_PER_EGRESS_CONCURRENCY
+        self._previous_pool: WarpEgressPool | None = None
+        self._token: contextvars.Token | None = None
+
+    @staticmethod
+    def _unavailable_message(entries: list[WarpEgress]) -> str:
+        usable = [entry for entry in entries if not entry.is_direct]
+        bridges = [entry for entry in usable if entry.is_bridge]
+        proxies = [entry for entry in usable if not entry.is_bridge and entry.proxy]
+        if len(usable) == 1 and bridges:
+            return (
+                'Chrome VPN bridge is not connected:\n'
+                f'  - {bridges[0].label}: no Chrome worker on {edge_bridge.bridge_url()}\n'
+                '  1. In the Edge TTS (WARP) card click "Launch Chrome bridge" (or "Start bridge").\n'
+                '  2. Install Urban VPN in the opened Chrome profile and pick a country.\n'
+                '  3. Wait for the bridge popup to show LIVE :20199, then try again.'
+            )
+        if len(usable) == 1 and proxies:
+            return _proxy_closed_message(proxies[0].proxy or '')
+        lines = [
+            f'  - {entry.label}: {proxy_host_port(entry.proxy or "")[0]}:{proxy_host_port(entry.proxy or "")[1]}'
+            for entry in proxies
+        ]
+        lines += [
+            f'  - {entry.label}: Chrome bridge (no worker on {edge_bridge.bridge_url()})'
+            for entry in bridges
+        ]
+        return (
+            'No Edge TTS egress is reachable:\n'
+            + '\n'.join(lines)
+            + "\n  1. Open 'Cloudflare One Client' (WARP).\n"
+            '  2. Make sure it is Connected and Mode = Local proxy.\n'
+            '  3. Or launch the Chrome bridge / use direct mode (--no-proxy) / configure proxies in data/edge_warp.json.'
+        )
+
+    async def __aenter__(self) -> 'WarpConnectorSession':
+        global _WARP_POOL
+        configured = resolve_egress_list(self._requested_proxy)
+        self.configured_entries = configured
+        cap = clamp_per_egress_concurrency(
+            self._requested_per_egress if self._requested_per_egress is not None
+            else resolve_per_egress_concurrency()
+        )
+        self.per_egress_concurrency = cap
+
+        async def port_open(entry: WarpEgress) -> bool:
+            if entry.is_direct:
+                return True
+            if entry.is_bridge:
+                # The bridge is reachable only while the local hub runs and at
+                # least one Chrome extension worker is connected.
+                return edge_bridge.bridge_available()
+            return await asyncio.to_thread(proxy_port_open, entry.proxy or '')
+
+        checks = list(await asyncio.gather(*(port_open(entry) for entry in configured)))
+        open_entries = [entry for entry, is_open in zip(configured, checks) if is_open]
+        if not open_entries:
+            raise WarpProxyUnavailableError(self._unavailable_message(configured))
+        self.entries = open_entries
+        first_proxy = next(
+            (entry.proxy for entry in open_entries if entry.proxy and not entry.is_bridge), None,
+        )
+        if first_proxy is None:
+            first_proxy = next((entry.proxy for entry in open_entries if entry.proxy), None)
+        self.proxy = first_proxy
+        self.pool = WarpEgressPool(open_entries, per_egress_concurrency=cap)
+        for entry in open_entries:
+            if entry.proxy is None or entry.is_bridge:
+                continue
+            limit = (
+                SHARED_CONNECTOR_LIMIT if len(open_entries) == 1
+                else max(4, cap * 2 + 4)
+            )
+            connector = make_connector(entry.proxy, limit)
+            self.connectors[entry.key] = connector
+            if self.connector is None:
+                self.connector = connector
+        payload = {
+            'entries': _egress_signature(configured),
+            'pool': self.pool,
+            'connectors': self.connectors,
+            'per_egress_concurrency': cap,
+        }
+        self._token = _WARP_SESSION.set(payload)
+        with _WARP_POOL_LOCK:
+            self._previous_pool = _WARP_POOL
+            _WARP_POOL = self.pool
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> bool:
+        global _WARP_POOL
+        if self._token is not None:
+            _WARP_SESSION.reset(self._token)
+            self._token = None
+        with _WARP_POOL_LOCK:
+            if _WARP_POOL is self.pool:
+                _WARP_POOL = self._previous_pool
+        for connector in self.connectors.values():
+            try:
+                await connector.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self.connectors = {}
+        self.connector = None
+        return False
+
+
+def warp_connector_session(proxy: Any = _UNSET) -> WarpConnectorSession:
+    return WarpConnectorSession(proxy)
+
+
 def require_warp_proxy(proxy: str) -> None:
     """CLI preflight: exit(2) with instructions when the local proxy is closed."""
     if proxy_port_open(proxy):
@@ -499,6 +1193,49 @@ def require_warp_proxy(proxy: str) -> None:
         "  1. Open 'Cloudflare One Client' (WARP).\n"
         '  2. Make sure it is Connected and Mode = Local proxy.\n'
         '  3. Or run with --no-proxy / --proxy socks5://host:port.',
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+
+def require_egress_available(entries: list[WarpEgress]) -> None:
+    """CLI preflight: exit(2) unless at least one configured egress is usable."""
+    usable = [entry for entry in entries if not entry.is_direct]
+    if not usable:
+        return
+    for entry in usable:
+        if entry.is_bridge:
+            if edge_bridge.bridge_available():
+                return
+        elif proxy_port_open(entry.proxy or ''):
+            return
+    proxies = [entry for entry in usable if not entry.is_bridge and entry.proxy]
+    bridges = [entry for entry in usable if entry.is_bridge]
+    if len(usable) == 1 and proxies:
+        require_warp_proxy(proxies[0].proxy or '')
+        return
+    if len(usable) == 1 and bridges:
+        print(
+            f'ERROR: Chrome VPN bridge is not connected at {edge_bridge.bridge_url()}\n'
+            '  1. Start the bridge from DubVibe (Edge TTS (WARP) card) or POST /api/tts/edge-warp/bridge/start.\n'
+            '  2. Launch the bridge Chrome window and install Urban VPN in that profile.\n'
+            '  3. Wait for the bridge popup to show LIVE, then retry.',
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    listing = '\n'.join(
+        f'  - {entry.label}: {proxy_host_port(entry.proxy or "")[0]}:{proxy_host_port(entry.proxy or "")[1]}'
+        for entry in proxies
+    )
+    listing += ('\n' if listing else '') + '\n'.join(
+        f'  - {entry.label}: Chrome bridge (no worker on {edge_bridge.bridge_url()})'
+        for entry in bridges
+    )
+    print(
+        f'ERROR: no Edge TTS egress is reachable:\n{listing}\n'
+        "  1. Open 'Cloudflare One Client' (WARP).\n"
+        '  2. Make sure it is Connected and Mode = Local proxy.\n'
+        '  3. Or launch the Chrome bridge / configure proxies in data/edge_warp.json.',
         file=sys.stderr,
     )
     sys.exit(2)
@@ -824,8 +1561,32 @@ async def _stream_guarded(text: str, options: argparse.Namespace, connector: Any
         raise
 
 
+async def _stream_via_entry(text: str, options: argparse.Namespace, entry: WarpEgress,
+                            connector: Any | None,
+                            owner_task: asyncio.Task[Any] | None) -> bytes:
+    """Run one chunk attempt through the egress: bridge hub or Edge WebSocket."""
+    if entry.is_bridge:
+        return await edge_bridge.synthesize_via_bridge(
+            text, options.voice, rate=options.rate, pitch=options.pitch,
+            volume=options.volume,
+        )
+    return await _stream_guarded(text, options, connector, owner_task)
+
+
+def _entries_from_options(options: argparse.Namespace) -> list[WarpEgress]:
+    raw = getattr(options, 'proxies', None)
+    if isinstance(raw, list) and raw:
+        parsed = parse_egress_specs(raw)
+        if parsed:
+            return parsed
+    if getattr(options, 'no_proxy', False) or not getattr(options, 'proxy', None):
+        return [WarpEgress('direct', None)]
+    return parse_egress_specs(normalize_proxy(str(options.proxy))) or [WarpEgress('direct', None)]
+
+
 async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
-                      connector: Any | None, sem: asyncio.Semaphore,
+                      pool: WarpEgressPool, connectors: dict[str, Any],
+                      sem: asyncio.Semaphore,
                       stats: dict, owner_task: asyncio.Task[Any] | None = None) -> bytes:
     options = normalize_options(args)
     cache_path = _cache_path(options, text)
@@ -845,49 +1606,94 @@ async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
 
     async with sem:
         last_exc: BaseException | None = None
-        for attempt in range(1, options.retries + 1):
+        attempts_used = 0
+        rotations_used = 0
+        free_rotations = max(0, len(pool.entries) - 1)
+        exclude: set[str] = set()
+        while True:
+            entry = await pool.acquire(exclude=exclude)
+            if entry is None:
+                last_exc = AllEgressesCoolingError('all WARP egresses are cooling down')
+                break
+            connector = (
+                connectors.get(entry.key) if entry.proxy and not entry.is_bridge else None
+            )
             started = time.perf_counter()
             try:
-                audio = await _stream_guarded(text, options, connector, owner_task)
+                audio = await _stream_via_entry(text, options, entry, connector, owner_task)
                 if not audio:
                     raise NoAudioReceived('service returned no audio')
+                pool.report_success(entry)
                 save(audio)
                 stats['net'] = stats.get('net', 0) + 1
                 _notify_rate_limit(options, 0.0)
-                _log(options, f'[{idx}/{total}] ok  {len(audio) / 1024:.0f} KB in '
+                _log(options, f'[{idx}/{total}] ok via {entry.label}  {len(audio) / 1024:.0f} KB in '
                      f'{time.perf_counter() - started:.1f}s')
                 return audio
+            except asyncio.CancelledError:
+                pool.release(entry, success=False)
+                raise
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 stats['retries'] = stats.get('retries', 0) + 1
-                if attempt >= options.retries:
+                cooled = pool.report_failure(entry, exc)
+                if cooled > 0:
+                    exclude.add(entry.key)
+                    stats['failovers'] = stats.get('failovers', 0) + 1
+                    if rotations_used < free_rotations:
+                        rotations_used += 1
+                        _log(options, f'[{idx}/{total}] {entry.label} failed '
+                             f'({describe_error(exc)}) — rotating (cooldown {cooled:.0f}s)')
+                        continue
                     break
-                delay = retry_delay(exc, attempt, options.retry_base)
+                attempts_used += 1
+                if attempts_used >= options.retries:
+                    break
+                delay = retry_delay(exc, attempts_used, options.retry_base)
                 _notify_rate_limit(options, delay)
-                _log(options, f'[{idx}/{total}] attempt {attempt}/{options.retries} failed '
+                _log(options, f'[{idx}/{total}] attempt {attempts_used}/{options.retries} failed '
                      f'({describe_error(exc)}) — retry in {delay:.1f}s')
                 await asyncio.sleep(delay)
 
         # Persistent failure: one WARP reconnect attempt for 403-type blocks
-        # and connections dropped before any audio (close code 1006).
+        # and connections dropped before any audio (close code 1006). Only a
+        # single-WARP install reconnects; a pool rotates instead.
         reconnect_note = ''
+        # warp-cli reconnect is only a last resort for a single *proxy* WARP
+        # egress. Bridge and multi-egress pools never touch warp-cli.
+        proxy_count = sum(
+            1 for entry in pool.entries if entry.proxy and not entry.is_bridge
+        )
         if (last_exc is not None and is_block_like(last_exc) and options.reconnect
-                and not options.no_proxy and options.proxy
+                and not options.no_proxy and proxy_count == 1
                 and stats.get('reconnects', 0) < options.max_reconnects):
             note: dict[str, str] = {}
             if await maybe_reconnect_warp(options, stats, note=note):
-                try:
-                    audio = await _stream_guarded(text, options, connector, owner_task)
-                    if not audio:
-                        raise NoAudioReceived('service returned no audio')
-                    save(audio)
-                    stats['net'] = stats.get('net', 0) + 1
-                    _notify_rate_limit(options, 0.0)
-                    _log(options, f'[{idx}/{total}] ok after WARP reconnect '
-                         f'({len(audio) / 1024:.0f} KB)')
-                    return audio
-                except Exception as exc:  # noqa: BLE001
-                    last_exc = exc
+                entry = await pool.acquire(exclude=set())
+                if entry is not None:
+                    connector = (
+                        connectors.get(entry.key)
+                        if entry.proxy and not entry.is_bridge else None
+                    )
+                    try:
+                        audio = await _stream_via_entry(
+                            text, options, entry, connector, owner_task,
+                        )
+                        if not audio:
+                            raise NoAudioReceived('service returned no audio')
+                        pool.report_success(entry)
+                        save(audio)
+                        stats['net'] = stats.get('net', 0) + 1
+                        _notify_rate_limit(options, 0.0)
+                        _log(options, f'[{idx}/{total}] ok after WARP reconnect '
+                             f'({len(audio) / 1024:.0f} KB)')
+                        return audio
+                    except asyncio.CancelledError:
+                        pool.release(entry, success=False)
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        pool.report_failure(entry, exc)
+                        last_exc = exc
             elif note.get('error'):
                 reconnect_note = f' ({note["error"]})'
 
@@ -902,32 +1708,60 @@ async def _run_core(args: argparse.Namespace, chunks: list[str], *,
     if not total:
         raise EdgeWarpError('input text is empty')
     started = time.perf_counter()
+    entries = _entries_from_options(options)
     if announce:
+        pool_desc = ','.join(entry.label for entry in entries)
         _log(options, f'edge-tts {edge_tts_version()} | voice={options.voice} | '
              f'chunks={total} | concurrency={options.concurrency} | '
-             f"{'direct' if options.no_proxy else 'proxy=' + options.proxy}")
+             f'per_egress={options.per_egress_concurrency} | egresses={pool_desc}')
 
     all_cached = chunks_all_cached(chunks, options)
-    connector = None
-    if not options.no_proxy and options.proxy and not all_cached:
-        # One shared connector per run; limit = concurrency * 2 + 4.
-        connector = make_connector(options.proxy, options.concurrency * 2 + 4)
+    session = _WARP_SESSION.get()
+    shared = (
+        session is not None
+        and session.get('pool') is not None
+        and session.get('entries') == _egress_signature(entries)
+    )
+    if shared and session is not None:
+        pool = session['pool']
+        connectors = session['connectors']
+        owns_connectors = False
+    else:
+        pool = WarpEgressPool(
+            entries,
+            per_egress_concurrency=options.per_egress_concurrency,
+        )
+        connectors = {}
+        owns_connectors = True
+        if not all_cached:
+            for entry in entries:
+                if entry.proxy is None or entry.is_bridge:
+                    continue
+                # Standalone run: one shared connector per egress.
+                limit = (options.concurrency * 2 + 4 if len(entries) == 1
+                         else max(4, options.per_egress_concurrency * 2 + 4))
+                connectors[entry.key] = make_connector(entry.proxy, limit)
 
     sem = asyncio.Semaphore(options.concurrency)
-    stats: dict[str, Any] = {'cached': 0, 'net': 0, 'retries': 0, 'reconnects': 0}
+    stats: dict[str, Any] = {
+        'cached': 0, 'net': 0, 'retries': 0, 'reconnects': 0, 'failovers': 0,
+    }
     try:
         owner_task = asyncio.current_task()
         tasks = [
-            asyncio.create_task(synth_chunk(i, total, chunk, options, connector, sem, stats, owner_task))
+            asyncio.create_task(
+                synth_chunk(i, total, chunk, options, pool, connectors, sem, stats, owner_task)
+            )
             for i, chunk in enumerate(chunks, 1)
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
     finally:
-        if connector is not None:
-            try:
-                await connector.close()
-            except Exception:  # noqa: BLE001
-                pass
+        if owns_connectors:
+            for connector in connectors.values():
+                try:
+                    await connector.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     failures = [
         (i, result) for i, result in enumerate(results, 1)
@@ -939,6 +1773,7 @@ async def _run_core(args: argparse.Namespace, chunks: list[str], *,
     stats['elapsed'] = time.perf_counter() - started
     stats['chunks'] = total
     stats['bytes'] = len(audio)
+    stats['rotation_count'] = pool.rotation_count
     return audio, stats
 
 
@@ -946,7 +1781,7 @@ async def run_synth(args: argparse.Namespace, chunks: list[str]) -> None:
     """CLI synthesis path: preflight, synthesize chunks, write output atomically."""
     options = normalize_options(args)
     if not options.no_proxy and options.proxy and not chunks_all_cached(chunks, options):
-        require_warp_proxy(options.proxy)
+        require_egress_available(_entries_from_options(options))
     try:
         audio, stats = await _run_core(options, chunks, announce=True)
     except EdgeWarpSynthesisError as error:
@@ -960,7 +1795,7 @@ async def run_synth(args: argparse.Namespace, chunks: list[str]) -> None:
     elapsed = stats['elapsed']
     _log(options, f'Saved {out_path.resolve()} ({len(audio) / 1024:.0f} KB, {elapsed:.1f}s) | '
          f"network={stats['net']} cache={stats['cached']} retries={stats['retries']} "
-         f"reconnects={stats['reconnects']}")
+         f"failovers={stats.get('failovers', 0)} reconnects={stats['reconnects']}")
 
 
 # --------------------------------------------------------------------------- #
@@ -1034,8 +1869,35 @@ async def run_check(args: argparse.Namespace) -> None:
 
     no_proxy = bool(getattr(args, 'no_proxy', False))
     proxy_arg = getattr(args, 'proxy', _UNSET)
-    proxy = None if no_proxy else resolve_proxy(proxy_arg)
-    if proxy is None:
+    if no_proxy:
+        log('mode: direct (proxy disabled)')
+        return
+    if isinstance(proxy_arg, str) and proxy_arg.strip():
+        entries = parse_egress_specs(proxy_arg) or resolve_egress_list()
+    elif isinstance(proxy_arg, (list, tuple)) and proxy_arg:
+        entries = parse_egress_specs(proxy_arg) or resolve_egress_list()
+    else:
+        entries = resolve_egress_list()
+    bridges = [entry for entry in entries if entry.is_bridge]
+    proxy_entries = [entry for entry in entries if not entry.is_bridge and entry.proxy]
+    if not proxy_entries:
+        if bridges:
+            status = edge_bridge.bridge_status()
+            if not status.get('running'):
+                log(f"Chrome bridge: not running ({status.get('error') or edge_bridge.bridge_url()})")
+                sys.exit(2)
+            if not status.get('worker_count'):
+                log('Chrome bridge: no Chrome worker connected')
+                sys.exit(2)
+            workers = status.get('workers') or []
+            first = workers[0] if workers else {}
+            log(f"Chrome bridge: OK ({status['worker_count']} worker(s), "
+                f"country={first.get('country', '??')}, ip={first.get('ip', '')})")
+            return
+        log('mode: direct (proxy disabled)')
+        return
+    proxy = proxy_entries[0].proxy
+    if proxy is None:  # pragma: no cover - guarded by proxy_entries
         log('mode: direct (proxy disabled)')
         return
 
@@ -1062,8 +1924,10 @@ async def run_check(args: argparse.Namespace) -> None:
 
 
 async def check_warp_status(*, proxy: Any = _UNSET, direct: bool = False) -> dict[str, Any]:
-    """Non-exiting check used by the API: returns structured status details."""
+    """Non-exiting check used by the API: returns structured status + pool health."""
     ver = edge_tts_version()
+    entries = resolve_egress_list(proxy, direct=direct)
+    pool_status = warp_pool_status()
     result: dict[str, Any] = {
         'ok': False,
         'exit_code': 0,
@@ -1071,7 +1935,7 @@ async def check_warp_status(*, proxy: Any = _UNSET, direct: bool = False) -> dic
         'name': NAME,
         'edge_tts_version': ver,
         'aiohttp_socks_version': aiohttp_socks_version(),
-        'mode': 'direct' if direct else 'proxy',
+        'mode': 'direct' if all(entry.is_direct for entry in entries) else 'proxy',
         'proxy': None,
         'proxy_open': None,
         'trace': None,
@@ -1081,42 +1945,147 @@ async def check_warp_status(*, proxy: Any = _UNSET, direct: bool = False) -> dic
         'colo': None,
         'ip': None,
         'error': None,
+        'pool': pool_status,
+        'bridge': edge_bridge.bridge_status(),
     }
-    if direct:
+    state_by_label = {item.get('label'): item for item in pool_status.get('egresses', [])}
+
+    async def probe(entry: WarpEgress) -> dict[str, Any]:
+        health = state_by_label.get(entry.label, {})
+        item: dict[str, Any] = {
+            'label': entry.label,
+            'proxy': _mask_proxy_url(entry.proxy),
+            'is_direct': entry.is_direct,
+            'state': health.get('state', 'ready'),
+            'in_flight': health.get('in_flight', 0),
+            'cooldown_remaining_s': health.get('cooldown_remaining_s', 0.0),
+            'consecutive_failures': health.get('consecutive_failures', 0),
+            'total_success': health.get('total_success', 0),
+            'total_failures': health.get('total_failures', 0),
+            'last_error': health.get('last_error', ''),
+            'proxy_open': None,
+            'ok': False,
+            'warp': None,
+            'warp_on': False,
+            'loc': None,
+            'colo': None,
+            'ip': None,
+            'error': None,
+        }
+        if entry.proxy is None:
+            item.update({
+                'proxy_open': True, 'ok': True, 'warp': 'direct',
+                'warp_on': False,
+            })
+            return item
+        if entry.is_bridge:
+            bridge_state = edge_bridge.bridge_status()
+            workers = bridge_state.get('workers') or []
+            worker = workers[0] if workers else {}
+            item.update({
+                'proxy_open': bool(bridge_state.get('running')),
+                'worker_count': len(workers),
+                'warp': 'bridge',
+                'warp_on': False,
+                'loc': worker.get('country') if worker else None,
+                'colo': worker.get('colo') if worker else None,
+                'ip': worker.get('ip') if worker else None,
+                'ok': bool(bridge_state.get('running') and workers),
+            })
+            if not bridge_state.get('running'):
+                item['error'] = bridge_state.get('error') or (
+                    'Chrome VPN bridge server is not running'
+                )
+            elif not workers:
+                item['error'] = (
+                    'No Chrome VPN bridge worker connected — launch the bridge Chrome window'
+                )
+            return item
+        item['proxy_open'] = await asyncio.to_thread(proxy_port_open, entry.proxy)
+        if not item['proxy_open']:
+            host, port = proxy_host_port(entry.proxy)
+            item['error'] = f'WARP local proxy is not reachable at {host}:{port}'
+            return item
+        try:
+            trace = await trace_through(entry.proxy)
+        except Exception as exc:  # noqa: BLE001
+            item['error'] = f'trace request failed: {describe_error(exc)}'
+            return item
+        item['trace'] = trace
+        item['warp'] = trace.get('warp')
+        item['loc'] = trace.get('loc')
+        item['colo'] = trace.get('colo')
+        item['ip'] = trace.get('ip')
+        if trace.get('warp') != 'on':
+            item['error'] = ('traffic is not egressing via WARP (warp != on). '
+                             'Check Cloudflare One Client is Connected in Local proxy mode.')
+            return item
+        item['warp_on'] = True
+        item['ok'] = True
+        return item
+
+    probes = list(await asyncio.gather(*(probe(entry) for entry in entries)))
+    pool_status = dict(pool_status)
+    pool_status['egresses'] = probes
+    result['pool'] = pool_status
+
+    chosen_index = next(
+        (index for index, item in enumerate(probes) if item.get('ok') and not item.get('is_direct')),
+        None,
+    )
+    if chosen_index is None and all(entry.is_direct for entry in entries):
         result['ok'] = True
-        return result
-    resolved = resolve_proxy(proxy)
-    if resolved is None:
         result['mode'] = 'direct'
-        result['ok'] = True
         return result
-    result['proxy'] = resolved
-    host, port = proxy_host_port(resolved)
-    result['host'] = host
-    result['port'] = port
-    if not proxy_port_open(resolved):
-        result['proxy_open'] = False
-        result['exit_code'] = 2
-        result['error'] = _proxy_closed_message(resolved)
+    if chosen_index is None:
+        # Report the first proxy egress's failure at top level for compatibility.
+        chosen_index = next(
+            (index for index, item in enumerate(probes) if not item.get('is_direct')), 0
+        )
+        chosen = probes[chosen_index]
+        entry = entries[chosen_index]
+        result['proxy'] = entry.proxy
+        if entry.is_bridge:
+            bridge_state = edge_bridge.bridge_status()
+            result['host'] = bridge_state.get('host')
+            result['port'] = bridge_state.get('port')
+            result['mode'] = 'bridge'
+        elif entry.proxy:
+            result['host'], result['port'] = proxy_host_port(entry.proxy)
+        result['proxy_open'] = chosen.get('proxy_open')
+        result['error'] = chosen.get('error')
+        result['exit_code'] = 2 if chosen.get('proxy_open') is False else 3
+        if chosen.get('trace') is not None:
+            result['trace'] = chosen.get('trace')
+            result['warp'] = chosen.get('warp')
+            result['loc'] = chosen.get('loc')
+            result['colo'] = chosen.get('colo')
+            result['ip'] = chosen.get('ip')
+        if entry.is_bridge:
+            result['warp'] = 'bridge'
+            result['loc'] = chosen.get('loc')
+            result['colo'] = chosen.get('colo')
+            result['ip'] = chosen.get('ip')
         return result
+
+    chosen = probes[chosen_index]
+    entry = entries[chosen_index]
+    result['proxy'] = entry.proxy
+    is_bridge = entry.is_bridge
+    if is_bridge:
+        bridge_state = edge_bridge.bridge_status()
+        result['host'] = bridge_state.get('host')
+        result['port'] = bridge_state.get('port')
+        result['mode'] = 'bridge'
+    elif entry.proxy:
+        result['host'], result['port'] = proxy_host_port(entry.proxy)
     result['proxy_open'] = True
-    try:
-        trace = await trace_through(resolved)
-    except Exception as exc:  # noqa: BLE001
-        result['exit_code'] = 3
-        result['error'] = f'trace request failed: {describe_error(exc)}'
-        return result
-    result['trace'] = trace
-    result['warp'] = trace.get('warp')
-    result['loc'] = trace.get('loc')
-    result['colo'] = trace.get('colo')
-    result['ip'] = trace.get('ip')
-    if trace.get('warp') != 'on':
-        result['exit_code'] = 3
-        result['error'] = ('traffic is not egressing via WARP (warp != on). '
-                           'Check Cloudflare One Client is Connected in Local proxy mode.')
-        return result
-    result['warp_on'] = True
+    result['trace'] = chosen.get('trace')
+    result['warp'] = chosen.get('warp')
+    result['loc'] = chosen.get('loc')
+    result['colo'] = chosen.get('colo')
+    result['ip'] = chosen.get('ip')
+    result['warp_on'] = not is_bridge
     result['ok'] = True
     return result
 
@@ -1137,6 +2106,7 @@ class EdgeWarpProvider(TextToSpeechProvider):
         direct: bool = False,
         no_proxy: bool | None = None,
         concurrency: int | None = None,
+        per_egress_concurrency: int | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
         chunk_chars: int | None = None,
         max_chunk_chars: int | None = None,
@@ -1153,6 +2123,7 @@ class EdgeWarpProvider(TextToSpeechProvider):
         self.proxy = proxy
         self.direct = bool(direct or no_proxy)
         self.concurrency = concurrency
+        self.per_egress_concurrency = per_egress_concurrency
         self.cache_dir = cache_dir
         self.chunk_chars = chunk_chars if chunk_chars is not None else max_chunk_chars
         self.retries = retries
@@ -1190,6 +2161,8 @@ class EdgeWarpProvider(TextToSpeechProvider):
             data['proxy'] = self.proxy
         if self.concurrency is not None:
             data['concurrency'] = self.concurrency
+        if self.per_egress_concurrency is not None:
+            data['per_egress_concurrency'] = self.per_egress_concurrency
         if self.cache_dir is not None:
             data['cache_dir'] = self.cache_dir
         chunk_limit = max_chunk_chars if max_chunk_chars is not None else self.chunk_chars
@@ -1223,7 +2196,8 @@ class EdgeWarpProvider(TextToSpeechProvider):
             data['log_fn'] = self.log_fn
         # Per-call engine options override constructor defaults.
         for key in (
-            'proxy', 'direct', 'no_proxy', 'concurrency', 'cache_dir',
+            'proxy', 'proxies', 'direct', 'no_proxy', 'concurrency',
+            'per_egress_concurrency', 'cache_dir',
             'chunk_chars', 'max_chunk_chars', 'retries', 'retry_base',
             'use_cache', 'no_cache', 'reconnect', 'max_reconnects', 'log_fn',
         ):
@@ -1269,7 +2243,31 @@ class EdgeWarpProvider(TextToSpeechProvider):
 
         if (not options_args.no_proxy and options_args.proxy
                 and not chunks_all_cached(chunks, options_args)):
-            ensure_proxy_available(options_args.proxy)
+            session = _WARP_SESSION.get()
+            entries = _entries_from_options(options_args)
+            preflighted = (
+                session is not None
+                and session.get('entries') == _egress_signature(entries)
+            )
+            if not preflighted:
+                async def egress_ready(entry: WarpEgress) -> bool:
+                    if entry.is_direct:
+                        return True
+                    if entry.is_bridge:
+                        return edge_bridge.bridge_available()
+                    return await asyncio.to_thread(proxy_port_open, entry.proxy or '')
+
+                if len(entries) == 1:
+                    if not await egress_ready(entries[0]):
+                        raise WarpProxyUnavailableError(
+                            WarpConnectorSession._unavailable_message(entries)
+                        )
+                else:
+                    ready_checks = await asyncio.gather(*(egress_ready(entry) for entry in entries))
+                    if not any(ready_checks):
+                        raise WarpProxyUnavailableError(
+                            WarpConnectorSession._unavailable_message(entries)
+                        )
 
         try:
             audio, stats = await _run_core(options_args, chunks, announce=False)
@@ -1296,6 +2294,8 @@ class EdgeWarpProvider(TextToSpeechProvider):
             'network': stats.get('net', 0),
             'retries': stats.get('retries', 0),
             'reconnects': stats.get('reconnects', 0),
+            'failovers': stats.get('failovers', 0),
+            'egresses': [entry.label for entry in _entries_from_options(options_args)],
         }
 
 
@@ -1312,8 +2312,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--rate', default='+0%', help='e.g. +10%% or -5%%')
     p.add_argument('--pitch', default='+0Hz')
     p.add_argument('--volume', default='+0%')
-    p.add_argument('--proxy', default=os.environ.get('WARP_PROXY') or default_proxy() or 'direct',
+    p.add_argument('--proxy', default=None,
                    help=f'local proxy URL (default {DEFAULT_PROXY})')
+    p.add_argument('--proxies', default=None,
+                   help='comma-separated egress list, e.g. warp-1=socks5://127.0.0.1:40000,warp-2=socks5://127.0.0.1:40001')
+    p.add_argument('--per-egress-concurrency', type=int, default=None,
+                   help=f'max in-flight chunks per egress (default {DEFAULT_PER_EGRESS_CONCURRENCY})')
     p.add_argument('--no-proxy', action='store_true', help='connect directly (fallback mode)')
     p.add_argument('--concurrency', type=int, default=DEFAULT_CONCURRENCY,
                    help=f'transport concurrency, 1-{MAX_CONCURRENCY} (default {DEFAULT_CONCURRENCY})')
@@ -1354,7 +2358,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.list_voices is not None:
         options = normalize_options(args)
         if not options.no_proxy and options.proxy:
-            require_warp_proxy(options.proxy)
+            require_egress_available(_entries_from_options(options))
         asyncio.run(run_list_voices(options, args.list_voices))
         return
 
@@ -1377,7 +2381,7 @@ def main(argv: list[str] | None = None) -> None:
     options = normalize_options(args)
     if (not options.no_proxy and options.proxy
             and not chunks_all_cached(chunks, options)):
-        require_warp_proxy(options.proxy)
+        require_egress_available(_entries_from_options(options))
 
     try:
         asyncio.run(run_synth(options, chunks))

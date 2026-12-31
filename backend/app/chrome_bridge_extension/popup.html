@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { width: 280px; margin: 0; padding: 12px; background: #12131a; color: #f1f5f9; font-family: system-ui, sans-serif; font-size: 12px; }
+  .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .title { font-weight: 800; color: #1fd1e1; font-size: 13px; }
+  .pill { padding: 2px 8px; border-radius: 999px; font-weight: 800; font-size: 10px; }
+  .ok { background: rgba(16,185,129,.2); color: #6ee7b7; border: 1px solid #10b981; }
+  .off { background: rgba(239,68,68,.2); color: #fca5a5; border: 1px solid #ef4444; }
+  .card { background: #1a1c26; border: 1px solid #2c2f3f; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
+  .row { display: flex; justify-content: space-between; margin: 3px 0; color: #cbd5e1; }
+  .hint { font-size: 11px; color: #94a3b8; line-height: 1.45; }
+  button { width: 100%; padding: 7px; border-radius: 7px; border: 1px solid #1fd1e1; background: rgba(31,209,225,.14); color: #1fd1e1; font-weight: 800; cursor: pointer; }
+</style>
+</head>
+<body>
+  <div class="head">
+    <span class="title">DubVibe Edge-TTS Bridge</span>
+    <span id="status" class="pill off">WAITING APP</span>
+  </div>
+  <div class="card">
+    <div class="row"><span>VPN Region</span><strong id="country">--</strong></div>
+    <div class="row"><span>Egress IP</span><strong id="ip">--</strong></div>
+    <div class="row"><span>Lines Dubbed</span><strong id="served">0</strong></div>
+    <div class="row"><span>Avg Speed</span><strong id="avg">0 ms</strong></div>
+  </div>
+  <div class="card hint">
+    Enable <b>Urban VPN</b> in this Chrome profile and pick a country. Every Edge-TTS line routed through the <b>DubVibe Chrome Bridge</b> egress uses this browser's VPN connection.
+  </div>
+  <button id="wake">Reconnect / Refresh VPN Country</button>
+  <script src="popup.js"></script>
+</body>
+</html>

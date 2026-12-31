@@ -1764,6 +1764,8 @@ async def tts_capabilities(model: str | None = None) -> dict[str, Any]:
             'key_configured': True,
             'engine_id': edge_warp_module.ENGINE_ID,
             'proxy': edge_warp_module.default_proxy(),
+            'proxy_count': edge_warp_module.configured_egress_count(),
+            'per_egress_concurrency': edge_warp_module.resolve_per_egress_concurrency(),
             'label': edge_warp_module.NAME,
         },
         'voxcpm2': {
@@ -1813,9 +1815,144 @@ async def tts_capabilities(model: str | None = None) -> dict[str, Any]:
 @app.get('/api/tts/edge-warp/status')
 async def tts_edge_warp_status() -> dict[str, Any]:
     """Live WARP status for the UI badge (always HTTP 200, never raises)."""
+    from backend.app import edge_bridge, edge_warp as edge_warp_module
+
+    try:
+        await asyncio.to_thread(edge_bridge.maybe_autostart)
+    except Exception:  # noqa: BLE001 - status must never fail because of the bridge
+        pass
+    return await edge_warp_module.check_warp_status()
+
+
+@app.get('/api/tts/edge-warp/config')
+async def tts_edge_warp_config() -> dict[str, Any]:
+    """Egress pool configuration (saved + resolved) for the WARP card editor."""
     from backend.app import edge_warp as edge_warp_module
 
-    return await edge_warp_module.check_warp_status()
+    return await asyncio.to_thread(edge_warp_module.egress_config_view)
+
+
+@app.put('/api/tts/edge-warp/config')
+async def tts_edge_warp_config_save(payload: dict[str, Any]) -> dict[str, Any]:
+    """Persist the egress pool (proxies / chrome-bridge / direct) and cap."""
+    from backend.app import edge_warp as edge_warp_module
+
+    try:
+        return await asyncio.to_thread(
+            edge_warp_module.save_egress_config,
+            payload.get('proxies'),
+            payload.get('per_egress_concurrency'),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=500, detail=f'Could not save edge WARP config: {error}',
+        ) from error
+
+
+@app.get('/api/tts/edge-warp/scan')
+async def tts_edge_warp_scan() -> dict[str, Any]:
+    """Scan local ports for WARP/proxy endpoints + protocol + system proxy."""
+    from backend.app import edge_bridge, edge_discovery
+
+    try:
+        await asyncio.to_thread(edge_bridge.maybe_autostart)
+    except Exception:  # noqa: BLE001
+        pass
+    extra_ports = await asyncio.to_thread(edge_discovery.configured_proxy_ports)
+    return await asyncio.to_thread(
+        edge_discovery.scan_local_egresses, extra_ports=extra_ports,
+    )
+
+
+@app.get('/api/tts/edge-warp/import-chrome')
+async def tts_edge_warp_import_chrome() -> dict[str, Any]:
+    """Import proxy URLs from Windows system proxy + running Chromium browsers."""
+    from backend.app import edge_discovery
+
+    return await asyncio.to_thread(edge_discovery.import_chrome_proxies)
+
+
+@app.post('/api/tts/edge-warp/benchmark')
+async def tts_edge_warp_benchmark(payload: dict[str, Any]) -> dict[str, Any]:
+    """Benchmark proxy URLs against Microsoft's speech endpoint."""
+    from backend.app import edge_discovery
+
+    raw = payload.get('proxies') if isinstance(payload, dict) else None
+    if isinstance(raw, str):
+        raw = [part.strip() for part in re.split(r'[,\r\n]+', raw) if part.strip()]
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail='proxies must be a list or string')
+    urls: list[str] = []
+    for item in raw[:24]:
+        if isinstance(item, dict):
+            item = item.get('proxy') or item.get('url') or ''
+        url = edge_discovery.parse_proxy_url(item)
+        if url and url not in urls:
+            urls.append(url)
+    if not urls:
+        raise HTTPException(status_code=400, detail='No valid proxy URLs to test')
+    results = await edge_discovery.benchmark_proxies(urls)
+    return {'results': results, 'ok_count': sum(1 for item in results if item.get('ok'))}
+
+
+@app.get('/api/tts/edge-warp/bridge/status')
+async def tts_edge_warp_bridge_status() -> dict[str, Any]:
+    """Chrome VPN bridge hub status (workers, geo, extension folder)."""
+    from backend.app import edge_bridge
+
+    return edge_bridge.bridge_status()
+
+
+@app.post('/api/tts/edge-warp/bridge/start')
+async def tts_edge_warp_bridge_start() -> dict[str, Any]:
+    """Start the local Chrome bridge WebSocket hub."""
+    from backend.app import edge_bridge
+
+    ok = await asyncio.to_thread(edge_bridge.bridge_server.start)
+    status = edge_bridge.bridge_status()
+    return {'ok': bool(ok), **status}
+
+
+@app.post('/api/tts/edge-warp/bridge/stop')
+async def tts_edge_warp_bridge_stop() -> dict[str, Any]:
+    """Stop the local Chrome bridge WebSocket hub."""
+    from backend.app import edge_bridge
+
+    await asyncio.to_thread(edge_bridge.bridge_server.stop)
+    return {'ok': True, **edge_bridge.bridge_status()}
+
+
+@app.post('/api/tts/edge-warp/bridge/launch')
+async def tts_edge_warp_bridge_launch(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Open the dedicated bridge Chrome profile with the bundled extension."""
+    from backend.app import edge_bridge
+
+    body = payload if isinstance(payload, dict) else {}
+    await asyncio.to_thread(edge_bridge.bridge_server.start)
+    result = await asyncio.to_thread(
+        edge_bridge.launch_chrome_bridge,
+        str(body.get('region') or 'US'),
+        open_urban_store=bool(body.get('open_store', True)),
+    )
+    return {**result, 'bridge': edge_bridge.bridge_status()}
+
+
+@app.post('/api/tts/edge-warp/bridge/open-folder')
+async def tts_edge_warp_bridge_open_folder() -> dict[str, Any]:
+    """Open the extracted bridge extension folder in the file manager."""
+    from backend.app import edge_bridge
+
+    return await asyncio.to_thread(edge_bridge.open_extension_folder)
+
+
+@app.post('/api/tts/edge-warp/bridge/open-store')
+async def tts_edge_warp_bridge_open_store() -> dict[str, Any]:
+    """Open the Urban VPN Chrome Web Store page."""
+    from backend.app import edge_bridge
+
+    return await asyncio.to_thread(edge_bridge.open_urban_vpn_store)
 
 
 @app.get('/api/tts/edge-warp/check')
@@ -5221,6 +5358,14 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         and payload.tts_provider in ('edge', 'auto')
         and tts_service.candidate_providers(payload.tts_provider, lang_code, None)[:1] == ['edge']
     )
+    # Edge TTS (WARP) cannot cut one batch back into per-line clips, so lines stay
+    # one request each — but the adaptive gate still governs them and must ramp
+    # back up after a retry instead of pinning a whole project to one line.
+    use_warp_edge = (
+        clone_references is None
+        and payload.tts_provider == 'edge_warp'
+        and tts_service.candidate_providers(payload.tts_provider, lang_code, None)[:1] == ['edge_warp']
+    )
     merge = payload.merge_lines and clone_references is None
     if use_smart_edge and not merge:
         groups = segment_tts.smart_edge_groups(
@@ -5448,6 +5593,16 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         else:
             _gate_limit = 4 if _proxy_count == 1 else min(8 * _proxy_count, 32)
             _gate_max = 6 if _proxy_count == 1 else min(14 * _proxy_count, 48)
+    elif use_warp_edge:
+        # WARP egress pool: scale with healthy egresses x per-egress cap. One
+        # WARP tunnel keeps the 4->8 gate; each extra egress adds its slots.
+        from backend.app import edge_warp as edge_warp_module
+
+        _warp_egresses = max(1, edge_warp_module.configured_egress_count())
+        _warp_per_egress = edge_warp_module.resolve_per_egress_concurrency()
+        _warp_slots = max(1, _warp_egresses * _warp_per_egress)
+        _gate_limit = min(24, max(4, _warp_slots))
+        _gate_max = min(32, max(8, _warp_slots))
     else:
         _gate_limit = (2 if _proxy_count == 1 else min(4 * _proxy_count, 32)) if use_smart_edge else TTS_CONCURRENCY
         _gate_max = (3 if _proxy_count == 1 else min(6 * _proxy_count, 48)) if use_smart_edge else TTS_CONCURRENCY
@@ -5459,7 +5614,9 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         nonlocal rate_limited, _gate_limit, _gate_clean
         limited = seconds > 0
         if limited:
-            _gate_limit = 1
+            # WARP handles a transient retry per line with backoff; halving the
+            # gate keeps pressure while leaving throughput for the other lines.
+            _gate_limit = max(1, _gate_limit // 2) if use_warp_edge else 1
             _gate_clean = 0
         if limited == rate_limited:
             return
@@ -5712,6 +5869,24 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                     if soonest > 0:
                         wait_s = min(max(wait_s, min(soonest, 90.0)), 90.0)
                     edge_egress.logger.warning('[edge_egress] all egresses cooling, waiting %.0fs', wait_s)
+                if use_warp_edge:
+                    from backend.app import edge_warp as edge_warp_module
+
+                    warp_state = edge_warp_module.warp_pool_status()
+                    warp_summary = warp_state.get('summary') or {}
+                    if (warp_summary.get('total', 0) > 0
+                            and warp_summary.get('ready', 0) == 0
+                            and warp_summary.get('cooldown', 0) > 0):
+                        soonest = min(
+                            (float(item.get('cooldown_remaining_s') or 0.0)
+                             for item in warp_state.get('egresses', [])),
+                            default=0.0,
+                        )
+                        if soonest > 0:
+                            wait_s = min(max(wait_s, min(soonest, 90.0)), 90.0)
+                        edge_warp_module.logger.warning(
+                            '[edge_warp] all pool egresses cooling, waiting %.0fs', wait_s
+                        )
                 _smart_wait_until = now + wait_s
                 rate_limited = True
                 _gate_limit = 1
@@ -5751,7 +5926,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                         _smart_wait_cycle = 0
                         rate_limited = False
                         await announce('Voice service recovered — continuing dub...')
-                    if use_smart_edge and not rate_limited:
+                    if (use_smart_edge or use_warp_edge) and not rate_limited:
                         _gate_clean += 1
                         if _gate_clean >= 3 and _gate_limit < _gate_max:
                             _gate_limit += 1
@@ -5771,6 +5946,25 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             async with _gate_cond:
                 _gate_active -= 1
                 _gate_cond.notify_all()
+
+    # Edge TTS (WARP): one shared connector per egress + pool + single proxy
+    # preflight for the whole run, instead of a fresh handshake per line.
+    _warp_stack = contextlib.AsyncExitStack()
+    if use_warp_edge:
+        from backend.app import edge_warp as edge_warp_module
+
+        try:
+            await _warp_stack.enter_async_context(edge_warp_module.warp_connector_session())
+        except Exception as error:
+            await _warp_stack.aclose()
+            update_project(payload.project_id, status='Ready', progress=70)
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f'Voice generation failed: {_error_text(error, "Dub")}. '
+                    'Press Dub again to resume where it stopped.'
+                ),
+            ) from error
 
     to_speak = [job for job in jobs if job['reused'] is None]
     if to_speak:
@@ -5800,6 +5994,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await _warp_stack.aclose()
         _tts_cancelled.discard(payload.project_id)
         if is_voxcpm_run and voxcpm_auto_unload:
             if is_voxcpm_local_run:

@@ -281,6 +281,44 @@ def test_smart_wait_pauses_and_auto_resumes_until_all_lines_done(dub, monkeypatc
     assert any('recovered' in msg for msg, _ in frames)
 
 
+def test_edge_warp_starts_parallel_and_gate_recovers_after_retries(dub, monkeypatch):
+    from backend.app import edge_warp
+
+    class _Connector:
+        def __init__(self):
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(edge_warp, 'proxy_port_open', lambda proxy, timeout=1.5: True)
+    monkeypatch.setattr(edge_warp, 'make_connector', lambda proxy, limit: _Connector())
+    _install('warp-recover', _spread(30))
+    dub.delay = 0.02
+    late_in_flight: list[int] = []
+
+    async def transient_blips(kwargs, number: int) -> None:
+        if number <= 4:
+            kwargs['on_rate_limited'](1.0)
+            await asyncio.sleep(0)
+            kwargs['on_rate_limited'](0.0)
+        if number > 10:
+            late_in_flight.append(dub.in_flight)
+
+    dub.on_request = transient_blips
+    request = ProcessingRequest(
+        project_id='warp-recover', target_language='Khmer', tts_provider='edge_warp',
+        voice='Male Voice A', acting=False,
+    )
+    body = asyncio.run(main.process_tts(request))
+
+    assert len(body['result']['segments']) == 30
+    assert dub.peak >= 3, 'edge_warp starts with several lines in flight'
+    assert late_in_flight and max(late_in_flight) >= 2, (
+        'the gate must ramp back up instead of staying pinned at 1 after a retry'
+    )
+
+
 def test_progress_carries_line_counts_and_shows_a_pause_and_its_end(dub, monkeypatch):
     monkeypatch.setattr(segment_tts, 'smart_edge_groups', _unbatched)
     frames: list[tuple[str, int, dict]] = []

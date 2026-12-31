@@ -426,7 +426,18 @@ async def _speak(provider: str, api_key: str | None, text: str, out_path: str, *
         return False, None
     if provider == 'edge_warp':
         from .edge_warp import EdgeWarpProvider
+        from .providers import EdgeTTSProvider
 
+        neural = (voice_lock.voice_id if voice_lock is not None
+                  else EdgeTTSProvider._select_voice(voice, language_name))
+        # A trimmed clip from an earlier Edge run is the same audio whether it
+        # was fetched directly or through WARP: reuse it without a request or
+        # another ffmpeg trim pass.
+        saved = await run_in_threadpool(_edge_saved_clips, edge_clip_name(neural, text), 1)
+        if saved:
+            Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+            await run_in_threadpool(shutil.copy2, saved[0]['path'], out_path)
+            return True, saved[0]['seconds']
         options = {}
         if on_rate_limited is not None:
             options['on_rate_limited'] = on_rate_limited
@@ -564,7 +575,7 @@ async def _synthesize_with(candidates: list[str], text: str, out_path: str, *, l
                 _store_cache, provider, key, Path(out_path),
                 superseded=_superseded_cache_keys(provider, model, voice, text, style, speed),
             )
-        elif provider == 'edge' and not from_clip_cache:
+        elif provider in ('edge', 'edge_warp') and not from_clip_cache:
             await run_in_threadpool(_edge_remember, text, voice, language_name, Path(out_path), clip_seconds)
         return {
             'provider': provider,
@@ -636,7 +647,7 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
     profile = character_profile or {}
 
     async def one_by_one(candidates: list[str]) -> list[dict]:
-        if candidates[:1] == ['edge'] and len(lines) > 1:
+        if candidates[:1] in (['edge'], ['edge_warp']) and len(lines) > 1:
             gate = asyncio.Semaphore(2)
 
             async def _one(line: str, out_path: str, analysis: dict) -> dict:

@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "DubVibe — Edge-TTS VPN Bridge",
+  "version": "1.0.0",
+  "description": "Connects this Chrome profile (for example one using Urban VPN) to DubVibe Studio on 127.0.0.1:20199 so Edge-TTS lines egress through the browser's VPN.",
+  "permissions": [
+    "declarativeNetRequestWithHostAccess",
+    "offscreen",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://speech.platform.bing.com/*",
+    "wss://speech.platform.bing.com/*",
+    "https://www.cloudflare.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "DubVibe — Edge-TTS VPN Bridge",
+    "default_popup": "popup.html"
+  }
+}

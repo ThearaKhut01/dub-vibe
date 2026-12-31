@@ -11,10 +11,68 @@ export interface ProviderStatus {
   fallback: boolean;
 }
 
+export interface EdgeWarpEgressStatus {
+  label: string;
+  proxy: string;
+  is_direct?: boolean;
+  state?: 'ready' | 'cooldown';
+  in_flight?: number;
+  cooldown_remaining_s?: number;
+  consecutive_failures?: number;
+  total_success?: number;
+  total_failures?: number;
+  last_error?: string;
+  proxy_open?: boolean | null;
+  ok?: boolean;
+  warp?: string | null;
+  warp_on?: boolean;
+  loc?: string | null;
+  colo?: string | null;
+  ip?: string | null;
+  error?: string | null;
+}
+
+export interface EdgeWarpPoolStatus {
+  summary?: {
+    ready?: number;
+    cooldown?: number;
+    total?: number;
+    in_flight?: number;
+    total_success?: number;
+    total_failures?: number;
+  };
+  per_egress_concurrency?: number;
+  rotation_count?: number;
+  egresses?: EdgeWarpEgressStatus[];
+}
+
+export interface EdgeWarpWorkerInfo {
+  worker_id: string;
+  country: string;
+  ip: string;
+  colo: string;
+  served: number;
+  avg_ms: number;
+  in_flight: number;
+  connected_at: number;
+}
+
+export interface EdgeWarpBridgeStatus {
+  running: boolean;
+  host: string;
+  port: number;
+  url: string;
+  worker_count: number;
+  workers: EdgeWarpWorkerInfo[];
+  extension_dir: string;
+  extension_webstore_url: string;
+  error: string | null;
+}
+
 export interface EdgeWarpStatus {
   ok: boolean;
   engine?: string;
-  mode?: 'proxy' | 'direct';
+  mode?: 'proxy' | 'direct' | 'bridge';
   proxy?: string | null;
   proxy_open?: boolean | null;
   warp?: string | null;
@@ -26,6 +84,73 @@ export interface EdgeWarpStatus {
   exit_code?: number;
   edge_tts_version?: string;
   aiohttp_socks_version?: string;
+  pool?: EdgeWarpPoolStatus;
+  bridge?: EdgeWarpBridgeStatus;
+}
+
+export interface EdgeWarpConfigView {
+  config_path: string;
+  proxies: string[];
+  saved_proxies: string[];
+  resolved: Array<{
+    label: string;
+    proxy: string | null;
+    is_bridge: boolean;
+    is_direct: boolean;
+  }>;
+  per_egress_concurrency: number;
+  env_override: string | null;
+  bridge_port: number;
+  saved?: boolean;
+  notice?: string;
+}
+
+export interface EdgeWarpScanEntry {
+  host: string;
+  port: number;
+  label: string;
+  open: boolean;
+  protocol: string | null;
+  url: string | null;
+  latency_ms: number | null;
+  detail: string;
+  bridge?: boolean;
+}
+
+export interface EdgeWarpSystemProxy {
+  enabled: boolean;
+  raw: string;
+  proxy_url: string | null;
+  proxies: string[];
+  bypass: string;
+}
+
+export interface EdgeWarpScanResult {
+  proxies: EdgeWarpScanEntry[];
+  system_proxy: EdgeWarpSystemProxy;
+  urban_vpn: { installed: boolean; path: string | null; running: boolean };
+  bridge: EdgeWarpBridgeStatus;
+}
+
+export interface EdgeWarpImportedProxy {
+  url: string;
+  label: string;
+  source: string;
+}
+
+export interface EdgeWarpImportResult {
+  proxies: EdgeWarpImportedProxy[];
+  system_proxy: EdgeWarpSystemProxy;
+  urban_vpn: { installed: boolean; path: string | null; running: boolean };
+  bridge: EdgeWarpBridgeStatus;
+}
+
+export interface EdgeWarpBenchmarkEntry {
+  url: string;
+  ok: boolean;
+  status: number | null;
+  latency_ms: number | null;
+  error: string;
 }
 
 export interface CustomApiConfig {
