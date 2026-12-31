@@ -473,3 +473,196 @@ def test_keep_envelope_handles_edge_events_and_zero_length():
     assert env.size == SR
     assert env[0] == 0.0 and env[-1] == 0.0
     assert np.isfinite(env).all() and float(env.max()) <= 1.0
+
+
+def _classifier_verdict(vtype: str | None = 'laughter', label: str = 'Laughter',
+                        score: float = 0.7, label_score: float = 0.5,
+                        speech: float = 0.05) -> dict:
+    return {
+        'type': vtype, 'label': label, 'score': score,
+        'label_score': label_score, 'speech_score': speech,
+    }
+
+
+def test_vocal_classifier_label_mapping_and_verdict_rules():
+    from backend.app import vocal_classifier
+
+    assert vocal_classifier.label_to_type('Screaming') == 'scream'
+    assert vocal_classifier.label_to_type('Shout') == 'scream'
+    assert vocal_classifier.label_to_type('Laughter') == 'laughter'
+    assert vocal_classifier.label_to_type('Snicker') == 'laughter'
+    assert vocal_classifier.label_to_type('Chuckle, chortle') == 'laughter'
+    assert vocal_classifier.label_to_type('Crying, sobbing') == 'crying'
+    assert vocal_classifier.label_to_type('Baby cry, infant cry') == 'crying'
+    assert vocal_classifier.label_to_type('Whimper') == 'crying'
+    assert vocal_classifier.label_to_type('Gasp') == 'gasp'
+    assert vocal_classifier.label_to_type('Sigh') == 'sigh'
+    assert vocal_classifier.label_to_type('Breathing') == 'breath'
+    assert vocal_classifier.label_to_type('Groan') == 'vocalization'
+    assert vocal_classifier.label_to_type('Whimper (dog)') is None
+    assert vocal_classifier.label_to_type('Bird vocalization, bird call, bird song') is None
+    assert vocal_classifier.label_to_type('Speech') is None
+    assert vocal_classifier.label_to_type('Singing') is None
+    assert vocal_classifier.is_speech_like_label('Speech')
+    assert vocal_classifier.is_speech_like_label('Female singing')
+    assert not vocal_classifier.is_speech_like_label('Laughter')
+
+    # Speech-dominated or weak verdicts never keep a region.
+    assert vocal_events._classifier_allows(_classifier_verdict(), strong=False)
+    assert not vocal_events._classifier_allows(
+        _classifier_verdict(score=0.2, label_score=0.1, speech=0.9), strong=False)
+    assert not vocal_events._classifier_allows(
+        _classifier_verdict(score=0.31, label_score=0.2, speech=0.55), strong=False)
+    assert not vocal_events._classifier_allows(
+        _classifier_verdict(score=0.4, label_score=0.1, speech=0.0), strong=False)
+    # Inside a known spoken utterance the bar is higher and limited to strong
+    # expressive families.
+    assert not vocal_events._classifier_allows(
+        _classifier_verdict(score=0.45, label_score=0.3, speech=0.05), strong=True)
+    assert not vocal_events._classifier_allows(
+        _classifier_verdict(vtype='vocalization', label='Moan',
+                            score=0.9, label_score=0.7, speech=0.0), strong=True)
+    assert vocal_events._classifier_allows(
+        _classifier_verdict(vtype='scream', label='Screaming',
+                            score=0.7, label_score=0.5, speech=0.05), strong=True)
+
+
+def test_optional_classifier_rescues_gated_region_and_refines_type(tmp_path):
+    audio = np.zeros(SR * 2, dtype=np.float32)
+    audio[int(0.5 * SR):int(1.5 * SR)] = _tone(SR, 1.0, 300.0, 320.0, 0.2)
+    wav = tmp_path / 'tone.wav'
+    sf.write(str(wav), audio, SR, subtype='FLOAT')
+
+    # Pure DSP rejects the steady voiced stretch: it looks like untranscribed
+    # speech without an expressive signature.
+    plain = vocal_events.analyze_vocal_track(wav, [])
+    assert plain['events'] == []
+
+    calls: list[list[tuple[float, float]]] = []
+
+    def classifier(mono, sr, regions):
+        calls.append(list(regions))
+        return [_classifier_verdict() for _ in regions]
+
+    rescued = vocal_events.analyze_vocal_track(wav, [], event_classifier=classifier)
+    assert calls and len(calls[0]) == 1
+    assert len(rescued['events']) == 1
+    event = rescued['events'][0]
+    assert event['type'] == 'laughter'
+    assert 'vocal-event classifier' in event['reason']
+    assert event['confidence'] >= 0.7
+
+    def speech_dominated(mono, sr, regions):
+        return [_classifier_verdict(vtype='vocalization', label='Whimper',
+                                    score=0.22, label_score=0.12, speech=0.8)
+                for _ in regions]
+
+    assert vocal_events.analyze_vocal_track(wav, [], event_classifier=speech_dominated)['events'] == []
+
+    def broken(mono, sr, regions):
+        raise RuntimeError('model crashed')
+
+    assert vocal_events.analyze_vocal_track(wav, [], event_classifier=broken)['events'] == []
+
+
+def test_classifier_never_sees_asr_dialogue_or_spoken_interjections(tmp_path):
+    audio, _ = _build_timeline()
+    wav = tmp_path / 'voices.wav'
+    sf.write(str(wav), audio, SR, subtype='FLOAT')
+    segments = [
+        {'start': 1.0, 'end': 2.0, 'text': 'Hello there friend'},
+        {'start': 3.0, 'end': 3.6, 'text': 'Oh no, stop it'},
+        {'start': 8.0, 'end': 8.2, 'text': 'Oh'},
+    ]
+    seen: list[list[tuple[float, float]]] = []
+
+    def classifier(mono, sr, regions):
+        seen.append(list(regions))
+        return [_classifier_verdict(vtype='crying', label='Crying, sobbing',
+                                    score=0.9, label_score=0.8, speech=0.0)
+                for _ in regions]
+
+    result = vocal_events.analyze_vocal_track(wav, segments, event_classifier=classifier)
+    events = result['events']
+    queried = seen[0] if seen else []
+    for q0, q1 in queried:
+        assert q1 <= 8.0 or q0 >= 8.2, (q0, q1)
+    # The scream (acoustic accepted) and gasp stay; speech regions stay gone.
+    assert any(event['start'] <= 5.3 and event['end'] >= 6.0 for event in events), events
+    assert not any(event['start'] < 2.2 and event['end'] > 0.8 for event in events), events
+    assert not any(event['start'] < 3.8 and event['end'] > 2.9 for event in events), events
+    assert not any(event['start'] < 8.3 and event['end'] > 7.9 for event in events), events
+
+
+def test_project_vocal_analysis_uses_optional_classifier_when_ready(tmp_path, monkeypatch):
+    from backend.app import vocal_classifier
+
+    monkeypatch.setattr(main, 'DATA_ROOT', tmp_path / 'data')
+    pid = 'classifier-project'
+    stems = main.DATA_ROOT / pid / 'stems'
+    stems.mkdir(parents=True, exist_ok=True)
+    voices = stems / 'original-voices.wav'
+    audio = np.zeros(SR * 2, dtype=np.float32)
+    audio[int(0.5 * SR):int(1.5 * SR)] = _tone(SR, 1.0, 300.0, 320.0, 0.2)
+    sf.write(str(voices), audio, SR, subtype='FLOAT')
+    project = {'id': pid, 'stems': {'voices': str(voices)}, 'segments': [], 'vocal_events': []}
+    segments = [{'start': 1.6, 'end': 1.9, 'text': '你好 世界',
+                 'words': [{'word': '你好', 'start': 1.6, 'end': 1.75},
+                           {'word': '世界', 'start': 1.75, 'end': 1.9}]}]
+
+    monkeypatch.setattr(vocal_classifier, 'is_ready', lambda: True)
+    monkeypatch.setattr(
+        vocal_classifier, 'classify_regions',
+        lambda mono, sr, regions: [
+            _classifier_verdict(vtype='scream', label='Screaming',
+                                score=0.8, label_score=0.6, speech=0.05)
+            for _ in regions
+        ],
+    )
+    result = main._analyze_project_vocals(pid, project, segments, False)
+    assert result is not None
+    assert project['vocal_analysis']['classifier'] == vocal_classifier.MODEL_ID
+    assert project['vocal_analysis']['has_asr'] is True
+    assert any(event['type'] == 'scream' and 'vocal-event classifier' in event['reason']
+               for event in project['vocal_events']), project['vocal_events']
+    assert main._vocal_events_need_refresh(project) is False
+
+    # When the optional model is absent the same project still analyzes with
+    # pure DSP + ASR and records no classifier.
+    project2 = {'id': pid + '2', 'stems': {'voices': str(voices)}, 'segments': [], 'vocal_events': []}
+    monkeypatch.setattr(vocal_classifier, 'is_ready', lambda: False)
+    result2 = main._analyze_project_vocals(pid + '2', project2, segments, False)
+    assert result2 is not None
+    assert project2['vocal_analysis']['classifier'] is None
+    assert project2['vocal_events'] == []
+
+
+def test_vocal_events_model_status_endpoint(tmp_path, monkeypatch):
+    from backend.app import model_manager, vocal_classifier
+
+    monkeypatch.setattr(vocal_classifier, 'model_dir', lambda: tmp_path / 'ast')
+    monkeypatch.setattr(vocal_classifier, 'is_available', lambda: True)
+    monkeypatch.setattr(vocal_classifier, 'is_loaded', lambda: False)
+    monkeypatch.setattr(vocal_classifier, 'is_downloaded', lambda: False)
+    monkeypatch.setattr(vocal_classifier, 'model_size_mb', lambda: None)
+    model_manager._DOWNLOADS.pop(model_manager.VOCAL_EVENTS_JOB_ID, None)
+    client = TestClient(main.app)
+    response = client.get('/api/models/vocal-events')
+    assert response.status_code == 200
+    data = response.json()
+    assert data['id'] == model_manager.VOCAL_EVENTS_JOB_ID
+    assert data['installed'] is False
+    assert data['status'] == 'not_installed'
+    assert data['total_mb'] == vocal_classifier.MODEL_SIZE_MB
+    assert data['runtime_problem'] is None
+
+    monkeypatch.setattr(vocal_classifier, 'is_downloaded', lambda: True)
+    monkeypatch.setattr(vocal_classifier, 'model_size_mb', lambda: 330.4)
+    installed = client.get('/api/models/vocal-events').json()
+    assert installed['installed'] is True
+    assert installed['status'] == 'installed'
+    assert installed['size_mb'] == 330.4
+
+    monkeypatch.setattr(vocal_classifier, 'is_available', lambda: False)
+    unavailable = client.get('/api/models/vocal-events').json()
+    assert unavailable['runtime_problem']

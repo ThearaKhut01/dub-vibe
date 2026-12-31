@@ -235,6 +235,9 @@ function App() {
     downloadGenderXlsr53,
     deleteGenderXlsr53,
     selectGenderModel,
+    vocalEventsModel,
+    downloadVocalEvents,
+    deleteVocalEvents,
     activeTranslateEngine,
     activeSeparateEngine,
     cudaPack,
@@ -5784,6 +5787,78 @@ function App() {
                           )}
                         </div>
                       )}
+                    </div>
+                  )}
+
+                  {vocalEventsModel && (
+                    <div className="space-y-2.5 rounded-xl border border-violet-500/25 bg-slate-950/50 p-3">
+                      <div>
+                        <p className="text-xs font-semibold text-violet-200">Vocal-Event Classifier (Optional · Emotional Vocalizations)</p>
+                        <p className="text-[11px] text-slate-400">
+                          AudioSet AST recognizes screams, laughter, crying and gasps the strict acoustic gate can miss, and labels kept events. Not installed = DSP + ASR only.
+                        </p>
+                      </div>
+                      <div className={`rounded-xl border p-3.5 transition ${vocalEventsModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>
+                        <div className="flex items-start gap-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <p className="text-sm font-medium text-slate-200">{vocalEventsModel.name}</p>
+                              <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${vocalEventsModel.status === 'downloading' ? 'bg-amber-500/20 text-amber-200'
+                                : !vocalEventsModel.installed && vocalEventsModel.downloaded_mb >= 1 ? 'bg-amber-500/20 text-amber-200'
+                                  : vocalEventsModel.status === 'error' ? 'bg-rose-500/20 text-rose-200'
+                                    : vocalEventsModel.installed ? 'bg-emerald-500/20 text-emerald-200'
+                                      : 'bg-slate-700/60 text-slate-300'
+                              }`}>
+                                {vocalEventsModel.status === 'downloading' ? `Downloading ${clampProgress(vocalEventsModel.progress)}%`
+                                  : vocalEventsModel.installed ? '✓ Installed'
+                                    : vocalEventsModel.downloaded_mb >= 1 ? `Paused · ${clampProgress(vocalEventsModel.progress)}%`
+                                      : vocalEventsModel.status === 'error' ? 'Error' : 'Not installed'}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                              {vocalEventsModel.installed
+                                ? `${vocalEventsModel.size_mb?.toFixed(0) ?? Math.round(vocalEventsModel.total_mb)} MB · MIT/ast-finetuned-audioset-10-10-0.4593 · rescues expressive vocalizations without keeping spoken dialogue (CPU/GPU).`
+                                : `~${Math.round(vocalEventsModel.total_mb)} MB download · MIT/ast-finetuned-audioset-10-10-0.4593 · optional rescue classifier; DSP + ASR keeps working without it.`}
+                            </p>
+                            {vocalEventsModel.runtime_problem && (
+                              <p className="mt-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+                                {vocalEventsModel.runtime_problem}
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {(vocalEventsModel.status === 'not_installed' || vocalEventsModel.status === 'error') && (
+                              <button
+                                onClick={() => void runModelAction('dl-vocal-events', downloadVocalEvents)}
+                                disabled={modelBusy !== null || Boolean(vocalEventsModel.runtime_problem)}
+                                className="shrink-0 rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/20 transition disabled:opacity-40"
+                              >
+                                {vocalEventsModel.downloaded_mb >= 1 ? 'Resume' : vocalEventsModel.status === 'error' ? 'Retry' : 'Download'}
+                              </button>
+                            )}
+                            {vocalEventsModel.installed && vocalEventsModel.status !== 'downloading' && (
+                              <button
+                                onClick={() => void runModelAction('del-vocal-events', deleteVocalEvents)}
+                                disabled={modelBusy !== null}
+                                className="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 transition disabled:opacity-40"
+                              >
+                                Delete
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {(vocalEventsModel.status === 'downloading' || (!vocalEventsModel.installed && vocalEventsModel.downloaded_mb >= 1)) && (
+                          <div className="mt-3">
+                            <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                              <div className={`h-full rounded-full transition-all ${vocalEventsModel.status === 'downloading' ? 'bg-gradient-to-r from-violet-500 to-sky-500' : 'bg-amber-500/70'}`} style={{ width: `${clampProgress(vocalEventsModel.progress)}%` }} />
+                            </div>
+                            <p className="mt-1 text-[10px] text-slate-500">{vocalEventsModel.downloaded_mb.toFixed(0)} MB / ~{Math.round(vocalEventsModel.total_mb)} MB{vocalEventsModel.status !== 'downloading' ? ' saved — ready to resume' : ''}</p>
+                          </div>
+                        )}
+                        {vocalEventsModel.status === 'error' && vocalEventsModel.error && (
+                          <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{vocalEventsModel.error}</p>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>

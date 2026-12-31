@@ -635,8 +635,101 @@ def delete_gender_xlsr53() -> None:
         save_settings({'gender_model': gender_classifier.ECAPA_MODEL_ID})
 
 
-
 # ---------------------------------------------------------------------------
+# AudioSet AST Vocal-Event Classifier (~346 MB · Optional)
+# Repo: MIT/ast-finetuned-audioset-10-10-0.4593
+# Rescues real screams / laughter / crying / gasps that the strict acoustic
+# gate rejected, and refines event types. Absent model = DSP + ASR only.
+# ---------------------------------------------------------------------------
+
+VOCAL_EVENTS_JOB_ID = 'ast-vocal-events'
+
+
+def vocal_events_status() -> dict:
+    from . import vocal_classifier
+
+    job = _DOWNLOADS.get(VOCAL_EVENTS_JOB_ID)
+    installed = vocal_classifier.is_downloaded()
+    if job and job.get('status') == 'downloading':
+        status = 'downloading'
+    elif job and job.get('status') == 'error':
+        status = 'error'
+    elif installed:
+        status = 'installed'
+    else:
+        status = 'not_installed'
+    target_dir = vocal_classifier.model_dir()
+    size_mb = vocal_classifier.model_size_mb()
+    progress, downloaded_mb, err_msg = _partial_state(
+        target_dir, installed, vocal_classifier.MODEL_SIZE_MB, job,
+    )
+    runtime_problem = (
+        None
+        if vocal_classifier.is_available()
+        else 'Requires torch and transformers packages (pip install transformers).'
+    )
+    return {
+        'id': VOCAL_EVENTS_JOB_ID,
+        'name': 'AST AudioSet Vocal Events (~331 MB · Optional)',
+        'repo': vocal_classifier.REPO_ID,
+        'installed': installed,
+        'loaded': vocal_classifier.is_loaded(),
+        'selected': False,
+        'status': status,
+        'progress': progress,
+        'downloaded_mb': downloaded_mb,
+        'total_mb': vocal_classifier.MODEL_SIZE_MB,
+        'size_mb': size_mb,
+        'path': str(target_dir) if installed else None,
+        'error': err_msg,
+        'runtime_problem': runtime_problem,
+    }
+
+
+def start_download_vocal_events() -> dict:
+    from . import vocal_classifier
+
+    target_dir = vocal_classifier.model_dir()
+    with _STATE_LOCK:
+        job = _DOWNLOADS.get(VOCAL_EVENTS_JOB_ID)
+        if job and job.get('status') == 'downloading':
+            return job
+        if vocal_classifier.is_downloaded():
+            return {'status': 'installed', 'progress': 100}
+        job = _init_resumable_job(target_dir, vocal_classifier.MODEL_SIZE_MB)
+        _DOWNLOADS[VOCAL_EVENTS_JOB_ID] = job
+
+    def worker() -> None:
+        try:
+            def job_progress(percent: int) -> None:
+                job.update(
+                    progress=percent,
+                    downloaded=vocal_classifier.MODEL_SIZE_MB * percent / 100,
+                )
+
+            vocal_classifier.download(progress_cb=job_progress)
+            if not vocal_classifier.is_downloaded():
+                raise RuntimeError('AST vocal-event classifier files were not saved completely.')
+            job.update(status='installed', progress=100)
+        except Exception as error:  # noqa: BLE001
+            _fail_job(job, target_dir, vocal_classifier.MODEL_SIZE_MB, error)
+
+    threading.Thread(target=worker, name='download-ast-vocal-events', daemon=True).start()
+    return job
+
+
+def delete_vocal_events() -> None:
+    from . import vocal_classifier
+
+    with _STATE_LOCK:
+        job = _DOWNLOADS.get(VOCAL_EVENTS_JOB_ID)
+        if job and job.get('status') == 'downloading':
+            raise ValueError('Cannot delete a model while it is downloading.')
+        vocal_classifier.unload()
+        _DOWNLOADS.pop(VOCAL_EVENTS_JOB_ID, None)
+    shutil.rmtree(vocal_classifier.model_dir(), ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # VoxCPM2 multilingual offline TTS (OpenBMB, Apache-2.0). Large (~4.7 GB).
 # Downloaded only when the user clicks Download; never fetched automatically.

@@ -71,6 +71,7 @@ interface StudioState {
   voxcpmOnnxModel: WhisperModelInfo | null;
   genderModel: WhisperModelInfo | null;
   genderXlsr53Model: WhisperModelInfo | null;
+  vocalEventsModel: WhisperModelInfo | null;
   cudaPack: CudaPackInfo | null;
   /** True when the last Auto-Fix Overlaps run can still be undone (backup on disk). */
   canUndoOverlaps: boolean;
@@ -135,6 +136,8 @@ interface StudioState {
   downloadGenderXlsr53: () => Promise<void>;
   deleteGenderXlsr53: () => Promise<void>;
   selectGenderModel: (model: 'ecapa' | 'wav2vec2-xlsr-53') => Promise<void>;
+  downloadVocalEvents: () => Promise<void>;
+  deleteVocalEvents: () => Promise<void>;
   downloadCudaPack: () => Promise<void>;
   deleteCudaPack: () => Promise<void>;
   detectSpeakers: () => Promise<{ speakers: string[]; message: string }>;
@@ -544,6 +547,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   voxcpmOnnxModel: null,
   genderModel: null,
   genderXlsr53Model: null,
+  vocalEventsModel: null,
   cudaPack: null,
   providerKeys: { gemini: { has_key: false }, openai: { has_key: false }, codecraft: { has_key: false }, custom: { has_key: false }, gemini_web: { has_key: false }, web_gemini: { has_key: true } },
   customApi: null,
@@ -655,7 +659,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   refreshModels: async () => {
     try {
-      const [models, sensevoice, hardware, storage, qwen, demucs, nllb, voxcpm, voxcpmOnnx, gender, genderXlsr53, cudaPack] = await Promise.all([
+      const [models, sensevoice, hardware, storage, qwen, demucs, nllb, voxcpm, voxcpmOnnx, gender, genderXlsr53, vocalEvents, cudaPack] = await Promise.all([
         readJson<WhisperModelInfo[]>('/api/models/faster-whisper'),
         readJson<WhisperModelInfo>('/api/models/sensevoice').catch(() => null),
         readJson<HardwareInfo>('/api/system/hardware'),
@@ -667,9 +671,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         readJson<WhisperModelInfo>('/api/models/voxcpm-onnx').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/gender').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/gender-xlsr53').catch(() => null),
+        readJson<WhisperModelInfo>('/api/models/vocal-events').catch(() => null),
         readJson<CudaPackInfo>('/api/models/cuda-pack').catch(() => null),
       ]);
-      set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, genderXlsr53Model: genderXlsr53, nllbModel: nllb, cudaPack });
+      set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, genderXlsr53Model: genderXlsr53, vocalEventsModel: vocalEvents, nllbModel: nllb, cudaPack });
     } catch {
       // Backend offline; keep the last known state.
     }
@@ -916,6 +921,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to switch gender classifier (HTTP ${response.status})`);
+    }
+    await get().refreshModels();
+  },
+  downloadVocalEvents: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/vocal-events/download`, { method: 'POST' });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to start the AST vocal-event classifier download (HTTP ${response.status})`);
+    }
+    void get().refreshModels();
+  },
+  deleteVocalEvents: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/vocal-events`, { method: 'DELETE' }, SLOW_REQUEST_TIMEOUT_MS);
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to delete the AST vocal-event classifier (HTTP ${response.status})`);
     }
     await get().refreshModels();
   },

@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 import re
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 
@@ -46,6 +46,21 @@ ACTIVE_REL_DB = -24.0
 ACTIVE_ABS_DB = -55.0
 MIN_EVENT_S = 0.09
 SPEECH_OVERLAP_REMOVE = 0.55
+
+# Optional vocal-event classifier (e.g. AudioSet AST) rescue thresholds.
+# A classifier may keep a region the acoustic gate rejected only when its
+# vocalization score clearly dominates the speech/singing score. Inside a
+# known spoken utterance the bar is higher so a misclassified word tail or
+# breath can never leak original dialogue under the dub.
+CLASSIFIER_MAX_REGIONS = 32
+CLASSIFIER_RESCUE_SCORE = 0.30
+CLASSIFIER_RESCUE_LABEL_SCORE = 0.15
+CLASSIFIER_RESCUE_MARGIN = 1.5
+CLASSIFIER_STRONG_SCORE = 0.50
+CLASSIFIER_STRONG_LABEL_SCORE = 0.30
+CLASSIFIER_STRONG_MARGIN = 2.5
+CLASSIFIER_TYPE_SCORE = 0.25
+CLASSIFIER_STRONG_TYPES = frozenset({'scream', 'crying', 'laughter', 'gasp'})
 
 # Tokens that are vocal sounds rather than words. Kept deliberately narrow so
 # ordinary words like "yes", "no", "hey", "hi", "hello" stay lexical speech.
@@ -536,16 +551,47 @@ def _subtract_spans(start: float, end: float,
     return pieces
 
 
+def _classifier_allows(verdict: Any, *, strong: bool) -> bool:
+    """True when a classifier verdict is confident enough to keep a region."""
+    if not isinstance(verdict, dict):
+        return False
+    vtype = verdict.get('type')
+    if not vtype:
+        return False
+    score = float(verdict.get('score') or 0.0)
+    label_score = float(verdict.get('label_score') or 0.0)
+    speech = float(verdict.get('speech_score') or 0.0)
+    if score < (CLASSIFIER_STRONG_SCORE if strong else CLASSIFIER_RESCUE_SCORE):
+        return False
+    min_label = CLASSIFIER_STRONG_LABEL_SCORE if strong else CLASSIFIER_RESCUE_LABEL_SCORE
+    if label_score < min_label:
+        return False
+    margin = CLASSIFIER_STRONG_MARGIN if strong else CLASSIFIER_RESCUE_MARGIN
+    if score < margin * max(speech, 1e-6):
+        return False
+    if strong and vtype not in CLASSIFIER_STRONG_TYPES:
+        return False
+    return True
+
+
 def analyze_vocal_track(
     wav_path: str | Path,
     asr_segments: list[dict[str, Any]] | None = None,
     actions: dict[str, str] | None = None,
+    event_classifier: Callable[
+        [np.ndarray, int, list[tuple[float, float]]], list[dict[str, Any]]
+    ] | None = None,
 ) -> dict[str, Any]:
     """Analyze a vocal stem and return fused vocalization events.
 
     Returns ``{'events': [...], 'sample_rate': int, 'num_samples': int,
     'duration': float}``. Each event has ``id/start/end/type/action/confidence/
     reason``; ``action`` defaults to ``keep`` unless supplied in ``actions``.
+
+    ``event_classifier`` is an optional callback ``(mono, sr, regions) ->
+    verdicts`` (the AudioSet AST classifier in ``vocal_classifier``). It only
+    rescues regions the acoustic gate rejected and refines event types; when
+    omitted or failing, the pure DSP + ASR behavior is unchanged.
     """
     import soundfile as sf
 
@@ -600,7 +646,10 @@ def analyze_vocal_track(
     frame_db, _hop_len = _frame_rms_db(mono, sr)
     ref_db = float(np.percentile(frame_db, 99.5)) if frame_db.size else -90.0
 
-    events: list[dict[str, Any]] = []
+    # Phase 1: apply the deterministic ASR + acoustic gates and collect pending
+    # candidates. Acoustic-only candidates rejected by the strict expressive
+    # gate are deferred: the optional vocal-event classifier may rescue them.
+    pending: list[dict[str, Any]] = []
     for start, end, toks in merged_candidates:
         # Skip anything still dominated by lexical speech coverage.
         covered = sum(_overlap(start, end, s0, s1) for s0, s1 in speech_spans)
@@ -614,6 +663,11 @@ def analyze_vocal_track(
         confidence = _acoustic_confidence(features, dur, rel_db)
         text = ' '.join(str(tok.get('text') or '') for tok in toks).strip()
         asr_type = _vocal_type_from_text(text, dur) if text else None
+        item: dict[str, Any] = {
+            'start': start, 'end': end, 'toks': toks, 'dur': dur,
+            'features': features, 'confidence': confidence, 'text': text,
+            'asr_type': asr_type, 'classifier': None, 'classifier_eligible': False,
+        }
         if toks:
             # Contextual gate for standalone interjections: an elongated sound or
             # a loud, expressive voiced burst is a vocalization; a short, flat
@@ -629,44 +683,100 @@ def analyze_vocal_track(
             )
             if not has_emotion_evidence:
                 continue
-            confidence = round(min(1.0, max(0.55, confidence + 0.15)), 3)
-            reason = f'isolated non-lexical vocalization ({text}) + acoustic features'
+            item['confidence'] = round(min(1.0, max(0.55, confidence + 0.15)), 3)
+            item['type'] = asr_type or _acoustic_type(features, dur, rel_db)
+            item['reason'] = f'isolated non-lexical vocalization ({text}) + acoustic features'
+            item['source'] = 'asr'
+            item['status'] = 'accepted'
+            pending.append(item)
+            continue
+        # Acoustic-only gates: reject low-level Demucs bed bleed, sub-bass
+        # rumbles and tiny speech-tail mouth noises.
+        if confidence < 0.5 or rel_db < -22.0:
+            continue
+        if features['centroid_hz'] < 120.0:
+            continue
+        if dur < 0.12 and rel_db < -10.0:
+            continue
+        # Inside a spoken utterance, only strong independent evidence
+        # (long, loud+bright scream, or very high acoustic confidence)
+        # overrides the segment context; ordinary pauses/breaths stay speech.
+        in_utterance = any(
+            _overlap(start, end, u_start, u_end) >= 0.8 * dur
+            for u_start, u_end in utterance_spans
+        )
+        strong_independent = (
+            dur >= 0.5
+            or (rel_db > -8.0 and features['centroid_hz'] > 1500.0)
+            or confidence >= 0.78
+        )
+        expressive = _looks_expressive(mono, sr, start, end, features, rel_db)
+        item['classifier_eligible'] = True
+        if in_utterance:
+            if strong_independent and expressive:
+                item['status'] = 'accepted'
+                item['rescue_mode'] = None
+            else:
+                item['status'] = 'deferred'
+                item['rescue_mode'] = 'strong'
+        elif expressive:
+            item['status'] = 'accepted'
+            item['rescue_mode'] = None
         else:
-            # Acoustic-only gates: reject low-level Demucs bed bleed, sub-bass
-            # rumbles and tiny speech-tail mouth noises.
-            if confidence < 0.5 or rel_db < -22.0:
+            item['status'] = 'deferred'
+            item['rescue_mode'] = 'normal'
+        item['type'] = _acoustic_type(features, dur, rel_db)
+        item['reason'] = 'acoustic vocalization (energy/spectral/voiced evidence), no lexical speech'
+        item['source'] = 'acoustic'
+        pending.append(item)
+
+    # Phase 2: optional vocal-event classifier over acoustic-only candidates.
+    # Strongest acoustic candidates first, capped so long films stay bounded.
+    eligible = [item for item in pending if item.get('classifier_eligible')]
+    if event_classifier is not None and eligible:
+        ranked = sorted(
+            range(len(eligible)),
+            key=lambda index: eligible[index]['confidence'],
+            reverse=True,
+        )[:CLASSIFIER_MAX_REGIONS]
+        regions = [(eligible[index]['start'], eligible[index]['end']) for index in ranked]
+        verdicts: list[Any] = []
+        try:
+            verdicts = event_classifier(mono, sr, regions) or []
+        except Exception:
+            verdicts = []
+        for position, item_index in enumerate(ranked):
+            if position < len(verdicts) and isinstance(verdicts[position], dict):
+                eligible[item_index]['classifier'] = verdicts[position]
+
+    events: list[dict[str, Any]] = []
+    for item in pending:
+        verdict = item.get('classifier')
+        if item['status'] == 'deferred':
+            if not _classifier_allows(verdict, strong=(item.get('rescue_mode') == 'strong')):
                 continue
-            if features['centroid_hz'] < 120.0:
-                continue
-            if dur < 0.12 and rel_db < -10.0:
-                continue
-            # Inside a spoken utterance, only strong independent evidence
-            # (long, loud+bright scream, or very high acoustic confidence)
-            # overrides the segment context; ordinary pauses/breaths stay speech.
-            in_utterance = any(
-                _overlap(start, end, u_start, u_end) >= 0.8 * dur
-                for u_start, u_end in utterance_spans
+            score = float(verdict.get('score') or 0.0)
+            label = str(verdict.get('label') or '')
+            item['type'] = str(verdict.get('type'))
+            item['confidence'] = round(min(1.0, max(item['confidence'], score)), 3)
+            item['reason'] = (
+                f'vocal-event classifier ({label} {score:.2f}) '
+                'over speech evidence, no lexical speech'
             )
-            strong_independent = (
-                dur >= 0.5
-                or (rel_db > -8.0 and features['centroid_hz'] > 1500.0)
-                or confidence >= 0.78
-            )
-            if in_utterance and not strong_independent:
-                continue
-            if not _looks_expressive(mono, sr, start, end, features, rel_db):
-                continue
-            reason = 'acoustic vocalization (energy/spectral/voiced evidence), no lexical speech'
-        vtype = asr_type or _acoustic_type(features, dur, rel_db)
+        elif item['source'] == 'acoustic' and isinstance(verdict, dict) and verdict.get('type'):
+            label_score = float(verdict.get('label_score') or 0.0)
+            speech = float(verdict.get('speech_score') or 0.0)
+            if label_score >= CLASSIFIER_TYPE_SCORE and label_score >= speech * 1.5:
+                item['type'] = str(verdict['type'])
         events.append({
-            'start': round(start, 3),
-            'end': round(end, 3),
-            'type': vtype,
+            'start': round(item['start'], 3),
+            'end': round(item['end'], 3),
+            'type': item['type'],
             'action': 'keep',
-            'confidence': confidence,
-            'reason': reason,
-            'text': text,
-            'features': features,
+            'confidence': item['confidence'],
+            'reason': item['reason'],
+            'text': item['text'],
+            'features': item['features'],
         })
 
     # Merge overlapping/adjacent events and assign stable ids.

@@ -778,6 +778,29 @@ async def delete_gender_xlsr53_model() -> dict[str, str]:
     return {'status': 'ok', 'deleted': model_manager.GENDER_XLSR53_JOB_ID}
 
 
+@app.get('/api/models/vocal-events')
+async def vocal_events_model_status() -> dict[str, Any]:
+    return model_manager.vocal_events_status()
+
+
+@app.post('/api/models/vocal-events/download')
+async def download_vocal_events_model() -> dict[str, Any]:
+    try:
+        job = model_manager.start_download_vocal_events()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'model': model_manager.VOCAL_EVENTS_JOB_ID, 'job': job}
+
+
+@app.delete('/api/models/vocal-events')
+async def delete_vocal_events_model() -> dict[str, str]:
+    try:
+        await run_in_threadpool(model_manager.delete_vocal_events)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'status': 'ok', 'deleted': model_manager.VOCAL_EVENTS_JOB_ID}
+
+
 @app.get('/api/models/cuda-pack')
 async def cuda_pack_status() -> dict[str, Any]:
     return await run_in_threadpool(cuda_pack.pack_status)
@@ -4296,8 +4319,9 @@ def _nonverbal_stem(project: dict[str, Any]) -> str | None:
 
 _VOCAL_EVENTS_LOCK = threading.Lock()
 # Incremented when the vocal-event analyzer changes in a way that invalidates
-# saved events (v1 ignored non-Latin transcripts, keeping whole dialogues).
-VOCAL_ANALYSIS_VERSION = 2
+# saved events (v1 ignored non-Latin transcripts, keeping whole dialogues;
+# v3 adds optional AudioSet vocal-event classifier rescues).
+VOCAL_ANALYSIS_VERSION = 3
 
 
 def _vocal_events_need_refresh(project: dict[str, Any]) -> bool:
@@ -4342,7 +4366,7 @@ def _analyze_project_vocals(project_id: str, project: dict[str, Any],
     voices = _dialogue_stem(project)
     if not voices:
         return None
-    from backend.app import vocal_events
+    from backend.app import vocal_classifier, vocal_events
 
     stems_dir = DATA_ROOT / project_id / 'stems'
     stems_dir.mkdir(parents=True, exist_ok=True)
@@ -4351,11 +4375,20 @@ def _analyze_project_vocals(project_id: str, project: dict[str, Any],
         for event in project.get('vocal_events') or []:
             if isinstance(event, dict) and event.get('id'):
                 existing_actions[str(event['id'])] = str(event.get('action') or 'keep')
+    event_classifier = None
+    classifier_name = None
+    try:
+        if vocal_classifier.is_ready():
+            event_classifier = vocal_classifier.classify_regions
+            classifier_name = vocal_classifier.MODEL_ID
+    except Exception:
+        event_classifier = None
     with _VOCAL_EVENTS_LOCK:
         analysis = vocal_events.analyze_vocal_track(
             voices,
             asr_segments if asr_segments is not None else (project.get('segments') or []),
             existing_actions or None,
+            event_classifier=event_classifier,
         )
         events = vocal_events.json_events(analysis['events'])
         out_path = stems_dir / 'original-nonverbal.wav'
@@ -4371,6 +4404,7 @@ def _analyze_project_vocals(project_id: str, project: dict[str, Any],
             'version': VOCAL_ANALYSIS_VERSION,
             'has_asr': bool(analysis.get('asr_speech_spans')),
             'speech_spans': len(analysis.get('asr_speech_spans') or []),
+            'classifier': classifier_name,
         }
         analysis['render'] = render
     return analysis
