@@ -290,12 +290,13 @@ function App() {
     const saved = Number(localStorage.getItem('dubvibe-original-volume') ?? '0.25');
     return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.25;
   });
-  // Separated SFX/music bed defaults to silent under dialogue: any original
-  // voice/residual left in the bed is muted for the whole dialogue span, then
-  // the bed recovers at full level in the gaps. Raise the slider to taste.
+  // Separated SFX/music bed ducks to 35% across dialogue so effects and music
+  // stay audible under the dub, then recovers to full level in the gaps.
+  // 0% mutes the bed for the whole dialogue span; raise/lower to taste.
+  const SEPARATED_BED_DEFAULT = 0.35;
   const [separatedBedVolume, setSeparatedBedVolume] = useState(() => {
-    const saved = Number(localStorage.getItem('dubvibe-separated-volume') ?? '0');
-    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0;
+    const saved = Number(localStorage.getItem('dubvibe-separated-duck-level') ?? SEPARATED_BED_DEFAULT);
+    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : SEPARATED_BED_DEFAULT;
   });
   const [dubVoiceVolume, setDubVoiceVolume] = useState(() => {
     const saved = Number(localStorage.getItem('dubvibe-dub-voice-volume') ?? '1.2');
@@ -4235,7 +4236,7 @@ function App() {
                       const volume = Number(event.target.value);
                       if (separated) {
                         setSeparatedBedVolume(volume);
-                        localStorage.setItem('dubvibe-separated-volume', String(volume));
+                        localStorage.setItem('dubvibe-separated-duck-level', String(volume));
                       } else {
                         setOriginalAudioVolume(volume);
                         localStorage.setItem('dubvibe-original-volume', String(volume));
