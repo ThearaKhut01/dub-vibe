@@ -117,12 +117,31 @@ def test_combined_export_zero_volume_ducks_when_auto_duck_on_and_drops_bed_when_
     duck_cmds = _run_export(tmp_path, monkeypatch, export_mode='single', auto_duck=True, original_audio_volume=0.0)
     duck_final = [cmd for cmd in duck_cmds if str(cmd[-1]).endswith('dubbed-video.mp4')][0]
     duck_graph = duck_final[duck_final.index('-filter_complex') + 1]
-    assert '[bedbus]' in duck_graph and 'sidechaincompress' in duck_graph
+    assert '[bedbus]' in duck_graph and 'amultiply[ducked]' in duck_graph
+    assert 'sidechaincompress' not in duck_graph
+    assert any(str(arg).endswith('duck-envelope.wav') for arg in duck_final)
 
     const_cmds = _run_export(tmp_path, monkeypatch, export_mode='single', auto_duck=False, original_audio_volume=0.0)
     const_final = [cmd for cmd in const_cmds if str(cmd[-1]).endswith('dubbed-video.mp4')][0]
     const_graph = const_final[const_final.index('-filter_complex') + 1]
     assert '[bedbus]' not in const_graph and 'volume=0.000' not in const_graph
+
+
+def test_parts_export_ducks_across_original_segment_span(tmp_path, monkeypatch):
+    commands = _run_export(tmp_path, monkeypatch, export_mode='parts', auto_duck=True, original_audio_volume=0.0)
+    part1 = [cmd for cmd in commands if str(cmd[-1]).endswith('part_001.mp4')][0]
+    graph = part1[part1.index('-filter_complex') + 1]
+    # 0 = chunk video, 1 = dub clip, 2..3 = music/sfx bed, 4 = duck envelope slice.
+    assert '[pbedbus][4:a]amultiply[pducked]' in graph
+    envelope_inputs = [i for i, arg in enumerate(part1) if str(arg).endswith('duck-envelope.wav')]
+    assert envelope_inputs, 'expected the duck envelope input on the part command'
+    at = envelope_inputs[-1]
+    assert part1[at - 5:at] == ['-ss', '0.000', '-t', '5.000', '-i']
+    assert 'sidechaincompress' not in graph
+
+    # Part 2 has no dialogue lines, so it keeps the full bed without an envelope.
+    part2 = _part2_command(commands)
+    assert 'amultiply' not in part2[part2.index('-filter_complex') + 1]
 
 
 def test_stem_preview_endpoint_streams_stems_and_builds_combined_bed(tmp_path, monkeypatch):

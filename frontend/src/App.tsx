@@ -284,10 +284,12 @@ function App() {
     const saved = Number(localStorage.getItem('dubvibe-original-volume') ?? '0.25');
     return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.25;
   });
-  // Separated SFX/music bed defaults to 25% so loud background tracks never bury the dub voice.
+  // Separated SFX/music bed defaults to silent under dialogue: any original
+  // voice/residual left in the bed is muted for the whole dialogue span, then
+  // the bed recovers at full level in the gaps. Raise the slider to taste.
   const [separatedBedVolume, setSeparatedBedVolume] = useState(() => {
-    const saved = Number(localStorage.getItem('dubvibe-separated-volume') ?? '0.25');
-    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.25;
+    const saved = Number(localStorage.getItem('dubvibe-separated-volume') ?? '0');
+    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0;
   });
   const [dubVoiceVolume, setDubVoiceVolume] = useState(() => {
     const saved = Number(localStorage.getItem('dubvibe-dub-voice-volume') ?? '1.2');
@@ -3869,11 +3871,11 @@ function App() {
                 <label className="mb-1 block text-xs uppercase tracking-[0.18em] text-slate-500">Audio separation</label>
                 {separated ? (
                   <p className="text-xs leading-4 text-emerald-300">
-                    ✓ Original dialogue is replaced by the dub. Choose which layers stay in the mix — they duck automatically during dialogue and recover after.
+                    ✓ Original dialogue is replaced by the dub (Demucs 4-stem Studio separator). Choose which layers stay in the mix — the bed mutes/ducks across every original dialogue span and recovers between lines.
                   </p>
                 ) : (
                   <p className="text-[10px] leading-4 text-slate-500">
-                    Split the original audio into voice vs. music vs. sound effects/ambience (runs locally with Demucs). Runs automatically before Transcribe; first run downloads the model, and separation takes a while on CPU.
+                    Split the original audio into voice vs. music vs. other instruments/SFX (runs locally with the Demucs 4-stem Studio separator). Runs automatically before Transcribe; first run downloads the model, and separation takes a while on CPU.
                   </p>
                 )}
                 {separated && (
@@ -3893,7 +3895,7 @@ function App() {
                         }}
                         className="h-4 w-4 accent-sky-500 disabled:opacity-40"
                       />
-                      Original sound effects &amp; ambience
+                      Original other instruments, SFX &amp; ambience
                     </label>
                     <label
                       className={`flex items-center gap-2 text-xs ${preserveOriginalAudio ? 'text-slate-300' : 'text-slate-500'}`}
@@ -4051,7 +4053,7 @@ function App() {
                   {separated ? 'Keep sound & music under dub (original voice removed)' : 'Keep original audio under dub'}
                 </label>
                 {preserveOriginalAudio && (
-                  <label className="mt-2 flex items-center gap-2 text-xs text-slate-300" title="Original audio stays at full volume in gaps and dips only while a dubbed line is playing">
+                  <label className="mt-2 flex items-center gap-2 text-xs text-slate-300" title="Original audio stays at full volume in gaps and drops to the slider level across every original dialogue span (not only while the dub clip is loud)">
                     <input
                       type="checkbox"
                       checked={autoDuck}
@@ -4067,7 +4069,7 @@ function App() {
                 )}
                 {preserveOriginalAudio && <label className="mt-3 block text-xs text-slate-400">
                   {separated
-                    ? `${autoDuck ? 'SFX/music duck level during dialogue' : 'SFX/music bed level'}: ${Math.round(effectiveOriginalVolume * 100)}%${effectiveOriginalVolume === 0 ? (autoDuck ? ' — bed ducks to silence during speech, recovers between lines' : ' — dub voice only, bed muted') : ''}`
+                    ? `${autoDuck ? 'SFX/music duck level during dialogue' : 'SFX/music bed level'}: ${Math.round(effectiveOriginalVolume * 100)}%${effectiveOriginalVolume === 0 ? (autoDuck ? ' — bed silently mutes for the whole dialogue span, recovers between lines' : ' — dub voice only, bed muted') : ''}`
                     : `Original audio level: ${Math.round(effectiveOriginalVolume * 100)}%${effectiveOriginalVolume === 0 ? ' — dub voice only, original muted' : ''}`}
                   <input
                     type="range"

@@ -4594,7 +4594,7 @@ def get_provider_status() -> list[dict]:
         },
         {
             'id': 'demucs',
-            'name': 'Demucs 6-stem (audio separation)',
+            'name': 'Demucs 4-stem Studio (audio separation)',
             'mode': 'LOCAL AI',
             'connected': demucs_ok,
             'primary': False,

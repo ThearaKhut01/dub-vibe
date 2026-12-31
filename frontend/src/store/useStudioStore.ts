@@ -566,7 +566,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       project: { ...state.project, status: 'Processing' },
       activeSeparateEngine: null,
       workflowSteps: state.workflowSteps.map((step) => step.id === 'separate'
-        ? { ...step, status: 'Active' as const, detail: 'Extracting original voice with Demucs...', progress: 5 }
+        ? { ...step, status: 'Active' as const, detail: 'Separating voice with Demucs 4-stem Studio...', progress: 5 }
         : step),
     } : state));
     try {

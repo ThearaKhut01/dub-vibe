@@ -567,7 +567,7 @@ async def list_all_models() -> dict[str, Any]:
             },
             {
                 'id': 'demucs',
-                'name': 'Demucs 6-stem (audio separation)',
+                'name': 'Demucs 4-stem Studio (audio separation)',
                 'models': [model_manager.demucs_status()],
             },
             {
@@ -695,7 +695,7 @@ async def download_demucs_model() -> dict[str, Any]:
         job = model_manager.start_download_demucs()
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    return {'status': 'ok', 'model': 'demucs-htdemucs-6s', 'job': job}
+    return {'status': 'ok', 'model': model_manager.DEMUCS_JOB_ID, 'job': job}
 
 
 @app.delete('/api/models/demucs')
@@ -704,7 +704,7 @@ async def delete_demucs_model() -> dict[str, str]:
         await run_in_threadpool(model_manager.delete_demucs)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    return {'status': 'ok', 'deleted': 'demucs-htdemucs-6s'}
+    return {'status': 'ok', 'deleted': model_manager.DEMUCS_JOB_ID}
 
 
 @app.get('/api/models/demucs')
@@ -3794,12 +3794,87 @@ async def merge_project_media_from_local(project_id: str, payload: dict[str, Any
     )
 
 
-def _duck_ratio(level: float) -> float:
-    """Sidechain compression ratio that dips full-scale audio to ~level while
-    dubbed speech plays (detected at ~0 dBFS against a -30.5 dB threshold).
-    The achievable dip is capped near 30 dB, so deeper requests clamp there."""
-    target_db = min(-20.0 * math.log10(max(level, 0.003)), 28.0)
-    return min(50.0, max(1.5, 30.5 / max(30.5 - target_db, 0.5)))
+_DUCK_ENVELOPE_RATE = 1000  # Hz: smooth ramps, tiny file
+_DUCK_ATTACK_S = 0.010
+_DUCK_RELEASE_S = 0.180
+
+
+def _dialogue_spans(items: list[dict[str, Any]], duration: float) -> list[tuple[float, float]]:
+    """Merged [start, end] spans (seconds) where original dialogue must be ducked."""
+    limit = max(0.0, float(duration))
+    spans: list[tuple[float, float]] = []
+    for item in items:
+        try:
+            start = max(0.0, float(item.get('start') or 0))
+            end = min(limit, float(item.get('end') or start))
+        except (TypeError, ValueError):
+            continue
+        if end - start > 0.01:
+            spans.append((start, end))
+    spans.sort()
+    merged: list[tuple[float, float]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1] + 0.02:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _write_duck_envelope(path: Path, spans: list[tuple[float, float]],
+                         duration: float, level: float,
+                         rate: int = _DUCK_ENVELOPE_RATE) -> Path:
+    """Write a mono 16-bit gain envelope: 1.0 in gaps, ``level`` across every span.
+
+    The 10 ms look-ahead attack / 180 ms release keep the old sidechain feel
+    while holding the bed down over the whole dialogue cue — not just the loud
+    part of the dub clip — so vocal bleed left in the separated bed stays
+    silent through the line and its tail, then the bed recovers between lines.
+    """
+    import wave
+    import numpy as np
+
+    total = max(1, int(math.ceil(max(float(duration), 0.0) * rate)))
+    gain = np.ones(total, dtype=np.float32)
+    target = max(0.0, min(1.0, float(level)))
+    if target < 0.999:
+        attack = max(1, int(round(_DUCK_ATTACK_S * rate)))
+        release = max(1, int(round(_DUCK_RELEASE_S * rate)))
+        for start, end in spans:
+            s = max(0, min(total, int(round(start * rate))))
+            e = max(0, min(total, int(round(end * rate))))
+            if e <= s:
+                continue
+            a0 = max(0, s - attack)
+            if s > a0:
+                gain[a0:s] = np.minimum(
+                    gain[a0:s],
+                    np.linspace(1.0, target, s - a0, endpoint=False, dtype=np.float32),
+                )
+            gain[s:e] = np.minimum(gain[s:e], target)
+            r1 = min(total, e + release)
+            if r1 > e:
+                gain[e:r1] = np.minimum(
+                    gain[e:r1],
+                    np.linspace(target, 1.0, r1 - e, endpoint=False, dtype=np.float32),
+                )
+    pcm = np.clip(gain, 0.0, 1.0) * 32767.0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), 'wb') as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(pcm.astype('<i2').tobytes())
+    return path
+
+
+def _prepare_duck_envelope(path: Path, dialogue_items: list[dict[str, Any]],
+                           duration: float, level: float) -> Path | None:
+    """Build the dialogue-span ducking envelope, or None when nothing overlaps."""
+    spans = _dialogue_spans(dialogue_items, duration)
+    if not spans:
+        return None
+    return _write_duck_envelope(path, spans, duration, level)
 
 
 def _append_dub_voice_bus(
@@ -3966,19 +4041,55 @@ async def _separate_audio(project_id: str, project: dict[str, Any]) -> dict[str,
             status_code=503,
             detail='Audio separation needs the Demucs package (pip install demucs), which is not installed in this environment.',
         )
-    if not model_manager.demucs_installed():
-        raise HTTPException(
-            status_code=503,
-            detail='The Demucs separation model is not downloaded yet. Open the AI Model Manager and download "Demucs 6-stem (audio separation)" first.',
-        )
     ffmpeg = find_media_tool('ffmpeg')
     if not ffmpeg:
         raise HTTPException(status_code=503, detail='FFmpeg must be installed and available on PATH to separate audio')
 
-    await emit_progress(project_id, 'Separating audio', 5,
-                        'Extracting voice and sound effects from the original audio...',
+    await emit_progress(project_id, 'Separating audio', 3,
+                        'Preparing the Demucs 4-stem studio separator...',
                         engine='demucs')
     update_project(project_id, status='Processing')
+
+    if not model_manager.demucs_installed():
+        # First separation run fetches the 4-stem weights once (~80 MB). The
+        # model manager owns the resumable job so the Model Manager UI tracks
+        # the same download the separation step is waiting on.
+        try:
+            model_manager.start_download_demucs()
+        except ValueError as error:
+            update_project(project_id, status='Ready')
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        last_pct = -1
+        deadline = time.monotonic() + 30 * 60
+        while True:
+            status = model_manager.demucs_status()
+            if status.get('installed'):
+                break
+            pct = int(status.get('progress') or 0)
+            if pct != last_pct:
+                last_pct = pct
+                await emit_progress(project_id, 'Separating audio',
+                                    3 + int(17 * pct / 100),
+                                    f'Downloading the Demucs 4-stem studio separator: {pct}%...',
+                                    engine='demucs')
+            if status.get('status') == 'error':
+                update_project(project_id, status='Ready')
+                detail = status.get('error') or 'unknown download error'
+                raise HTTPException(
+                    status_code=503,
+                    detail=f'The Demucs 4-stem studio separator could not be downloaded: {detail}. Download it in the AI Model Manager and retry.',
+                )
+            if time.monotonic() > deadline:
+                update_project(project_id, status='Ready')
+                raise HTTPException(
+                    status_code=503,
+                    detail='The Demucs 4-stem studio separator download timed out. Open the AI Model Manager to see its progress, then retry.',
+                )
+            await asyncio.sleep(0.4)
+
+    await emit_progress(project_id, 'Separating audio', 21,
+                        'Extracting voice and sound effects from the original audio...',
+                        engine='demucs')
 
     loop = asyncio.get_running_loop()
     stems_dir = DATA_ROOT / project_id / 'stems'
@@ -3987,97 +4098,64 @@ async def _separate_audio(project_id: str, project: dict[str, Any]) -> dict[str,
     await run_in_threadpool(shutil.rmtree, work_dir, True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    class _ProgressTap:
-        """stderr stand-in that scans Demucs' tqdm output for percentages."""
-
-        def __init__(self, fallback: object) -> None:
-            self._fallback = fallback
-            self._last = 0
-            self._buffer = ''
-
-        def write(self, text: str) -> int:
-            try:
-                self._buffer = (self._buffer + text)[-2000:]
-                for match in re.finditer(r'(\d+)%', self._buffer):
-                    percent = min(100, int(match.group(1)))
-                    if percent >= self._last + 5:
-                        self._last = percent
-                        _emit_progress_from_thread(
-                            loop,
-                            project_id, 'Separating audio',
-                            5 + int(90 * percent / 100),
-                            f'Separating voice from sound effects: {percent}%...',
-                            engine='demucs',
-                        )
-            except Exception:
-                pass
-            try:
-                self._fallback.write(text)  # type: ignore[attr-defined]
-            except Exception:
-                pass
-            return len(text) if isinstance(text, str) else 0
-
-        def flush(self) -> None:
-            try:
-                self._fallback.flush()  # type: ignore[attr-defined]
-            except Exception:
-                pass
-
-        @property
-        def encoding(self) -> str:
-            return str(getattr(self._fallback, 'encoding', 'utf-8'))
-
-    def run_separation() -> None:
-        # Run Demucs in-process: this works identically in development and in
-        # the packaged desktop app (a frozen exe cannot run "python -m demucs").
-        from demucs.separate import main as demucs_main
+    def run_separation() -> dict[str, Path]:
+        # Run HTDemucs 4-stem in-process from the managed local checkpoints:
+        # works identically in development and the frozen desktop build, and
+        # never re-downloads through the Hub cache.
         import torch
+        from backend.app import demucs_local
 
         device, _ = model_manager.resolve_device_compute()
         # Demucs runs on PyTorch (not ctranslate2). Packaged builds ship CPU-only
         # PyTorch, so only pass 'cuda' when torch itself has CUDA compiled & available.
         if device == 'cuda' and not torch.cuda.is_available():
             device = 'cpu'
+        last_pct = {'value': -1}
+
+        def on_progress(percent: int) -> None:
+            if percent >= last_pct['value'] + 2 or percent >= 99:
+                last_pct['value'] = percent
+                _emit_progress_from_thread(
+                    loop, project_id, 'Separating audio',
+                    21 + int(74 * percent / 100),
+                    f'Separating voice from music & effects: {percent}%...',
+                    engine='demucs',
+                )
+
         with _DEMUCS_RUN_LOCK:
             previous_path = os.environ.get('PATH')
-            os.environ['TORCH_HOME'] = str(get_storage_dir('models') / 'torch')
             if ffmpeg:
                 os.environ['PATH'] = str(Path(ffmpeg).parent) + os.pathsep + (previous_path or '')
-            tap = _ProgressTap(sys.stderr)
-            old_stderr = sys.stderr
-            sys.stderr = tap  # type: ignore[assignment]
             try:
-                demucs_main(['-n', 'htdemucs_6s', '--device', device, '--out', str(work_dir), str(media_path)])
-            except SystemExit as error:  # argparse / internal exits must surface as errors
-                raise RuntimeError(f'Demucs separation exited with code {error.code}') from None
+                written = demucs_local.separate_track(
+                    media_path, work_dir, device=device, progress_cb=on_progress,
+                )
             finally:
-                sys.stderr = old_stderr  # type: ignore[assignment]
-                try:
-                    tap.flush()
-                except Exception:
-                    pass
                 if previous_path is not None:
                     os.environ['PATH'] = previous_path
+        if not written.get('vocals'):
+            raise RuntimeError('Audio separation produced no vocal stem')
+        return written
 
     try:
-        await run_in_threadpool(run_separation)
+        written = await run_in_threadpool(run_separation)
     except Exception as error:
         update_project(project_id, status='Ready')
         raise HTTPException(status_code=500, detail=f'Audio separation failed: {error}') from error
 
-    produced = list(work_dir.glob('**/vocals.wav'))
-    if not produced:
+    if not written:
         update_project(project_id, status='Ready')
         raise HTTPException(status_code=500, detail='Audio separation produced no stems')
-    stems_out = produced[0].parent
+    stems_out = Path(written['vocals']).parent
     voices_path = stems_dir / 'original-voices.wav'
     music_path = stems_dir / 'original-music.wav'
     sfx_path = stems_dir / 'original-sfx.wav'
 
     def _finalize_stems() -> None:
         shutil.copy2(stems_out / 'vocals.wav', voices_path)
-        # htdemucs_6s stems: vocals + drums/bass/piano/guitar (music) + other (SFX/ambience).
-        music_sources = [stems_out / name for name in ('drums.wav', 'bass.wav', 'piano.wav', 'guitar.wav')]
+        # HTDemucs 4-stem: vocals + drums/bass (music) + other (other instruments / SFX / ambience).
+        # drums + bass + other is the exact non-vocal complement of the mixture.
+        music_sources = [stems_out / name for name in ('drums.wav', 'bass.wav')]
         music_sources = [path for path in music_sources if path.is_file()]
         if len(music_sources) >= 2:
             mix_command = [ffmpeg, '-y']
@@ -4094,7 +4172,10 @@ async def _separate_audio(project_id: str, project: dict[str, Any]) -> dict[str,
             shutil.copy2(music_sources[0], music_path)
         else:
             raise RuntimeError('Audio separation produced no music stems')
-        shutil.copy2(stems_out / 'other.wav', sfx_path)
+        other_stem = stems_out / 'other.wav'
+        if not other_stem.is_file():
+            raise RuntimeError('Audio separation produced no sound-effects stem')
+        shutil.copy2(other_stem, sfx_path)
         (stems_dir / 'original-bed.wav').unlink(missing_ok=True)
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -4107,8 +4188,9 @@ async def _separate_audio(project_id: str, project: dict[str, Any]) -> dict[str,
     project['stems'] = {'voices': str(voices_path), 'music': str(music_path), 'sfx': str(sfx_path)}
     project['separated'] = True
     persist_project(project_id)
-    final_message = ('Voice, music, and sound effects separated. Exports now replace the original '
-                     'dialogue with the dub while SFX/music stay on and duck under it.')
+    final_message = ('Voice, music, and sound effects separated with the 4-stem studio separator. '
+                     'Exports replace the original dialogue with the dub while SFX/music stay on '
+                     'and mute/duck across every original dialogue span.')
     await emit_progress(project_id, 'Separating audio', 100, final_message, engine='demucs')
     update_project(project_id, status='Ready')
     return {'project_id': project_id, 'status': 'ok', 'stems': project['stems'], 'message': final_message}
@@ -6587,47 +6669,39 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                     command.extend(['-i', str(group_path)])
                     group_labels.append(f'[{group_offset + group_index}:a]')
                 _append_dub_voice_bus(filter_parts, group_labels, payload.dub_voice_volume, 'voicesmix')
+                max_audio_end = max((float(seg.get('end') or 0) for seg in audio_segments), default=duration)
+                export_duration = max(duration, max_audio_end)
+                pad_seconds = max(0.0, max_audio_end - duration)
                 # 0% original audio = dub voice only: drop the original track
                 # from the mix entirely instead of "ducking it to zero".
                 use_ducking = (
                     use_original and payload.auto_duck
                     and payload.original_audio_volume < 0.999
                 )
+                duck_envelope: Path | None = None
                 if use_ducking:
-                    # Movie feel: original audio at full volume in gaps, dipped to
-                    # the chosen level while dubbed speech plays (smooth attack).
-                    # The voice bus is padded to the full duration first (so the
-                    # sidechain never ends before the video does), then split:
-                    # one copy drives the sidechain, the other is mixed back in
-                    # after the duck.
-                    filter_parts.append(f'[voicesmix]apad=whole_dur={duration:.3f}[voicespad]')
-                    if bed_active and payload.original_audio_volume <= 0.02:
-                        # One compressor pass bottoms out near 3%; chain a second
-                        # pass so a 0% duck goes to inaudible silence.
-                        filter_parts.append('[voicespad]asplit=3[vsidechain1][vsidechain2][vmix]')
-                        ratio = _duck_ratio(0.02)
-                        filter_parts.append(
-                            f'{original_input}[vsidechain1]sidechaincompress=threshold=0.03:ratio={ratio:.2f}:attack=8:release=350[ducked1]'
-                        )
-                        filter_parts.append(
-                            f'[ducked1][vsidechain2]sidechaincompress=threshold=0.03:ratio={ratio:.2f}:attack=8:release=350[ducked]'
-                        )
-                    else:
-                        filter_parts.append('[voicespad]asplit=2[vsidechain][vmix]')
-                        ratio = _duck_ratio(payload.original_audio_volume)
-                        filter_parts.append(
-                            f'{original_input}[vsidechain]sidechaincompress=threshold=0.03:ratio={ratio:.2f}:attack=8:release=350[ducked]'
-                        )
-                    mix_labels = ['[ducked]', '[vmix]']
+                    duck_envelope = await run_in_threadpool(
+                        _prepare_duck_envelope,
+                        export_dir / 'duck-envelope.wav',
+                        [*segments, *audio_segments],
+                        export_duration,
+                        payload.original_audio_volume,
+                    )
+                if use_ducking and duck_envelope is not None:
+                    # Movie feel: the bed plays at full level in gaps and is
+                    # multiplied by a gain envelope that holds it at the chosen
+                    # duck level across every original dialogue span [start, end].
+                    envelope_index = group_offset + len(group_paths)
+                    command.extend(['-i', str(duck_envelope)])
+                    filter_parts.append(f'{original_input}[{envelope_index}:a]amultiply[ducked]')
+                    mix_labels = ['[ducked]', '[voicesmix]']
                 else:
                     if use_original:
-                        filter_parts.append(f'{original_input}volume={payload.original_audio_volume:.3f}[source]')
+                        const_level = 1.0 if payload.auto_duck else payload.original_audio_volume
+                        filter_parts.append(f'{original_input}volume={const_level:.3f}[source]')
                         mix_labels = ['[source]', '[voicesmix]']
                     else:
                         mix_labels = ['[voicesmix]']
-                max_audio_end = max((float(seg.get('end') or 0) for seg in audio_segments), default=duration)
-                export_duration = max(duration, max_audio_end)
-                pad_seconds = max(0.0, max_audio_end - duration)
 
                 filter_parts.append(
                     f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0,"
@@ -6704,6 +6778,14 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                 for old in part_mix_dir.glob('*.wav'):
                     old.unlink()
                 total_parts = len(chunks)
+                part_timeline_end = max(
+                    duration,
+                    max((float(item.get('end') or 0) for item in audio_segments), default=0.0),
+                    max((float(item.get('end') or 0) for item in segments), default=0.0),
+                )
+                part_duck_timeline = [*segments, *audio_segments]
+                part_duck_envelope: Path | None = None
+                part_duck_envelope_built = False
                 for chunk_index, chunk in enumerate(chunks):
                     chunk_start = float(chunk.get('start') or 0)
                     chunk_duration = float(chunk.get('duration') or 0)
@@ -6846,31 +6928,32 @@ async def process_export(payload: ProcessingRequest) -> dict[str, Any]:
                                 )
                             part_original_input = '[pbedbus]'
                         _append_dub_voice_bus(part_filters, voice_labels, payload.dub_voice_volume, 'pvoicesmix')
-                        if part_use_ducking:
-                            # Same movie-style ducking as the combined export: only
-                            # the moments with dub voice dip the bed layers.
-                            part_filters.append(f'[pvoicesmix]apad=whole_dur={chunk_duration:.3f}[pvoicespad]')
-                            if part_bed_active and payload.original_audio_volume <= 0.02:
-                                # Deepest duck: chain a second compressor pass.
-                                part_filters.append('[pvoicespad]asplit=3[ps1][ps2][pvmix]')
-                                ratio = _duck_ratio(0.02)
-                                part_filters.append(
-                                    f'{part_original_input}[ps1]sidechaincompress=threshold=0.03:ratio={ratio:.2f}:attack=8:release=350[pducked1]'
-                                )
-                                part_filters.append(
-                                    f'[pducked1][ps2]sidechaincompress=threshold=0.03:ratio={ratio:.2f}:attack=8:release=350[pducked]'
-                                )
-                            else:
-                                part_filters.append('[pvoicespad]asplit=2[psidechain][pvmix]')
-                                ratio = _duck_ratio(payload.original_audio_volume)
-                                part_filters.append(
-                                    f'{part_original_input}[psidechain]sidechaincompress=threshold=0.03:ratio={ratio:.2f}:attack=8:release=350[pducked]'
-                                )
-                            mix_labels = ['[pducked]', '[pvmix]']
+                        if part_use_ducking and not part_duck_envelope_built:
+                            part_duck_envelope_built = True
+                            part_duck_envelope = await run_in_threadpool(
+                                _prepare_duck_envelope,
+                                export_dir / 'duck-envelope.wav',
+                                part_duck_timeline,
+                                part_timeline_end,
+                                payload.original_audio_volume,
+                            )
+                        if part_use_ducking and part_duck_envelope is not None:
+                            # Same dialogue-span ducking as the combined export:
+                            # this part's slice of the full-timeline gain envelope
+                            # mutes/ducks the bed across every original speech span.
+                            bed_inputs_added = len(part_bed_layers) if (part_bed_active and part_use_original) else 0
+                            envelope_index = len(tracks) + 1 + bed_inputs_added
+                            part_command.extend([
+                                '-ss', f'{chunk_start:.3f}', '-t', f'{chunk_duration:.3f}',
+                                '-i', str(part_duck_envelope),
+                            ])
+                            part_filters.append(f'{part_original_input}[{envelope_index}:a]amultiply[pducked]')
+                            mix_labels = ['[pducked]', '[pvoicesmix]']
                         else:
                             mix_labels = []
                             if part_use_original:
-                                part_filters.append(f'{part_original_input}volume={payload.original_audio_volume:.3f}[osrc]')
+                                const_level = 1.0 if payload.auto_duck else payload.original_audio_volume
+                                part_filters.append(f'{part_original_input}volume={const_level:.3f}[osrc]')
                                 mix_labels.append('[osrc]')
                             mix_labels.append('[pvoicesmix]')
                         part_filters.append(

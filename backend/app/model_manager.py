@@ -8,7 +8,8 @@ Storage layout (under %LOCALAPPDATA%\\DubVibe Studio\\models):
 
     faster-whisper/<model-id>/     one folder per Faster-Whisper model
     argos/                         Argos Translate language packages
-    huggingface/                   HuggingFace hub cache (Demucs separation model)
+    demucs/<model>/                Demucs separation checkpoints (safetensors + yaml)
+    huggingface/                   HuggingFace hub cache (download staging)
     qwen/<model-id>/               local translation engine (llama.cpp GGUF)
 
 App settings (selected model, device, compute) live in the project data
@@ -1011,13 +1012,16 @@ def ensure_sensevoice_ready(progress_cb=None) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Demucs 6-stem separation model (audio separation feature)
+# Demucs 4-stem HTDemucs studio separation model (audio separation feature)
 # ---------------------------------------------------------------------------
+
+DEMUCS_JOB_ID = 'demucs-htdemucs'
+
 
 def demucs_status() -> dict:
     from . import demucs_local
 
-    job = _DOWNLOADS.get('demucs-htdemucs-6s')
+    job = _DOWNLOADS.get(DEMUCS_JOB_ID)
     installed = demucs_local.is_installed()
     if job and job.get('status') == 'downloading':
         status = 'downloading'
@@ -1030,8 +1034,8 @@ def demucs_status() -> dict:
     demucs_dir = demucs_local.demucs_dir()
     progress, downloaded_mb, err_msg = _partial_state(demucs_dir, installed, demucs_local.DEMUCS_SIZE_MB, job)
     return {
-        'id': 'demucs-htdemucs-6s',
-        'name': 'Demucs 6-stem (audio separation)',
+        'id': DEMUCS_JOB_ID,
+        'name': 'Demucs 4-stem Studio (audio separation)',
         'repo': demucs_local.DEMUCS_REPO_ID,
         'installed': installed,
         'loaded': False,
@@ -1051,13 +1055,13 @@ def start_download_demucs() -> dict:
 
     demucs_dir = demucs_local.demucs_dir()
     with _STATE_LOCK:
-        job = _DOWNLOADS.get('demucs-htdemucs-6s')
+        job = _DOWNLOADS.get(DEMUCS_JOB_ID)
         if job and job.get('status') == 'downloading':
             return job
         if demucs_local.is_installed():
             return {'status': 'installed', 'progress': 100}
         job = _init_resumable_job(demucs_dir, demucs_local.DEMUCS_SIZE_MB)
-        _DOWNLOADS['demucs-htdemucs-6s'] = job
+        _DOWNLOADS[DEMUCS_JOB_ID] = job
 
     def worker() -> None:
         try:
@@ -1083,14 +1087,14 @@ def delete_demucs() -> None:
     from . import demucs_local
 
     with _STATE_LOCK:
-        job = _DOWNLOADS.get('demucs-htdemucs-6s')
+        job = _DOWNLOADS.get(DEMUCS_JOB_ID)
         if job and job.get('status') == 'downloading':
             raise ValueError('Cannot delete a model while it is downloading.')
-        _DOWNLOADS.pop('demucs-htdemucs-6s', None)
+        _DOWNLOADS.pop(DEMUCS_JOB_ID, None)
     shutil.rmtree(demucs_local.demucs_dir(), ignore_errors=True)
-    # Also remove a copy installed by an older version into the Hub cache.
-    shutil.rmtree(demucs_local.hf_cache_dir() / f'models--{demucs_local.DEMUCS_REPO_ID.replace("/", "--")}',
-                  ignore_errors=True)
+    # Also remove older 6-stem checkpoints and any Hub cache copies.
+    for path in demucs_local.legacy_cleanup_paths():
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def whisper_models_status() -> list[dict]:
