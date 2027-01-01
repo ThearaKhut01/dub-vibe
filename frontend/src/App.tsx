@@ -171,9 +171,6 @@ function App() {
     defaultExportFolder,
     exportFolder,
     separated,
-    vocalEvents,
-    refreshVocalEvents,
-    setVocalEventAction,
     processingLog,
     workflowSteps,
     activeTool,
@@ -316,13 +313,7 @@ function App() {
     const saved = Number(localStorage.getItem('dubvibe-dub-voice-volume') ?? '1.2');
     return Number.isFinite(saved) && saved >= 0.5 && saved <= 2.5 ? saved : 1.2;
   });
-  const [keepNonverbal, setKeepNonverbal] = useState(() => localStorage.getItem('dubvibe-keep-nonverbal') !== 'false');
-  const [nonverbalVolume, setNonverbalVolume] = useState(() => {
-    const saved = Number(localStorage.getItem('dubvibe-nonverbal-volume') ?? '1');
-    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 1;
-  });
-  const [playingStem, setPlayingStem] = useState<'bed' | 'voices' | 'music' | 'sfx' | 'nonverbal' | null>(null);
-  const [playingVocalEvent, setPlayingVocalEvent] = useState<string | null>(null);
+  const [playingStem, setPlayingStem] = useState<'bed' | 'voices' | 'music' | 'sfx' | null>(null);
   const [stemVersion, setStemVersion] = useState(0);
   const stemAudioRef = useRef<HTMLAudioElement | null>(null);
   const [exportFiles, setExportFiles] = useState<{ subtitlesUrl: string | null; videoUrl: string | null } | null>(null);
@@ -1510,8 +1501,8 @@ function App() {
               audioLimiter,
               keepMusic,
               keepSfx,
-              keepNonverbal,
-              nonverbalVolume,
+              keepNonverbal: true,
+              nonverbalVolume: 1,
               platformStyle: designPlatform,
             });
             exportedFiles = exported.files;
@@ -1622,7 +1613,6 @@ function App() {
       stemAudioRef.current = null;
     }
     setPlayingStem(null);
-    setPlayingVocalEvent(null);
   };
 
   useEffect(() => () => {
@@ -1637,7 +1627,7 @@ function App() {
     stopStemPreview();
   }, [project.id]);
 
-  const toggleStemPreview = (stem: 'bed' | 'voices' | 'music' | 'sfx' | 'nonverbal') => {
+  const toggleStemPreview = (stem: 'bed' | 'voices' | 'music' | 'sfx') => {
     if (!project.id) return;
     if (playingStem === stem) {
       stopStemPreview();
@@ -1671,50 +1661,6 @@ function App() {
     });
   };
 
-  const toggleVocalEventPreview = (eventId: string) => {
-    if (!project.id) return;
-    if (playingVocalEvent === eventId) {
-      stopStemPreview();
-      return;
-    }
-    stopStemPreview();
-    videoRef.current?.pause();
-    dubbedVideoRef.current?.pause();
-    const audio = new Audio(`${apiBaseUrl}/api/projects/${project.id}/vocal-events/${encodeURIComponent(eventId)}/audio?v=${stemVersion}`);
-    stemAudioRef.current = audio;
-    setPlayingVocalEvent(eventId);
-    audio.onended = () => {
-      if (stemAudioRef.current === audio) {
-        stemAudioRef.current = null;
-        setPlayingVocalEvent(null);
-      }
-    };
-    audio.onerror = () => {
-      if (stemAudioRef.current === audio) {
-        stemAudioRef.current = null;
-        setPlayingVocalEvent(null);
-      }
-      setNotice('Could not play that vocal event clip.');
-    };
-    void audio.play().catch(() => {
-      if (stemAudioRef.current === audio) {
-        stemAudioRef.current = null;
-        setPlayingVocalEvent(null);
-      }
-      setNotice('Could not start vocal event preview playback.');
-    });
-  };
-
-  const handleVocalEventAction = async (eventId: string, action: 'keep' | 'remove') => {
-    try {
-      await setVocalEventAction(eventId, action);
-      setStemVersion((value) => value + 1);
-      setExportFiles(null);
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Could not update that vocal event.');
-    }
-  };
-
   const handleExport = async () => {
     if (busy) return;
     if (!hasMedia) {
@@ -1739,8 +1685,8 @@ function App() {
         audioLimiter,
         keepMusic,
         keepSfx,
-        keepNonverbal,
-        nonverbalVolume,
+        keepNonverbal: true,
+        nonverbalVolume: 1,
         platformStyle: designPlatform,
       });
       setExportFiles({
@@ -4056,7 +4002,6 @@ function App() {
                           ['voices', 'Original voice'],
                           ['music', 'Music only'],
                           ['sfx', 'SFX only'],
-                          ['nonverbal', 'Vocalizations'],
                         ] as const).map(([stem, label]) => {
                           const active = playingStem === stem;
                           return (
@@ -4076,98 +4021,6 @@ function App() {
                           );
                         })}
                       </div>
-                    </div>
-                    <div className="rounded-lg border border-white/10 bg-slate-950/60 p-2">
-                      <label className="flex items-center gap-2 text-xs text-slate-300">
-                        <input
-                          type="checkbox"
-                          checked={keepNonverbal}
-                          onChange={(event) => {
-                            setKeepNonverbal(event.target.checked);
-                            localStorage.setItem('dubvibe-keep-nonverbal', String(event.target.checked));
-                            setExportFiles(null);
-                          }}
-                          className="h-4 w-4 accent-sky-500"
-                        />
-                        Preserve emotional vocalizations (screams, laughs, cries, gasps)
-                      </label>
-                      <label className="mt-2 block text-[10px] text-slate-400">
-                        Vocalization layer level: {Math.round(nonverbalVolume * 100)}%
-                        <input
-                          type="range"
-                          min="0"
-                          max="1"
-                          step="0.05"
-                          value={nonverbalVolume}
-                          disabled={!keepNonverbal}
-                          onChange={(event) => {
-                            const volume = Number(event.target.value);
-                            setNonverbalVolume(volume);
-                            localStorage.setItem('dubvibe-nonverbal-volume', String(volume));
-                            setExportFiles(null);
-                          }}
-                          className="mt-1 block w-full accent-sky-500 disabled:opacity-40"
-                        />
-                      </label>
-                      <div className="mt-2 flex items-center justify-between">
-                        <p className="text-[10px] uppercase tracking-[0.14em] text-slate-500">
-                          Detected vocal events ({vocalEvents.length})
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => { void refreshVocalEvents(); }}
-                          disabled={busy}
-                          className="rounded border border-white/10 px-1.5 py-0.5 text-[10px] text-slate-400 hover:text-slate-200 disabled:opacity-40"
-                        >
-                          Refresh
-                        </button>
-                      </div>
-                      {vocalEvents.length === 0 ? (
-                        <p className="mt-1 text-[10px] text-slate-500">
-                          No non-speech vocalizations detected. Run Transcribe to refine detection with word timing.
-                        </p>
-                      ) : (
-                        <div className="mt-1.5 max-h-44 space-y-1 overflow-y-auto pr-0.5">
-                          {vocalEvents.map((event) => {
-                            const active = playingVocalEvent === event.id;
-                            const kept = event.action === 'keep';
-                            return (
-                              <div
-                                key={event.id}
-                                className={`rounded border px-1.5 py-1 text-[10px] ${kept ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/60'}`}
-                              >
-                                <div className="flex items-center justify-between gap-1.5">
-                                  <span className="truncate font-mono text-slate-300">
-                                    {event.start.toFixed(2)}–{event.end.toFixed(2)}s · {event.type}
-                                    {event.text ? ` · “${event.text}”` : ''}
-                                  </span>
-                                  <div className="flex shrink-0 items-center gap-1">
-                                    <button
-                                      type="button"
-                                      onClick={() => toggleVocalEventPreview(event.id)}
-                                      disabled={busy}
-                                      title="Audition this vocal event"
-                                      className="rounded border border-white/10 px-1 py-0.5 text-slate-300 hover:border-sky-500/40 disabled:opacity-40"
-                                    >
-                                      {active ? <Pause size={10} /> : <Play size={10} />}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => { void handleVocalEventAction(event.id, kept ? 'remove' : 'keep'); }}
-                                      disabled={busy}
-                                      className={`rounded border px-1.5 py-0.5 font-medium transition disabled:opacity-40 ${kept
-                                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                                        : 'border-rose-500/40 bg-rose-500/10 text-rose-200'}`}
-                                    >
-                                      {kept ? 'Keep' : 'Remove'}
-                                    </button>
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
                     </div>
                   </div>
                 )}
