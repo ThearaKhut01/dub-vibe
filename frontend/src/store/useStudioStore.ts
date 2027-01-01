@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { designPayload, useDesignStore } from './useDesignStore';
 import type {
+  BgmSplitterInfo,
   ChromeProfileValidation,
   ChromeProfilesSnapshot,
   CudaPackInfo,
@@ -15,6 +16,7 @@ import type {
   TimelineSegment,
   TranslationCacheStats,
   VocalEvent,
+  VoiceprintInfo,
   WhisperModelInfo,
   WorkflowProgressMessage,
   WorkflowStep,
@@ -67,6 +69,8 @@ interface StudioState {
   activeTranslateEngine: string | null;
   activeSeparateEngine: string | null;
   demucsModel: WhisperModelInfo | null;
+  splitterModel: BgmSplitterInfo | null;
+  voiceprintModel: VoiceprintInfo | null;
   voxcpmModel: WhisperModelInfo | null;
   voxcpmOnnxModel: WhisperModelInfo | null;
   genderModel: WhisperModelInfo | null;
@@ -136,6 +140,10 @@ interface StudioState {
   downloadGenderXlsr53: () => Promise<void>;
   deleteGenderXlsr53: () => Promise<void>;
   selectGenderModel: (model: 'ecapa' | 'wav2vec2-xlsr-53') => Promise<void>;
+  selectSplitterEngine: (engine: 'auto' | 'studio' | 'light' | 'demucs') => Promise<void>;
+  importSplitterModels: () => Promise<void>;
+  selectVoiceprintEngine: (engine: 'auto' | 'campplus' | 'resemblyzer') => Promise<void>;
+  importVoiceprintModel: () => Promise<void>;
   downloadVocalEvents: () => Promise<void>;
   deleteVocalEvents: () => Promise<void>;
   downloadCudaPack: () => Promise<void>;
@@ -194,6 +202,8 @@ interface StudioState {
     exportFolder: string | null;
     deliverToFolder: boolean;
     autoDuck: boolean;
+    duckMode?: 'envelope' | 'sidechain';
+    audioLimiter?: boolean;
     keepMusic: boolean;
     keepSfx: boolean;
     keepNonverbal: boolean;
@@ -543,6 +553,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   activeTranslateEngine: null,
   activeSeparateEngine: null,
   demucsModel: null,
+  splitterModel: null,
+  voiceprintModel: null,
   voxcpmModel: null,
   voxcpmOnnxModel: null,
   genderModel: null,
@@ -659,13 +671,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   refreshModels: async () => {
     try {
-      const [models, sensevoice, hardware, storage, qwen, demucs, nllb, voxcpm, voxcpmOnnx, gender, genderXlsr53, vocalEvents, cudaPack] = await Promise.all([
+      const [models, sensevoice, hardware, storage, qwen, demucs, splitter, voiceprint, nllb, voxcpm, voxcpmOnnx, gender, genderXlsr53, vocalEvents, cudaPack] = await Promise.all([
         readJson<WhisperModelInfo[]>('/api/models/faster-whisper'),
         readJson<WhisperModelInfo>('/api/models/sensevoice').catch(() => null),
         readJson<HardwareInfo>('/api/system/hardware'),
         readJson<ModelStorageInfo>('/api/models/storage').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/qwen').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/demucs').catch(() => null),
+        readJson<BgmSplitterInfo>('/api/models/splitter').catch(() => null),
+        readJson<VoiceprintInfo>('/api/models/voiceprint').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/nllb').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/voxcpm').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/voxcpm-onnx').catch(() => null),
@@ -674,7 +688,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         readJson<WhisperModelInfo>('/api/models/vocal-events').catch(() => null),
         readJson<CudaPackInfo>('/api/models/cuda-pack').catch(() => null),
       ]);
-      set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, genderXlsr53Model: genderXlsr53, vocalEventsModel: vocalEvents, nllbModel: nllb, cudaPack });
+      set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, splitterModel: splitter, voiceprintModel: voiceprint, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, genderXlsr53Model: genderXlsr53, vocalEventsModel: vocalEvents, nllbModel: nllb, cudaPack });
     } catch {
       // Backend offline; keep the last known state.
     }
@@ -921,6 +935,46 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
       throw new Error(problem.detail ?? `Unable to switch gender classifier (HTTP ${response.status})`);
+    }
+    await get().refreshModels();
+  },
+  selectSplitterEngine: async (engine) => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ splitter_engine: engine }),
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to switch BGM splitter (HTTP ${response.status})`);
+    }
+    await get().refreshModels();
+  },
+  importSplitterModels: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/splitter/import`, { method: 'POST' }, SLOW_REQUEST_TIMEOUT_MS);
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to copy ONNX splitter models (HTTP ${response.status})`);
+    }
+    await get().refreshModels();
+  },
+  selectVoiceprintEngine: async (engine) => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ voiceprint_engine: engine }),
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to switch speaker voiceprint engine (HTTP ${response.status})`);
+    }
+    await get().refreshModels();
+  },
+  importVoiceprintModel: async () => {
+    const response = await fetchWithTimeout(`${apiBase}/api/models/voiceprint/import`, { method: 'POST' }, SLOW_REQUEST_TIMEOUT_MS);
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to copy CAM++ voiceprint model (HTTP ${response.status})`);
     }
     await get().refreshModels();
   },
@@ -2171,6 +2225,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           output_name: options.outputName ?? null,
           deliver_to_folder: options.deliverToFolder,
           auto_duck: options.autoDuck,
+          duck_mode: options.duckMode ?? 'envelope',
+          audio_limiter: options.audioLimiter ?? false,
           keep_music: options.keepMusic,
           keep_sfx: options.keepSfx,
           keep_nonverbal: options.keepNonverbal,

@@ -49,6 +49,8 @@ _DEFAULT_SETTINGS = {
     'selected_whisper_model': os.environ.get('DUBVIBE_WHISPER_MODEL', 'base'),
     'stt_engine': os.environ.get('DUBVIBE_STT_ENGINE', 'faster-whisper'),  # faster-whisper | sensevoice
     'gender_model': os.environ.get('DUBVIBE_GENDER_MODEL', 'ecapa'),  # ecapa | wav2vec2-xlsr-53
+    'splitter_engine': os.environ.get('DUBVIBE_SPLITTER_ENGINE', 'auto'),  # auto | studio | light | demucs
+    'voiceprint_engine': os.environ.get('DUBVIBE_VOICEPRINT_ENGINE', 'auto'),  # auto | campplus | resemblyzer
     'device': 'auto',     # auto | cpu | cuda
     'compute': 'auto',    # auto | int8 | float16 | float32
     # Text model used for translation (and the batch prompt). Editable in
@@ -83,6 +85,10 @@ def load_settings() -> dict:
                 settings['stt_engine'] = 'faster-whisper'
             if settings.get('gender_model') not in ('ecapa', 'wav2vec2-xlsr-53'):
                 settings['gender_model'] = 'ecapa'
+            if settings.get('splitter_engine') not in ('auto', 'studio', 'light', 'demucs'):
+                settings['splitter_engine'] = 'auto'
+            if settings.get('voiceprint_engine') not in ('auto', 'campplus', 'resemblyzer'):
+                settings['voiceprint_engine'] = 'auto'
             _SETTINGS_CACHE = settings
         return dict(_SETTINGS_CACHE)
 
@@ -92,7 +98,7 @@ def save_settings(update: dict) -> dict:
     with _STATE_LOCK:
         settings = load_settings()
         previous_gender = settings.get('gender_model', 'ecapa')
-        for key in ('selected_whisper_model', 'stt_engine', 'gender_model', 'device', 'compute', 'gemini_translation_model'):
+        for key in ('selected_whisper_model', 'stt_engine', 'gender_model', 'splitter_engine', 'voiceprint_engine', 'device', 'compute', 'gemini_translation_model'):
             if key in update and update[key]:
                 settings[key] = update[key]
         if 'custom_api' in update:
@@ -110,6 +116,10 @@ def save_settings(update: dict) -> dict:
             settings['stt_engine'] = 'faster-whisper'
         if settings.get('gender_model') not in ('ecapa', 'wav2vec2-xlsr-53'):
             settings['gender_model'] = 'ecapa'
+        if settings.get('splitter_engine') not in ('auto', 'studio', 'light', 'demucs'):
+            settings['splitter_engine'] = 'auto'
+        if settings.get('voiceprint_engine') not in ('auto', 'campplus', 'resemblyzer'):
+            settings['voiceprint_engine'] = 'auto'
         if settings['gender_model'] != previous_gender:
             try:
                 from . import gender_classifier
@@ -137,6 +147,26 @@ def selected_stt_engine() -> str:
 
 def selected_gender_model() -> str:
     return load_settings().get('gender_model', 'ecapa')
+
+
+def selected_splitter_engine() -> str:
+    return load_settings().get('splitter_engine', 'auto')
+
+
+def selected_voiceprint_engine() -> str:
+    return load_settings().get('voiceprint_engine', 'auto')
+
+
+def splitter_status() -> dict:
+    from . import bgm_splitter
+
+    return bgm_splitter.status_report(selected_splitter_engine())
+
+
+def voiceprint_status() -> dict:
+    from . import voiceprint_onnx
+
+    return voiceprint_onnx.status_report(selected_voiceprint_engine())
 
 
 # ---------------------------------------------------------------------------

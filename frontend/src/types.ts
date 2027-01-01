@@ -298,6 +298,37 @@ export interface HardwareInfo {
   resolved_compute: string;
 }
 
+export interface BgmSplitterInfo {
+  id: string;
+  name: string;
+  selected_engine: 'auto' | 'studio' | 'light' | 'demucs';
+  studio_available: boolean;
+  light_available: boolean;
+  installed: boolean;
+  gpu_providers: string[];
+  active_label: string;
+  size_mb: number | null;
+  sources: string[];
+  can_import_to_store: boolean;
+  models: Record<string, {
+    filename: string;
+    available: boolean;
+    source: string | null;
+    size_mb: number;
+  }>;
+}
+
+export interface VoiceprintInfo {
+  id: string;
+  name: string;
+  selected_engine: 'auto' | 'campplus' | 'resemblyzer';
+  active_engine: 'campplus' | 'resemblyzer';
+  installed: boolean;
+  size_mb: number | null;
+  source: string | null;
+  can_import_to_store: boolean;
+}
+
 export interface CudaPackInfo {
   id: string;
   name: string;

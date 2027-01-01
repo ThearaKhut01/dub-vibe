@@ -219,6 +219,12 @@ function App() {
     demucsModel,
     downloadDemucs,
     deleteDemucs,
+    splitterModel,
+    selectSplitterEngine,
+    importSplitterModels,
+    voiceprintModel,
+    selectVoiceprintEngine,
+    importVoiceprintModel,
     voxcpmModel,
     downloadVoxcpm,
     deleteVoxcpm,
@@ -316,6 +322,10 @@ function App() {
   const [exportFolderInput, setExportFolderInput] = useState(() => localStorage.getItem('dubvibe-export-folder') ?? '');
   const [pickedFolder, setPickedFolder] = useState<FileSystemDirectoryHandle | null>(null);
   const [autoDuck, setAutoDuck] = useState(() => localStorage.getItem('dubvibe-auto-duck') !== 'false');
+  const [duckMode, setDuckMode] = useState<'envelope' | 'sidechain'>(() =>
+    localStorage.getItem('dubvibe-duck-mode') === 'sidechain' ? 'sidechain' : 'envelope',
+  );
+  const [audioLimiter, setAudioLimiter] = useState(() => localStorage.getItem('dubvibe-audio-limiter') === 'true');
   const [keepMusic, setKeepMusic] = useState(() => localStorage.getItem('dubvibe-keep-music') !== 'false');
   const [keepSfx, setKeepSfx] = useState(() => localStorage.getItem('dubvibe-keep-sfx') !== 'false');
   const [showModels, setShowModels] = useState(false);
@@ -1463,6 +1473,8 @@ function App() {
               exportFolder: batchPickedFolder ? null : (batchOutputFolder.trim() || null),
               deliverToFolder: !batchPickedFolder,
               autoDuck,
+              duckMode,
+              audioLimiter,
               keepMusic,
               keepSfx,
               keepNonverbal,
@@ -1690,6 +1702,8 @@ function App() {
         exportFolder: pickedFolder ? null : (exportFolderInput.trim() || defaultExportFolder || null),
         deliverToFolder: !pickedFolder,
         autoDuck,
+        duckMode,
+        audioLimiter,
         keepMusic,
         keepSfx,
         keepNonverbal,
@@ -4222,6 +4236,39 @@ function App() {
                     Auto-duck during dub voice (movie feel)
                   </label>
                 )}
+                {preserveOriginalAudio && autoDuck && (
+                  <div className="mt-2 grid grid-cols-1 gap-2 rounded-lg border border-white/10 bg-slate-950/60 p-2">
+                    <label className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                      <span>Ducking engine</span>
+                      <select
+                        value={duckMode}
+                        onChange={(event) => {
+                          const next = event.target.value === 'sidechain' ? 'sidechain' : 'envelope';
+                          setDuckMode(next);
+                          localStorage.setItem('dubvibe-duck-mode', next);
+                          setExportFiles(null);
+                        }}
+                        className="rounded border border-white/10 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
+                      >
+                        <option value="envelope">Dialogue Span Envelope (Default)</option>
+                        <option value="sidechain">Cinema Sidechain (Real-Time Voice)</option>
+                      </select>
+                    </label>
+                    <label className="flex items-center gap-2 text-[11px] text-slate-300" title="Apply FFmpeg lookahead peak limiter (alimiter=0.92) before loudness normalization to stop clipping transients">
+                      <input
+                        type="checkbox"
+                        checked={audioLimiter}
+                        onChange={(event) => {
+                          setAudioLimiter(event.target.checked);
+                          localStorage.setItem('dubvibe-audio-limiter', String(event.target.checked));
+                          setExportFiles(null);
+                        }}
+                        className="h-3.5 w-3.5 accent-sky-500"
+                      />
+                      Peak safety limiter (anti-clipping)
+                    </label>
+                  </div>
+                )}
                 {preserveOriginalAudio && <label className="mt-3 block text-xs text-slate-400">
                   {separated
                     ? `${autoDuck ? 'SFX/music duck level during dialogue' : 'SFX/music bed level'}: ${Math.round(effectiveOriginalVolume * 100)}%${effectiveOriginalVolume === 0 ? (autoDuck ? ' — bed silently mutes for the whole dialogue span, recovers between lines' : ' — dub voice only, bed muted') : ''}`
@@ -5557,6 +5604,106 @@ function App() {
                       {demucsModel.status === 'error' && demucsModel.error && (
                         <p className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">{demucsModel.error}</p>
                       )}
+                    </div>
+                  )}
+
+                  {splitterModel && (
+                    <div className={`rounded-xl border p-4 ${splitterModel.installed ? 'border-emerald-500/35 bg-emerald-500/[0.06]' : 'border-white/10 bg-slate-900/80'}`}>
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-medium text-slate-100">{splitterModel.name}</p>
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${splitterModel.installed ? 'bg-emerald-500/20 text-emerald-200' : 'bg-slate-700/60 text-slate-300'}`}>
+                              {splitterModel.active_label}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                            Studio removes original voices cleanly (HTDemucs ONNX on GPU or fast SCNet 4-stem on CPU) with exact phase-complement BGM/SFX. Light (Spleeter) is for slow PCs. Auto picks the fastest reliable engine.
+                          </p>
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            {splitterModel.installed
+                              ? `${splitterModel.size_mb?.toFixed(0) ?? '—'} MB ONNX weights ready${splitterModel.gpu_providers.length ? ` · GPU: ${splitterModel.gpu_providers.join(', ')}` : ' · CPU SCNet (~4× faster than PyTorch Demucs)'}`
+                              : 'ONNX splitter weights not found yet — falls back automatically to Demucs AI.'}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 flex-col items-end gap-2">
+                          <select
+                            aria-label="Active BGM splitter engine"
+                            value={splitterModel.selected_engine}
+                            disabled={modelBusy !== null}
+                            onChange={(e) => {
+                              const next = e.target.value as 'auto' | 'studio' | 'light' | 'demucs';
+                              void runModelAction('sel-splitter', () => selectSplitterEngine(next));
+                            }}
+                            className="rounded-lg border border-emerald-500/35 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-100 focus:border-emerald-400 focus:outline-none disabled:opacity-50"
+                          >
+                            <option value="auto">Auto (best for this PC)</option>
+                            <option value="studio" disabled={!splitterModel.studio_available}>
+                              Studio (best quality){splitterModel.studio_available ? '' : ' — Missing ONNX'}
+                            </option>
+                            <option value="light" disabled={!splitterModel.light_available}>
+                              Light (fast CPU){splitterModel.light_available ? '' : ' — Missing ONNX'}
+                            </option>
+                            <option value="demucs">Demucs AI (PyTorch 4-stem)</option>
+                          </select>
+                          {splitterModel.can_import_to_store && (
+                            <button
+                              type="button"
+                              disabled={modelBusy !== null}
+                              onClick={() => void runModelAction('imp-splitter', importSplitterModels)}
+                              className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+                            >
+                              Copy into DubVibe store
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {voiceprintModel && (
+                    <div className={`rounded-xl border p-4 ${voiceprintModel.installed ? 'border-sky-500/30 bg-sky-500/[0.05]' : 'border-white/10 bg-slate-900/80'}`}>
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-medium text-slate-100">{voiceprintModel.name}</p>
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${voiceprintModel.active_engine === 'campplus' ? 'bg-sky-500/20 text-sky-200' : 'bg-slate-700/60 text-slate-300'}`}>
+                              {voiceprintModel.active_engine === 'campplus' ? 'CAM++ Active' : 'Resemblyzer Active'}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                            192-dim ONNX speaker voiceprints (~25 ms/line on CPU) for sharper multi-speaker clustering and VoxCPM2 reference selection.
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 flex-col items-end gap-2">
+                          <select
+                            aria-label="Active speaker voiceprint engine"
+                            value={voiceprintModel.selected_engine}
+                            disabled={modelBusy !== null}
+                            onChange={(e) => {
+                              const next = e.target.value as 'auto' | 'campplus' | 'resemblyzer';
+                              void runModelAction('sel-voiceprint', () => selectVoiceprintEngine(next));
+                            }}
+                            className="rounded-lg border border-sky-500/30 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-100 focus:border-sky-400 focus:outline-none disabled:opacity-50"
+                          >
+                            <option value="auto">Auto (CAM++ preferred)</option>
+                            <option value="campplus" disabled={!voiceprintModel.installed}>
+                              CAM++ ONNX{voiceprintModel.installed ? ` (${voiceprintModel.size_mb?.toFixed(0) ?? 28} MB)` : ' — Missing'}
+                            </option>
+                            <option value="resemblyzer">Resemblyzer (Legacy)</option>
+                          </select>
+                          {voiceprintModel.can_import_to_store && (
+                            <button
+                              type="button"
+                              disabled={modelBusy !== null}
+                              onClick={() => void runModelAction('imp-voiceprint', importVoiceprintModel)}
+                              className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+                            >
+                              Copy into DubVibe store
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
                   )}
 

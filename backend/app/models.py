@@ -67,6 +67,15 @@ class ProcessingRequest(BaseModel):
     # Movie-style ducking: original audio stays at full volume in gaps and dips
     # to original_audio_volume only while dubbed speech is playing.
     auto_duck: bool = True
+    # Ducking engine: 'envelope' (timestamp gain envelope across dialogue spans,
+    # default) or 'sidechain' (real-time waveform sidechain compression driven by
+    # the dubbed voice bus).
+    duck_mode: Literal['envelope', 'sidechain'] = 'envelope'
+    # Optional lookahead safety limiter (alimiter=limit=0.92) before loudnorm to
+    # prevent clipping transients on dense action/dialogue mixes.
+    audio_limiter: bool = False
+    # Optional per-run audio separation splitter override (None = use saved model setting).
+    splitter_engine: Literal['auto', 'studio', 'light', 'demucs'] | None = None
     # Separated audio layers kept in the mix (the original dialogue layer is
     # always replaced by the dub when separation is available).
     keep_music: bool = True
