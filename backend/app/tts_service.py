@@ -674,21 +674,20 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
         ]
 
     candidates = candidate_providers(provider_pref, lang_code, profile)
-    primary = candidates[0] if candidates else ''
-    primary_blocked = time.monotonic() < _unavailable_until.get((primary, lang_code), 0.0)
-    # A run that agreed to change engine does not ask Edge/WARP for the next run
-    # of lines only to wait out the same retries again; one line at a time is the same rule.
-    primary_recently_rate_limited = (
-        allow_fallback and time.monotonic() < _rate_limited_until.get(primary, 0.0)
+    edge_blocked = time.monotonic() < _unavailable_until.get(('edge', lang_code), 0.0)
+    # A run that agreed to change engine does not ask Edge for the next run of lines
+    # only to wait out the same retries again; one line at a time is the same rule.
+    edge_recently_rate_limited = (
+        allow_fallback and time.monotonic() < _rate_limited_until.get('edge', 0.0)
     )
-    if primary in ('edge', 'edge_warp') and not primary_blocked and not primary_recently_rate_limited:
+    if candidates[:1] == ['edge'] and not edge_blocked and not edge_recently_rate_limited:
         from .providers import EdgeTTSProvider
 
         if voice_lock is not None:
             voice = voice_lock.voice_id
             neural = voice_lock.voice_id
         else:
-            voice = _default_voice(primary, profile.get('voice') or voice_pref)
+            voice = _default_voice('edge', profile.get('voice') or voice_pref)
             neural = EdgeTTSProvider._select_voice(voice, language_name)
         spoken_as = '\n'.join(lines)
         stem = edge_clip_name(neural, spoken_as)
@@ -698,7 +697,7 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
                 Path(out_path).parent.mkdir(parents=True, exist_ok=True)    # as a fresh request would
                 await run_in_threadpool(shutil.copy2, clip['path'], out_path)
             return [
-                {'provider': primary, 'voice': voice, 'model': None, 'path': out_path, 'cached': True,
+                {'provider': 'edge', 'voice': voice, 'model': None, 'path': out_path, 'cached': True,
                  'attempts': [], 'trimmed': True, 'trim_version': TRIM_VERSION, 'clip_seconds': clip['seconds']}
                 for clip, out_path in zip(saved, out_paths)
             ]
@@ -709,20 +708,15 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
         if voice_lock is not None:
             options['voice_lock'] = voice_lock
         try:
-            if primary == 'edge_warp':
-                from .edge_warp import EdgeWarpProvider
-
-                spoken = await EdgeWarpProvider().synthesize_lines(lines, neural, out_paths, language_name, **options)
-            else:
-                spoken = await EdgeTTSProvider().synthesize_lines(lines, neural, out_paths, language_name, **options)
+            spoken = await EdgeTTSProvider().synthesize_lines(lines, neural, out_paths, language_name, **options)
         except SpeechRateLimitedError:
             if not allow_fallback:
                 raise
-            # The primary engine has had all its retries: the lines go to the next engine without repeating them.
+            # Edge has had all its retries: the lines go to the next engine without repeating them.
             return await one_by_one(candidates[1:])
 
         def line_result(out_path: str, seconds: float | None, cached: bool) -> dict:
-            return {'provider': primary, 'voice': voice, 'model': None, 'path': out_path, 'cached': cached,
+            return {'provider': 'edge', 'voice': voice, 'model': None, 'path': out_path, 'cached': cached,
                     'attempts': [], 'trimmed': True, 'trim_version': TRIM_VERSION, 'clip_seconds': seconds}
 
         all_audible = (
@@ -736,19 +730,15 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
                 run_in_threadpool(_trim_and_measure, out_path) for out_path in out_paths
             )))
             results = [line_result(out_path, seconds, False) for out_path, seconds in zip(out_paths, lengths)]
-
-            def _remember_batch_and_lines() -> None:
-                _edge_remember_run(stem, [Path(out_path) for out_path in out_paths], lengths)
-                for line_text, out_path, seconds in zip(lines, out_paths, lengths):
-                    _edge_remember(line_text, neural, language_name, Path(out_path), seconds)
-
-            await run_in_threadpool(_remember_batch_and_lines)
+            await run_in_threadpool(
+                _edge_remember_run, stem, [Path(out_path) for out_path in out_paths], lengths,
+            )
             return results
         for out_path in out_paths:
             Path(out_path).unlink(missing_ok=True)
         # The lines could not be cut apart, or one of them came back silent.
         from .providers import logger as _prov_logger
-        _prov_logger.warning('[%s] Batch of %d lines fell back to 1-by-1 synthesis', primary, len(lines))
+        _prov_logger.warning('[edge_tts] Batch of %d lines fell back to 1-by-1 synthesis', len(lines))
 
     return await one_by_one(candidates)
 

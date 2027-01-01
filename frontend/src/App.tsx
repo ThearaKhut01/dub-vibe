@@ -5333,13 +5333,15 @@ function App() {
                 onSaveGatewayConfig={saveGatewayConfig}
                 onTestGateway={testGateway}
                 onUseGatewayForFlow={(gwId) => {
-                  setSttProvider(gwId);
-                  localStorage.setItem('dubvibe-stt-provider', gwId);
+                  // Keep Transcribe on Faster-Whisper for frame-accurate lip-sync timestamps;
+                  // route Translation through the chosen local AI gateway.
+                  setSttProvider('faster-whisper');
+                  localStorage.setItem('dubvibe-stt-provider', 'faster-whisper');
                   setTranslationProvider(gwId);
                   localStorage.setItem('dubvibe-translation-provider', gwId);
-                  void runModelAction(`sel-stt-${gwId}`, () => setSttEngine(gwId));
+                  void runModelAction(`sel-stt-whisper`, () => setSttEngine('faster-whisper'));
                   setNotice(
-                    `${gwId === '9router' ? '9Router AI Gateway (Port 20128)' : 'Gemini Web2API Bridge (Port 8007)'} selected for both Transcribe & Translate.`,
+                    `${gwId === '9router' ? '9Router AI Gateway (Port 20128)' : 'Gemini Web2API Bridge (Port 8007)'} selected for Translate (Transcribe kept on Faster-Whisper for tight lip-sync).`,
                   );
                 }}
                 onDownloadDemucs={downloadDemucs}

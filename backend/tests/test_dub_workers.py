@@ -284,8 +284,6 @@ def test_smart_wait_pauses_and_auto_resumes_until_all_lines_done(dub, monkeypatc
 def test_edge_warp_starts_parallel_and_gate_recovers_after_retries(dub, monkeypatch):
     from backend.app import edge_warp
 
-    monkeypatch.setattr(segment_tts, 'smart_edge_groups', _unbatched)
-
     class _Connector:
         def __init__(self):
             self.closed = False

@@ -16,6 +16,7 @@ Provides:
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -67,8 +69,183 @@ _NON_CHAT_WEB2API_MODELS = frozenset({
     'gemini-3.1-flash-image',
 })
 
+_NINE_ROUTER_PREFIX_TO_PROVIDER: dict[str, str] = {
+    'ag': 'antigravity',
+    'antigravity': 'antigravity',
+    'gc': 'gemini-cli',
+    'gemini-cli': 'gemini-cli',
+    'gemini': 'gemini',
+    'cc': 'claude',
+    'cx': 'codex',
+    'gh': 'github',
+    'if': 'iflow',
+    'kr': 'kiro',
+    'qw': 'qwen',
+    'cu': 'cursor',
+}
+
 _LOCK = threading.RLock()
 _MANAGED_PROCS: dict[str, subprocess.Popen[Any]] = {}
+
+
+def _9router_provider_for_model(model_id: str) -> str:
+    """Resolve the 9Router provider name for a model id like ``ag/gemini-4-hydrogen-low``."""
+    raw = str(model_id or '').strip()
+    if '/' not in raw:
+        return ''
+    prefix = raw.split('/', 1)[0].strip().lower()
+    return _NINE_ROUTER_PREFIX_TO_PROVIDER.get(prefix, prefix)
+
+
+def _9router_connection_summary(origin: str, api_key: str = '', timeout: float = 1.5) -> dict[str, Any]:
+    """Query 9Router's live provider connections and combos (never raises)."""
+    code, prov_body = _http_get_json(f'{origin}/api/providers', timeout=timeout, api_key=api_key)
+    if code != 200 or not isinstance(prov_body, dict) or not isinstance(prov_body.get('connections'), list):
+        return {
+            'known': False,
+            'accounts_total': 0,
+            'accounts_available': 0,
+            'active_providers': [],
+            'combos': [],
+        }
+    connections = prov_body.get('connections') or []
+    active_providers: set[str] = set()
+    available = 0
+    for item in connections:
+        if not isinstance(item, dict):
+            continue
+        is_active = item.get('isActive')
+        status = str(item.get('status') or item.get('testStatus') or '').strip().lower()
+        if is_active is False or status in ('disabled', 'revoked', 'expired', 'disconnected'):
+            continue
+        available += 1
+        prov = str(item.get('provider') or '').strip().lower()
+        if prov:
+            active_providers.add(prov)
+
+    combos: list[str] = []
+    c_code, c_body = _http_get_json(f'{origin}/api/combos', timeout=timeout, api_key=api_key)
+    if c_code == 200 and isinstance(c_body, dict):
+        for combo in c_body.get('combos') or []:
+            if isinstance(combo, dict):
+                name = str(combo.get('name') or combo.get('id') or '').strip()
+                if name:
+                    combos.append(name)
+
+    return {
+        'known': True,
+        'accounts_total': len(connections),
+        'accounts_available': available,
+        'active_providers': sorted(active_providers),
+        'combos': combos,
+    }
+
+
+def _web2api_available_for_fallback(timeout: float = 1.2) -> bool:
+    """True when Gemini Web2API (Port 8007) is running and ready to serve requests."""
+    cfg = get_config('gemini_web2api')
+    origin = _base_origin(cfg['endpoint'])
+    st_code, st_body = _http_get_json(f'{origin}/api/status', timeout=timeout)
+    if st_code == 200 and isinstance(st_body, dict):
+        if st_body.get('ready') is False:
+            return False
+        accounts = st_body.get('accounts') or {}
+        guest = st_body.get('guest') or {}
+        if int(accounts.get('available') or 0) > 0:
+            return True
+        if str(guest.get('state') or '').lower() == 'ready' and guest.get('enabled', True):
+            return True
+    return is_running('gemini_web2api', timeout=timeout)
+
+
+def _pick_active_9router_model(
+    cfg: dict[str, Any],
+    api_key: str,
+    active_providers: list[str],
+    combos: list[str],
+    *,
+    want_audio: bool,
+) -> str | None:
+    """Pick the best model on 9Router whose provider actually has active credentials."""
+    if combos:
+        return combos[0]
+    code, payload = _http_get_json(f"{cfg['endpoint']}/models", timeout=1.8, api_key=api_key)
+    if code != 200 or not isinstance(payload, dict):
+        return None
+    active_set = {p.lower() for p in active_providers}
+    audio_hits: list[str] = []
+    chat_hits: list[str] = []
+    for item in payload.get('data') or []:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get('id') or '').strip()
+        if not mid:
+            continue
+        owned = str(item.get('owned_by') or '').strip().lower()
+        prov = _9router_provider_for_model(mid)
+        if owned not in active_set and prov not in active_set:
+            continue
+        caps = item.get('capabilities') or {}
+        modalities = item.get('input_modalities') or []
+        if caps.get('audioInput') or ('audio' in modalities):
+            audio_hits.append(mid)
+        chat_hits.append(mid)
+    if want_audio:
+        return audio_hits[0] if audio_hits else (chat_hits[0] if chat_hits else None)
+    return chat_hits[0] if chat_hits else None
+
+
+def _resolve_9router_route(
+    requested_model: str,
+    *,
+    want_audio: bool,
+    allow_gateway_fallback: bool,
+) -> tuple[str, str]:
+    """Return ``(effective_gateway_id, effective_model)`` for a 9Router request.
+
+    If 9Router has active credentials for another provider, selects a working
+    model from an active provider instead of failing with HTTP 404. If 9Router
+    has 0 connected accounts and Gemini Web2API is ready, auto-routes to
+    ``gemini_web2api`` (unless ``allow_gateway_fallback=False``); otherwise
+    raises a clear message pointing to the 9Router Dashboard.
+    """
+    cfg = get_config('9router')
+    api_key = _gateway_api_key('9router')
+    origin = _base_origin(cfg['endpoint'])
+    conn = _9router_connection_summary(origin, api_key=api_key)
+    if not conn['known']:
+        return '9router', requested_model
+
+    if conn['accounts_available'] <= 0:
+        if allow_gateway_fallback and _web2api_available_for_fallback():
+            w_cfg = get_config('gemini_web2api')
+            fallback_model = w_cfg['asr_model'] if want_audio else w_cfg['translate_model']
+            logger.warning(
+                '[local_gateways] 9Router has 0 connected provider accounts — auto-routing to '
+                'Gemini Web2API Bridge (Port %s, model=%s). Sign in at %s to use 9Router directly.',
+                w_cfg['port'], fallback_model, cfg['dashboard_url'],
+            )
+            return 'gemini_web2api', fallback_model
+        raise RuntimeError(
+            f'9Router AI Gateway (Port {cfg["port"]}) has no connected provider accounts yet. '
+            f'Open {cfg["dashboard_url"]} -> Providers to sign in (e.g. Antigravity or Gemini), '
+            'or switch to Gemini Web2API Bridge (Port 8007) / Faster-Whisper.'
+        )
+
+    active_set = {p.lower() for p in conn['active_providers']}
+    combos = list(conn['combos'])
+    if requested_model in combos:
+        return '9router', requested_model
+    req_prov = _9router_provider_for_model(requested_model)
+    if req_prov and active_set and req_prov not in active_set:
+        picked = _pick_active_9router_model(cfg, api_key, conn['active_providers'], combos, want_audio=want_audio)
+        if picked:
+            logger.info(
+                '[local_gateways] 9Router model %s has no active %s credentials; using active model %s instead.',
+                requested_model, req_prov, picked,
+            )
+            return '9router', picked
+    return '9router', requested_model
 
 
 # ---------------------------------------------------------------------------
@@ -190,30 +367,38 @@ def find_node_exe() -> str | None:
         return found
     for candidate in (
         Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'nodejs' / 'node.exe',
-        Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs' / 'TurboDubber' / 'resources' / 'bin' / 'nodejs' / 'node.exe',
+        Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) / 'nodejs' / 'node.exe',
     ):
         if candidate.is_file():
             return str(candidate)
     return None
 
 
+def find_npm_exe() -> str | None:
+    for name in ('npm.cmd', 'npm') if os.name == 'nt' else ('npm',):
+        found = shutil.which(name)
+        if found:
+            return found
+    if os.name == 'nt':
+        candidate = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'nodejs' / 'npm.cmd'
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def find_9router_launcher() -> tuple[list[str] | None, str | None, str | None]:
-    """Return (command_prefix, cwd, source) to launch 9router, or (None, None, None)."""
+    """Return (command_prefix, cwd, source) for official upstream 9router, or (None, None, None)."""
     app_root = get_app_root()
-    local_app = os.environ.get('LOCALAPPDATA') or ''
     env_cli = (os.environ.get('DUBVIBE_9ROUTER_CLI') or '').strip()
     candidates: list[tuple[str, Path]] = []
     if env_cli:
         candidates.append(('env', Path(env_cli)))
     candidates.extend([
+        ('dubvibe', models_root() / 'gateways' / '9router' / 'node_modules' / '9router' / 'cli.js'),
         ('dubvibe', models_root() / 'gateways' / '9router' / 'cli.js'),
+        ('bundled', app_root / 'tools' / '9router' / 'node_modules' / '9router' / 'cli.js'),
         ('bundled', app_root / 'tools' / '9router' / 'cli.js'),
     ])
-    if local_app:
-        candidates.append((
-            'local_shared',
-            Path(local_app) / 'Programs' / 'TurboDubber' / 'resources' / 'bin' / '9router' / 'cli.js',
-        ))
 
     node = find_node_exe()
     for source, cli_path in candidates:
@@ -227,9 +412,8 @@ def find_9router_launcher() -> tuple[list[str] | None, str | None, str | None]:
 
 
 def find_web2api_binary() -> tuple[Path | None, str | None]:
-    """Return (exe_path, source) for gemini-web2api.exe, or (None, None)."""
+    """Return (exe_path, source) for official upstream gemini-web2api.exe, or (None, None)."""
     app_root = get_app_root()
-    local_app = os.environ.get('LOCALAPPDATA') or ''
     env_bin = (os.environ.get('DUBVIBE_GEMINI_WEB2API_BIN') or '').strip()
     candidates: list[tuple[str, Path]] = []
     if env_bin:
@@ -238,11 +422,6 @@ def find_web2api_binary() -> tuple[Path | None, str | None]:
         ('dubvibe', models_root() / 'gateways' / 'gemini-web2api' / 'gemini-web2api.exe'),
         ('bundled', app_root / 'tools' / 'gemini-web2api' / 'gemini-web2api.exe'),
     ])
-    if local_app:
-        candidates.append((
-            'local_shared',
-            Path(local_app) / 'Programs' / 'TurboDubber' / 'resources' / 'bin' / 'win-x64' / 'gemini-web2api.exe',
-        ))
     for source, path in candidates:
         if path.is_file() and path.stat().st_size > 1024:
             return path, source
@@ -250,6 +429,54 @@ def find_web2api_binary() -> tuple[Path | None, str | None]:
     if in_path:
         return Path(in_path), 'path'
     return None, None
+
+
+def install_gateway(gateway_id: str) -> dict[str, Any]:
+    """Install the official open-source 9router (npm) or Gemini-Web2API (GitHub release)."""
+    gid = _validate_gateway_id(gateway_id)
+    dest = _gateways_store_dir(gid)
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+
+    if gid == '9router':
+        npm = find_npm_exe()
+        if not npm:
+            raise RuntimeError('Node.js / npm is required to install official 9router from npm.')
+        proc = subprocess.run(
+            [npm, '--prefix', str(dest), 'install', '--no-audit', '--no-fund', '9router@latest'],
+            capture_output=True, text=True, timeout=240, creationflags=creationflags,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f'Failed to install official 9router from npm: {(proc.stderr or proc.stdout)[-400:]}')
+        cmd, _, source = find_9router_launcher()
+        if not cmd:
+            raise RuntimeError('9router installed from npm, but cli.js was not found.')
+        return {'status': 'ok', 'gateway_id': gid, 'source': source, 'path': cmd[-1]}
+
+    req = urllib.request.Request(
+        'https://api.github.com/repos/Mag1cFall/Gemini-Web2API/releases/latest',
+        headers={'User-Agent': 'DubVibe', 'Accept': 'application/vnd.github+json'},
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        rel = json.loads(resp.read().decode('utf-8', errors='replace'))
+    assets = rel.get('assets') or []
+    asset = next(
+        (a for a in assets if 'windows-amd64' in str(a.get('name') or '').lower() and str(a.get('name') or '').lower().endswith('.zip')),
+        None,
+    )
+    if not asset or not asset.get('browser_download_url'):
+        raise RuntimeError('Could not locate a Windows amd64 release asset on Mag1cFall/Gemini-Web2API.')
+    dl_req = urllib.request.Request(str(asset['browser_download_url']), headers={'User-Agent': 'DubVibe'})
+    with urllib.request.urlopen(dl_req, timeout=180) as resp:
+        archive_bytes = resp.read()
+    target_exe = dest / 'gemini-web2api.exe'
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
+        exe_entry = next((name for name in zf.namelist() if name.lower().endswith('.exe')), None)
+        if not exe_entry:
+            raise RuntimeError('Official Gemini-Web2API release archive did not contain an executable.')
+        tmp_exe = target_exe.with_suffix('.exe.part')
+        tmp_exe.write_bytes(zf.read(exe_entry))
+        os.replace(tmp_exe, target_exe)
+    return {'status': 'ok', 'gateway_id': gid, 'source': 'dubvibe', 'path': str(target_exe), 'version': rel.get('tag_name')}
 
 
 def _http_get_json(url: str, *, timeout: float = 1.8, api_key: str = '') -> tuple[int, Any]:
@@ -304,12 +531,35 @@ def get_status(gateway_id: str) -> dict[str, Any]:
         cmd, _, source = find_9router_launcher()
         installed = cmd is not None or running
         extra['source'] = source
-        # Prioritize audio-capable & Gemini/AGY models at the top of the UI dropdown
+        conn = _9router_connection_summary(origin, api_key=api_key) if running else {
+            'known': False, 'accounts_total': 0, 'accounts_available': 0, 'active_providers': [], 'combos': [],
+        }
+        if conn['known']:
+            extra['accounts_total'] = conn['accounts_total']
+            extra['accounts_available'] = conn['accounts_available']
+            extra['active_providers'] = conn['active_providers']
+            extra['ready'] = bool(conn['accounts_available'] > 0)
+            extra['needs_login'] = bool(conn['accounts_available'] == 0)
+        # Prioritize combos + active-provider models + audio-capable Gemini/AGY models at the top.
         if not audio_models and models:
             audio_models = [m for m in models if 'gemini' in m.lower()][:40]
+        active_set = {p.lower() for p in conn['active_providers']}
+        if active_set:
+            active_audio = [m for m in audio_models if _9router_provider_for_model(m) in active_set]
+            if active_audio:
+                audio_models = active_audio + [m for m in audio_models if m not in active_audio]
         extra['total_models'] = len(models)
-        # Keep UI payload snappy (top 80 useful models + currently selected models)
-        priority = [m for m in audio_models[:60]]
+        # Keep UI payload snappy (combos + active models + top 80 useful models + currently selected models)
+        priority: list[str] = list(conn['combos'])
+        if active_set:
+            for m in models:
+                if _9router_provider_for_model(m) in active_set and m not in priority:
+                    priority.append(m)
+                    if len(priority) >= 40:
+                        break
+        for m in audio_models[:60]:
+            if m not in priority:
+                priority.append(m)
         for cur in (cfg['asr_model'], cfg['translate_model']):
             if cur and cur not in priority:
                 priority.insert(0, cur)
@@ -365,9 +615,12 @@ def start_gateway(gateway_id: str) -> dict[str, Any]:
         if gid == '9router':
             cmd_prefix, cwd, _ = find_9router_launcher()
             if not cmd_prefix:
+                install_gateway('9router')
+                cmd_prefix, cwd, _ = find_9router_launcher()
+            if not cmd_prefix:
                 raise RuntimeError(
-                    '9Router CLI was not found. Install it globally with "npm install -g 9router" '
-                    'or place it in tools/9router.'
+                    'Official 9router CLI was not found and could not be installed. '
+                    'Install Node.js or run "npm install -g 9router".'
                 )
             cmd = [*cmd_prefix, '--port', str(port), '--no-browser', '--skip-update']
             proc = subprocess.Popen(
@@ -378,13 +631,16 @@ def start_gateway(gateway_id: str) -> dict[str, Any]:
                 creationflags=creationflags,
             )
             _MANAGED_PROCS[gid] = proc
-            wait_steps = 30
+            wait_steps = 40
         else:
             bin_path, _ = find_web2api_binary()
             if bin_path is None:
+                install_gateway('gemini_web2api')
+                bin_path, _ = find_web2api_binary()
+            if bin_path is None:
                 raise RuntimeError(
-                    'gemini-web2api.exe was not found. Place it in tools/gemini-web2api '
-                    'or %LOCALAPPDATA%\\DubVibe Studio\\models\\gateways\\gemini-web2api.'
+                    'Official gemini-web2api.exe was not found and could not be downloaded from '
+                    'github.com/Mag1cFall/Gemini-Web2API.'
                 )
             cwd = str(bin_path.parent)
             cmd = [str(bin_path), '--open-ui=false', '--hidden']
@@ -461,6 +717,7 @@ def chat(
     response_format: dict[str, Any] | None = None,
     usage_out: dict[str, int] | None = None,
     api_meta: dict[str, Any] | None = None,
+    allow_gateway_fallback: bool = True,
 ) -> str:
     """Send an OpenAI-compatible chat completion request to 9Router or Gemini Web2API."""
     from . import api_events
@@ -468,6 +725,11 @@ def chat(
     gid = _validate_gateway_id(gateway_id)
     cfg = get_config(gid)
     target_model = (model or cfg['translate_model']).strip()
+    if gid == '9router':
+        gid, target_model = _resolve_9router_route(
+            target_model, want_audio=False, allow_gateway_fallback=allow_gateway_fallback,
+        )
+        cfg = get_config(gid)
     url = f"{cfg['endpoint']}/chat/completions"
     api_key = _gateway_api_key(gid)
 
@@ -505,6 +767,23 @@ def chat(
             latency_ms=int((time.perf_counter() - started) * 1000),
             http_status=int(err.code), error=f'HTTP {err.code}: {detail}', key_hint=key_hint,
         )
+        if gid == '9router' and 'no active credentials' in detail.lower():
+            if allow_gateway_fallback and _web2api_available_for_fallback():
+                logger.warning(
+                    '[local_gateways] 9Router returned no active credentials for %s; falling back to Gemini Web2API.',
+                    target_model,
+                )
+                return chat(
+                    'gemini_web2api', messages,
+                    model=None, max_tokens=max_tokens, temperature=temperature,
+                    timeout=timeout, response_format=response_format,
+                    usage_out=usage_out, api_meta=api_meta,
+                    allow_gateway_fallback=False,
+                )
+            raise RuntimeError(
+                f'{cfg["name"]} has no active credentials for {target_model}. '
+                f'Open {cfg["dashboard_url"]} -> Providers to sign in, or switch to Gemini Web2API (Port 8007).'
+            ) from err
         raise RuntimeError(f'{cfg["name"]} HTTP {err.code}: {detail}') from err
     except Exception as err:
         api_events.finish(
@@ -546,7 +825,7 @@ def chat(
 
 
 def test_gateway(gateway_id: str) -> dict[str, Any]:
-    """Run a quick live completion test against the gateway."""
+    """Run a quick live completion test against the gateway (no cross-gateway fallback)."""
     gid = _validate_gateway_id(gateway_id)
     cfg = get_config(gid)
     t0 = time.perf_counter()
@@ -557,6 +836,7 @@ def test_gateway(gateway_id: str) -> dict[str, Any]:
         max_tokens=32,
         temperature=0.0,
         timeout=30.0,
+        allow_gateway_fallback=False,
     )
     return {
         'ok': True,
@@ -663,9 +943,10 @@ def _transcribe_mp3_bytes_via_gateway(
     *,
     language: str | None = None,
     chunk_duration: float = 0.0,
+    model_override: str | None = None,
 ) -> dict[str, Any]:
     cfg = get_config(gateway_id)
-    model = cfg['asr_model']
+    model = (model_override or cfg['asr_model']).strip()
     b64 = base64.b64encode(mp3_bytes).decode('ascii')
     lang_hint = f'Spoken language hint: {language}. ' if language else 'Auto-detect the spoken language. '
     dur_hint = f'This audio clip is {chunk_duration:.1f} seconds long. ' if chunk_duration > 0 else ''
@@ -765,10 +1046,27 @@ class GatewaySTTProvider:
 
         cfg = get_config(self.gateway_id)
         if not is_running(self.gateway_id, timeout=1.5):
-            raise RuntimeError(
-                f'{cfg["name"]} is not running on port {cfg["port"]}. '
-                'Start it in AI Models -> Core AI Gateway first.'
+            if self.gateway_id == '9router' and _web2api_available_for_fallback():
+                logger.warning(
+                    '[local_gateways] 9Router is offline on port %s; falling back to Gemini Web2API for transcription.',
+                    cfg['port'],
+                )
+                effective_gid = 'gemini_web2api'
+                cfg = get_config(effective_gid)
+                effective_model = cfg['asr_model']
+            else:
+                raise RuntimeError(
+                    f'{cfg["name"]} is not running on port {cfg["port"]}. '
+                    'Start it in AI Models -> Core AI Gateway first.'
+                )
+        elif self.gateway_id == '9router':
+            effective_gid, effective_model = _resolve_9router_route(
+                cfg['asr_model'], want_audio=True, allow_gateway_fallback=True,
             )
+            cfg = get_config(effective_gid)
+        else:
+            effective_gid = self.gateway_id
+            effective_model = cfg['asr_model']
 
         ffmpeg = find_media_tool('ffmpeg')
         ffprobe = find_media_tool('ffprobe')
@@ -799,10 +1097,11 @@ class GatewaySTTProvider:
                 mp3_path = Path(tmpdir) / f'chunk_{idx:03d}.mp3'
                 _encode_asr_mp3_chunk(ffmpeg, file_path, mp3_path, offset, dur if dur > 0 else None)
                 parsed = _transcribe_mp3_bytes_via_gateway(
-                    self.gateway_id,
+                    effective_gid,
                     mp3_path.read_bytes(),
                     language=language,
                     chunk_duration=dur,
+                    model_override=effective_model,
                 )
                 if not detected_lang and parsed.get('language'):
                     detected_lang = str(parsed['language']).strip().lower()[:10]
@@ -841,7 +1140,7 @@ class GatewaySTTProvider:
 
         return {
             'provider': cfg['name'],
-            'model': cfg['asr_model'],
+            'model': effective_model,
             'language': detected_lang or 'en',
             'segments': segments,
             'source_file': file_path,

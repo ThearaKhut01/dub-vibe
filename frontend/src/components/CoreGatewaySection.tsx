@@ -76,7 +76,7 @@ export function CoreGatewaySection({
   const renderGatewayConfig = (gw: LocalGatewayInfo) => {
     const modelOptions = gw.models.length > 0 ? gw.models : [gw.asr_model, gw.translate_model];
     const audioOptions = gw.audio_models.length > 0 ? gw.audio_models : modelOptions;
-    const isActiveFlow = activeStt === gw.id && activeTranslate === gw.id;
+    const isActiveFlow = activeTranslate === gw.id;
 
     return (
       <div className="mt-3 space-y-2.5 rounded-xl border border-white/10 bg-slate-950/80 p-3 text-xs">
@@ -171,7 +171,7 @@ export function CoreGatewaySection({
                 : 'bg-cyan-400 text-slate-950 hover:bg-cyan-300'
             }`}
           >
-            {isActiveFlow ? '✓ Active for Transcribe + Translate' : 'Use for Transcribe + Translate'}
+            {isActiveFlow ? '✓ Active for Translate' : 'Use for Translate (Faster-Whisper STT)'}
           </button>
         </div>
 
@@ -218,12 +218,25 @@ export function CoreGatewaySection({
                   <span
                     className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                       nineRouter.running
-                        ? 'bg-emerald-500/20 text-emerald-300'
+                        ? nineRouter.needs_login
+                          ? 'bg-amber-500/20 text-amber-200'
+                          : 'bg-emerald-500/20 text-emerald-300'
                         : 'bg-slate-700/70 text-slate-300'
                     }`}
                   >
-                    {nineRouter.running ? 'Running' : nineRouter.installed ? 'Stopped' : 'Not Installed'}
+                    {nineRouter.running
+                      ? nineRouter.needs_login
+                        ? 'Needs Account Sign-In'
+                        : 'Running'
+                      : nineRouter.installed
+                        ? 'Stopped'
+                        : 'Not Installed'}
                   </span>
+                  {nineRouter.running && (nineRouter.accounts_available ?? 0) > 0 && (
+                    <span className="font-mono text-[10px] text-emerald-300/90">
+                      {nineRouter.accounts_available} account(s){nineRouter.active_providers?.length ? ` · ${nineRouter.active_providers.join(', ')}` : ''}
+                    </span>
+                  )}
                   {nineRouter.running && (nineRouter.total_models ?? 0) > 0 && (
                     <span className="font-mono text-[10px] text-slate-400">
                       {nineRouter.total_models} models
@@ -231,6 +244,11 @@ export function CoreGatewaySection({
                   )}
                 </div>
                 <p className="mt-0.5 text-xs text-slate-400">{nineRouter.description}</p>
+                {nineRouter.running && nineRouter.needs_login && (
+                  <p className="mt-1 text-[11px] text-amber-200/90">
+                    0 provider accounts connected yet — open <strong>Dashboard -&gt; Providers</strong> to sign in (Antigravity/Gemini). While 0 accounts are connected, DubVibe auto-routes to Gemini Web2API (Port 8007) if running.
+                  </p>
+                )}
               </div>
               <div className="flex shrink-0 flex-wrap items-center gap-2">
                 {nineRouter.running ? (

@@ -351,6 +351,8 @@ export interface LocalGatewayInfo {
   active_requests?: number;
   accounts_total?: number;
   accounts_available?: number;
+  active_providers?: string[];
+  needs_login?: boolean;
 }
 
 export interface CudaPackInfo {

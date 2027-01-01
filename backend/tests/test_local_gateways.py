@@ -121,3 +121,76 @@ def test_transcribe_endpoint_uses_gateway_stt_provider(tmp_path: Path, monkeypat
         assert res.json()['result']['segments'][0]['text'] == 'Hello there.'
     finally:
         main.projects.pop(pid, None)
+
+
+def test_9router_zero_accounts_reports_needs_login_and_auto_routes_to_web2api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(model_manager, '_settings_path', lambda: tmp_path / 'app-settings.json')
+    monkeypatch.setattr(model_manager, '_SETTINGS_CACHE', None)
+
+    def fake_get(url: str, **kw: Any) -> tuple[int, Any]:
+        if url.endswith('/v1/models'):
+            return 200, {'data': [
+                {'id': 'ag/gemini-4-hydrogen-low', 'owned_by': 'antigravity', 'capabilities': {'audioInput': True}},
+                {'id': 'gc/gemini-2.5-flash', 'owned_by': 'gemini-cli', 'capabilities': {'audioInput': True}},
+            ]}
+        if url.endswith('/api/providers'):
+            return 200, {'connections': []}
+        if url.endswith('/api/combos'):
+            return 200, {'combos': []}
+        if url.endswith('/api/status'):
+            return 200, {'ready': True, 'accounts': {'total': 2, 'available': 2}}
+        return 404, None
+
+    monkeypatch.setattr(local_gateways, '_http_get_json', fake_get)
+
+    st = local_gateways.get_status('9router')
+    assert st['running'] is True
+    assert st['accounts_available'] == 0
+    assert st['needs_login'] is True
+    assert st['ready'] is False
+
+    # With Web2API ready, 9Router auto-routes cleanly instead of failing 404.
+    eff_gid, eff_model = local_gateways._resolve_9router_route(
+        'ag/gemini-4-hydrogen-low', want_audio=True, allow_gateway_fallback=True,
+    )
+    assert eff_gid == 'gemini_web2api'
+    assert eff_model == 'gemini-auto'
+
+    # Explicit test ping (allow_gateway_fallback=False) reports missing credentials clearly.
+    with pytest.raises(RuntimeError, match='no connected provider accounts'):
+        local_gateways._resolve_9router_route(
+            'ag/gemini-4-hydrogen-low', want_audio=False, allow_gateway_fallback=False,
+        )
+
+
+def test_9router_picks_active_provider_model_when_default_provider_unconnected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(model_manager, '_settings_path', lambda: tmp_path / 'app-settings.json')
+    monkeypatch.setattr(model_manager, '_SETTINGS_CACHE', None)
+
+    def fake_get(url: str, **kw: Any) -> tuple[int, Any]:
+        if url.endswith('/v1/models'):
+            return 200, {'data': [
+                {'id': 'ag/gemini-4-hydrogen-low', 'owned_by': 'antigravity', 'capabilities': {'audioInput': True}},
+                {'id': 'gc/gemini-2.5-flash', 'owned_by': 'gemini-cli', 'capabilities': {'audioInput': True}},
+            ]}
+        if url.endswith('/api/providers'):
+            return 200, {'connections': [
+                {'provider': 'gemini-cli', 'isActive': True, 'status': 'active'},
+            ]}
+        if url.endswith('/api/combos'):
+            return 200, {'combos': []}
+        return 404, None
+
+    monkeypatch.setattr(local_gateways, '_http_get_json', fake_get)
+
+    st = local_gateways.get_status('9router')
+    assert st['needs_login'] is False
+    assert st['ready'] is True
+    assert st['active_providers'] == ['gemini-cli']
+    assert st['audio_models'][0] == 'gc/gemini-2.5-flash'
+
+    eff_gid, eff_model = local_gateways._resolve_9router_route(
+        'ag/gemini-4-hydrogen-low', want_audio=True, allow_gateway_fallback=True,
+    )
+    assert eff_gid == '9router'
+    assert eff_model == 'gc/gemini-2.5-flash'

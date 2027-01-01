@@ -5857,16 +5857,16 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         and payload.tts_provider in ('edge', 'auto')
         and tts_service.candidate_providers(payload.tts_provider, lang_code, None)[:1] == ['edge']
     )
-    # Edge TTS (WARP) batches same-voice lines via WordBoundary cuts just like
-    # direct Edge (falling back cleanly to 1-by-1 when a voice/egress cannot
-    # supply word timings), and uses the adaptive gate to stay smooth under load.
+    # Edge TTS (WARP) speaks one request per subtitle line so every line keeps
+    # exact per-cue cadence and lip-sync, while the adaptive gate + per-egress
+    # stagger keep throughput smooth without close-1006 bursts.
     use_warp_edge = (
         clone_references is None
         and payload.tts_provider == 'edge_warp'
         and tts_service.candidate_providers(payload.tts_provider, lang_code, None)[:1] == ['edge_warp']
     )
     merge = payload.merge_lines and clone_references is None
-    if (use_smart_edge or use_warp_edge) and not merge:
+    if use_smart_edge and not merge:
         groups = segment_tts.smart_edge_groups(
             segments, voice_key_of,
             language=lang_code,
