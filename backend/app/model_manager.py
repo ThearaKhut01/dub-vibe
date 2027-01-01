@@ -81,7 +81,7 @@ def load_settings() -> dict:
                 pass
             if settings.get('selected_whisper_model') not in WHISPER_CATALOG:
                 settings['selected_whisper_model'] = 'base'
-            if settings.get('stt_engine') not in ('faster-whisper', 'sensevoice'):
+            if settings.get('stt_engine') not in ('faster-whisper', 'sensevoice', '9router', 'gemini_web2api'):
                 settings['stt_engine'] = 'faster-whisper'
             if settings.get('gender_model') not in ('ecapa', 'wav2vec2-xlsr-53'):
                 settings['gender_model'] = 'ecapa'
@@ -110,9 +110,13 @@ def save_settings(update: dict) -> dict:
                 }
             else:
                 settings.pop('custom_api', None)
+        if 'local_gateways' in update:
+            gateways = update['local_gateways']
+            if isinstance(gateways, dict):
+                settings['local_gateways'] = gateways
         if settings.get('selected_whisper_model') not in WHISPER_CATALOG:
             settings['selected_whisper_model'] = 'base'
-        if settings.get('stt_engine') not in ('faster-whisper', 'sensevoice'):
+        if settings.get('stt_engine') not in ('faster-whisper', 'sensevoice', '9router', 'gemini_web2api'):
             settings['stt_engine'] = 'faster-whisper'
         if settings.get('gender_model') not in ('ecapa', 'wav2vec2-xlsr-53'):
             settings['gender_model'] = 'ecapa'

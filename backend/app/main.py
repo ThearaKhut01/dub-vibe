@@ -681,6 +681,59 @@ async def import_voiceprint_model() -> dict[str, Any]:
     return {'status': 'ok', 'imported': copied, 'voiceprint': model_manager.voiceprint_status()}
 
 
+@app.get('/api/gateways/status')
+async def local_gateways_status() -> dict[str, Any]:
+    from backend.app import local_gateways
+
+    return await run_in_threadpool(local_gateways.all_statuses)
+
+
+@app.post('/api/gateways/{gateway_id}/start')
+async def start_local_gateway(gateway_id: str) -> dict[str, Any]:
+    from backend.app import local_gateways
+
+    try:
+        return await run_in_threadpool(local_gateways.start_gateway, gateway_id)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    except RuntimeError as err:
+        raise HTTPException(status_code=503, detail=str(err)) from err
+
+
+@app.post('/api/gateways/{gateway_id}/stop')
+async def stop_local_gateway(gateway_id: str) -> dict[str, Any]:
+    from backend.app import local_gateways
+
+    try:
+        return await run_in_threadpool(local_gateways.stop_gateway, gateway_id)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+
+@app.post('/api/gateways/{gateway_id}/config')
+async def configure_local_gateway(gateway_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    from backend.app import local_gateways
+
+    try:
+        cfg = await run_in_threadpool(local_gateways.save_config, gateway_id, payload)
+        status = await run_in_threadpool(local_gateways.get_status, gateway_id)
+        return {'status': 'ok', 'config': cfg, 'gateway': status}
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+
+@app.post('/api/gateways/{gateway_id}/test')
+async def test_local_gateway(gateway_id: str) -> dict[str, Any]:
+    from backend.app import local_gateways
+
+    try:
+        return await run_in_threadpool(local_gateways.test_gateway, gateway_id)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    except RuntimeError as err:
+        raise HTTPException(status_code=502, detail=str(err)) from err
+
+
 @app.get('/api/models/sensevoice')
 async def sensevoice_model_status() -> dict[str, Any]:
     return model_manager.sensevoice_status()
@@ -4764,41 +4817,64 @@ async def process_transcribe(payload: ProcessingRequest) -> dict[str, Any]:
     should_cancel = lambda: payload.project_id in _transcribe_cancelled  # noqa: E731
 
     requested_stt = str(payload.stt_provider or 'auto').strip().lower()
-    use_sensevoice = (
-        requested_stt == 'sensevoice'
-        or (requested_stt == 'auto' and model_manager.selected_stt_engine() == 'sensevoice')
-    )
-    stt_provider_label = 'SenseVoiceSmall' if use_sensevoice else 'Faster-Whisper'
-    model_id = sensevoice_local.SENSEVOICE_MODEL_ID if use_sensevoice else model_manager.selected_model_id()
-    await emit_progress(payload.project_id, 'Transcribing', 8,
-                        f'Preparing {stt_provider_label} model: {model_id} (downloaded on first use)...')
-    update_project(payload.project_id, status='Processing', progress=8)
+    selected_stt = requested_stt if requested_stt != 'auto' else model_manager.selected_stt_engine()
+    use_gateway_stt = selected_stt in ('9router', 'gemini_web2api')
+    use_sensevoice = selected_stt == 'sensevoice'
 
-    stt = sensevoice_local.SenseVoiceProvider() if use_sensevoice else FasterWhisperProvider()
     loop = asyncio.get_running_loop()
+    if use_gateway_stt:
+        from backend.app import local_gateways
 
-    try:
-        prepare_fn = (
-            model_manager.ensure_sensevoice_ready
-            if use_sensevoice
-            else model_manager.ensure_selected_ready
+        gw_cfg = local_gateways.get_config(selected_stt)
+        stt_provider_label = gw_cfg['name']
+        model_id = gw_cfg['asr_model']
+        device_label = f'Port {gw_cfg["port"]}'
+        if not await run_in_threadpool(local_gateways.is_running, selected_stt, 1.5):
+            update_project(payload.project_id, status='Ready', progress=5)
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f'{stt_provider_label} is not running on port {gw_cfg["port"]}. '
+                    'Start it in AI Models -> Core AI Gateway first, or switch STT engine.'
+                ),
+            )
+        stt: Any = local_gateways.GatewaySTTProvider(selected_stt)
+        await emit_progress(
+            payload.project_id, 'Transcribing', 12,
+            f'Connecting to {stt_provider_label} ({model_id})...',
         )
-        model_id, device_label = await run_in_threadpool(
-            prepare_fn,
-            lambda percent: _emit_progress_from_thread(
-                loop,
-                payload.project_id,
-                'Transcribing',
-                8 + int(8 * percent / 100),
-                f'Downloading {stt_provider_label} model {model_id}: {percent}%...',
-            ),
-        )
-    except Exception as error:
-        update_project(payload.project_id, status='Ready', progress=5)
-        raise HTTPException(
-            status_code=500,
-            detail=f'Transcription model "{model_id}" failed to prepare: {error}',
-        ) from error
+        update_project(payload.project_id, status='Processing', progress=12)
+    else:
+        stt_provider_label = 'SenseVoiceSmall' if use_sensevoice else 'Faster-Whisper'
+        model_id = sensevoice_local.SENSEVOICE_MODEL_ID if use_sensevoice else model_manager.selected_model_id()
+        await emit_progress(payload.project_id, 'Transcribing', 8,
+                            f'Preparing {stt_provider_label} model: {model_id} (downloaded on first use)...')
+        update_project(payload.project_id, status='Processing', progress=8)
+
+        stt = sensevoice_local.SenseVoiceProvider() if use_sensevoice else FasterWhisperProvider()
+
+        try:
+            prepare_fn = (
+                model_manager.ensure_sensevoice_ready
+                if use_sensevoice
+                else model_manager.ensure_selected_ready
+            )
+            model_id, device_label = await run_in_threadpool(
+                prepare_fn,
+                lambda percent: _emit_progress_from_thread(
+                    loop,
+                    payload.project_id,
+                    'Transcribing',
+                    8 + int(8 * percent / 100),
+                    f'Downloading {stt_provider_label} model {model_id}: {percent}%...',
+                ),
+            )
+        except Exception as error:
+            update_project(payload.project_id, status='Ready', progress=5)
+            raise HTTPException(
+                status_code=500,
+                detail=f'Transcription model "{model_id}" failed to prepare: {error}',
+            ) from error
 
     await emit_progress(
         payload.project_id, 'Transcribing', 18,
@@ -5082,6 +5158,10 @@ def _translation_model_hint(engine: str | None) -> str:
             from backend.app import custom_api
 
             return str(custom_api.get_config().get('primary') or '')
+        if engine in ('9router', 'gemini_web2api'):
+            from backend.app import local_gateways
+
+            return str(local_gateways.get_config(engine).get('translate_model') or '')
         if engine == 'openai':
             from backend.app.online_providers import OPENAI_DEFAULT_CHAT_MODEL
 

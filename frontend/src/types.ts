@@ -329,6 +329,30 @@ export interface VoiceprintInfo {
   can_import_to_store: boolean;
 }
 
+export interface LocalGatewayInfo {
+  id: '9router' | 'gemini_web2api';
+  name: string;
+  port: number;
+  endpoint: string;
+  dashboard_url: string;
+  asr_model: string;
+  translate_model: string;
+  has_api_key: boolean;
+  description: string;
+  running: boolean;
+  installed: boolean;
+  managed_pid: number | null;
+  models: string[];
+  audio_models: string[];
+  source?: string | null;
+  total_models?: number;
+  version?: string | null;
+  ready?: boolean;
+  active_requests?: number;
+  accounts_total?: number;
+  accounts_available?: number;
+}
+
 export interface CudaPackInfo {
   id: string;
   name: string;

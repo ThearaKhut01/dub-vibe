@@ -58,6 +58,7 @@ import { DubbingTrackEditor } from './components/DubbingTrackEditor';
 import { WebGeminiAssistDialog, type WebGeminiApplyRow } from './components/WebGeminiAssistDialog';
 import { TimelineEditor } from './components/TimelineEditor';
 import { VoxCpmGpuRuntimeCard, VoxCpmOnnxGpuRuntimeCard, VoxCpmStudioModal } from './components/VoxCpmStudioPanel';
+import { CoreGatewaySection } from './components/CoreGatewaySection';
 import {
   MultiVideoModal,
   extractDroppedVideos,
@@ -225,6 +226,11 @@ function App() {
     voiceprintModel,
     selectVoiceprintEngine,
     importVoiceprintModel,
+    gateways,
+    startGateway,
+    stopGateway,
+    saveGatewayConfig,
+    testGateway,
     voxcpmModel,
     downloadVoxcpm,
     deleteVoxcpm,
@@ -334,16 +340,20 @@ function App() {
   const [voxcpmConfirm, setVoxcpmConfirm] = useState(false);
   const [genderConfirm, setGenderConfirm] = useState(false);
   const [genderXlsr53Confirm, setGenderXlsr53Confirm] = useState(false);
-  const [sttProvider, setSttProvider] = useState<'faster-whisper' | 'sensevoice'>(() => {
+  const [sttProvider, setSttProvider] = useState<'faster-whisper' | 'sensevoice' | '9router' | 'gemini_web2api'>(() => {
     const saved = localStorage.getItem('dubvibe-stt-provider');
-    return saved === 'sensevoice' ? 'sensevoice' : 'faster-whisper';
+    if (saved === 'sensevoice' || saved === '9router' || saved === 'gemini_web2api') return saved;
+    return 'faster-whisper';
   });
   // Keep local STT selection in sync with the backend's shared AI Model Manager setting.
   useEffect(() => {
     if (!sensevoiceModel) return;
-    const active: 'faster-whisper' | 'sensevoice' = sensevoiceModel.selected ? 'sensevoice' : 'faster-whisper';
-    setSttProvider((prev) => (prev === active ? prev : active));
-    localStorage.setItem('dubvibe-stt-provider', active);
+    setSttProvider((prev) => {
+      if (prev === '9router' || prev === 'gemini_web2api') return prev;
+      const active: 'faster-whisper' | 'sensevoice' = sensevoiceModel.selected ? 'sensevoice' : 'faster-whisper';
+      if (prev !== active) localStorage.setItem('dubvibe-stt-provider', active);
+      return active;
+    });
   }, [sensevoiceModel?.selected]);
   const [transcribeLanguage, setTranscribeLanguage] = useState(() => localStorage.getItem('dubvibe-transcribe-language') ?? '');
   const [beamSize, setBeamSize] = useState(() => Number(localStorage.getItem('dubvibe-beam-size') ?? 5));
@@ -3843,6 +3853,16 @@ function App() {
                   <option value="gemini_web" disabled={!engineReady('gemini_web')}>
                     Gemini web (Chrome profile){engineSuffix('gemini_web')}
                   </option>
+                  <option value="9router" disabled={!gateways?.['9router']?.running}>
+                    9Router AI Gateway (Port 20128){gateways?.['9router']?.running
+                      ? ` — ${gateways['9router'].translate_model}`
+                      : ' — start in AI Models'}
+                  </option>
+                  <option value="gemini_web2api" disabled={!gateways?.['gemini_web2api']?.running}>
+                    Gemini Web2API Bridge (0-Token · Port 8007){gateways?.['gemini_web2api']?.running
+                      ? ` — ${gateways['gemini_web2api'].translate_model}`
+                      : ' — start in AI Models'}
+                  </option>
                   <option value="web_gemini">
                     Web Gemini Chat (Free Copy / Paste){engineSuffix('web_gemini')}
                   </option>
@@ -3861,6 +3881,10 @@ function App() {
                         ? 'Web Gemini Chat: free manual Copy/Paste — builds the prompt, opens gemini.google.com, and applies your pasted reply with Khmer mixed-script checks. No API key, no network request from the app.'
                       : translationProvider === 'gemini_web'
                         ? 'Gemini web: one Chrome window types a batch of subtitle lines into gemini.google.com and reads the answer. Signed-in profile only, nothing is uploaded, and it runs one batch at a time.'
+                      : translationProvider === '9router'
+                        ? `9Router AI Gateway (Port 20128): routes batch translation through your local multi-account 9Router server (${gateways?.['9router']?.translate_model ?? 'ag/gemini-4-hydrogen-low'}).`
+                      : translationProvider === 'gemini_web2api'
+                        ? `Gemini Web2API Bridge (Port 8007): 0-token local browser-cookie bridge (${gateways?.['gemini_web2api']?.translate_model ?? 'gemini-auto'}).`
                       : translationProvider === 'custom'
                         ? `Custom API: ${customApi?.base_url ?? 'not configured'}${customApi?.primary ? ` (${customApi.primary}${customApi.models.length > 1 ? ` +${customApi.models.length - 1} fallback` : ''})` : ''}. Every line is a request to that endpoint; it is used for translation only.`
                         : translationProvider === 'qwen'
@@ -5251,6 +5275,7 @@ function App() {
               {/* Quick workflow-order navigation bar */}
               <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-white/10 bg-slate-900/60 p-2 text-[11px]">
                 {[
+                  { id: 'models-step-0', num: '01', label: 'Core Gateways & BGM', cls: 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20' },
                   { id: 'models-step-1', num: '1', label: 'Transcribe (STT)', cls: 'border-sky-500/40 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20' },
                   { id: 'models-step-2', num: '2', label: 'Audio & Speakers', cls: 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20' },
                   { id: 'models-step-3', num: '3', label: 'Translate', cls: 'border-violet-500/40 bg-violet-500/10 text-violet-200 hover:bg-violet-500/20' },
@@ -5270,6 +5295,35 @@ function App() {
                 ))}
               </div>
 
+              {/* 01 CORE AI GATEWAY & AUDIO SEPARATION */}
+              <CoreGatewaySection
+                gateways={gateways}
+                demucsModel={demucsModel}
+                splitterModel={splitterModel}
+                busyKey={modelBusy}
+                activeStt={sttProvider}
+                activeTranslate={translationProvider}
+                onStartGateway={startGateway}
+                onStopGateway={stopGateway}
+                onSaveGatewayConfig={saveGatewayConfig}
+                onTestGateway={testGateway}
+                onUseGatewayForFlow={(gwId) => {
+                  setSttProvider(gwId);
+                  localStorage.setItem('dubvibe-stt-provider', gwId);
+                  setTranslationProvider(gwId);
+                  localStorage.setItem('dubvibe-translation-provider', gwId);
+                  void runModelAction(`sel-stt-${gwId}`, () => setSttEngine(gwId));
+                  setNotice(
+                    `${gwId === '9router' ? '9Router AI Gateway (Port 20128)' : 'Gemini Web2API Bridge (Port 8007)'} selected for both Transcribe & Translate.`,
+                  );
+                }}
+                onDownloadDemucs={downloadDemucs}
+                onDeleteDemucs={deleteDemucs}
+                onSelectSplitterEngine={selectSplitterEngine}
+                onImportSplitterModels={importSplitterModels}
+                onNotice={setNotice}
+              />
+
               {/* STEP 1: Speech-to-Text (Transcribe) */}
               <section id="models-step-1" className="rounded-2xl border-2 border-sky-500/35 bg-sky-500/[0.03] p-4">
                 <div className="mb-3 flex items-center gap-2.5 border-b border-sky-500/20 pb-2.5">
@@ -5279,6 +5333,51 @@ function App() {
                     <p className="text-[11px] text-slate-400">SenseVoiceSmall (Fast ONNX CPU) &amp; Faster-Whisper transcription models</p>
                   </div>
                 </div>
+
+                {gateways && (
+                  <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {(['9router', 'gemini_web2api'] as const).map((gwId) => {
+                      const gw = gateways[gwId];
+                      if (!gw) return null;
+                      const selected = sttProvider === gwId;
+                      return (
+                        <label
+                          key={gwId}
+                          className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 transition ${
+                            selected
+                              ? 'border-cyan-400/60 bg-cyan-500/10'
+                              : gw.running
+                                ? 'border-white/10 bg-slate-900/80 hover:border-cyan-500/40'
+                                : 'border-white/5 bg-slate-950/60 opacity-60'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name="selected-stt-model"
+                            checked={selected}
+                            disabled={!gw.running || modelBusy !== null}
+                            onChange={() => {
+                              setSttProvider(gwId);
+                              localStorage.setItem('dubvibe-stt-provider', gwId);
+                              void runModelAction(`select-${gwId}`, () => setSttEngine(gwId));
+                            }}
+                            className="mt-1 h-4 w-4 accent-cyan-400"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-semibold text-white">
+                              {gwId === '9router' ? '9Router AI STT (Port 20128)' : 'Gemini Web2API STT (Port 8007)'}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-slate-400">
+                              {gw.running
+                                ? `Model: ${gw.asr_model} · Ready`
+                                : 'Stopped — start in Section 01 above'}
+                            </p>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {sensevoiceModel && (
                   <div className={`mb-3 rounded-xl border p-4 ${sttProvider === 'sensevoice' ? 'border-sky-500/40 bg-sky-500/5' : sensevoiceModel.installed ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-white/10 bg-slate-900/80'}`}>

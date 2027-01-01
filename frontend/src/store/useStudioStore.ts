@@ -8,6 +8,7 @@ import type {
   CustomApiConfig,
   EdgeWarpStatus,
   HardwareInfo,
+  LocalGatewayInfo,
   MediaAsset,
   ModelStorageInfo,
   ProjectSummary,
@@ -71,6 +72,7 @@ interface StudioState {
   demucsModel: WhisperModelInfo | null;
   splitterModel: BgmSplitterInfo | null;
   voiceprintModel: VoiceprintInfo | null;
+  gateways: Record<'9router' | 'gemini_web2api', LocalGatewayInfo> | null;
   voxcpmModel: WhisperModelInfo | null;
   voxcpmOnnxModel: WhisperModelInfo | null;
   genderModel: WhisperModelInfo | null;
@@ -117,7 +119,7 @@ interface StudioState {
   loadModel: (modelId: string) => Promise<void>;
   unloadModel: (modelId: string) => Promise<void>;
   selectModel: (modelId: string) => Promise<void>;
-  setSttEngine: (engine: 'faster-whisper' | 'sensevoice') => Promise<void>;
+  setSttEngine: (engine: 'faster-whisper' | 'sensevoice' | '9router' | 'gemini_web2api') => Promise<void>;
   downloadSenseVoice: () => Promise<void>;
   deleteSenseVoice: () => Promise<void>;
   loadSenseVoice: () => Promise<void>;
@@ -144,6 +146,13 @@ interface StudioState {
   importSplitterModels: () => Promise<void>;
   selectVoiceprintEngine: (engine: 'auto' | 'campplus' | 'resemblyzer') => Promise<void>;
   importVoiceprintModel: () => Promise<void>;
+  startGateway: (id: '9router' | 'gemini_web2api') => Promise<void>;
+  stopGateway: (id: '9router' | 'gemini_web2api') => Promise<void>;
+  saveGatewayConfig: (
+    id: '9router' | 'gemini_web2api',
+    patch: { endpoint?: string; api_key?: string; asr_model?: string; translate_model?: string },
+  ) => Promise<void>;
+  testGateway: (id: '9router' | 'gemini_web2api') => Promise<{ ok: boolean; latency_ms?: number; reply?: string }>;
   downloadVocalEvents: () => Promise<void>;
   deleteVocalEvents: () => Promise<void>;
   downloadCudaPack: () => Promise<void>;
@@ -555,6 +564,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   demucsModel: null,
   splitterModel: null,
   voiceprintModel: null,
+  gateways: null,
   voxcpmModel: null,
   voxcpmOnnxModel: null,
   genderModel: null,
@@ -671,7 +681,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   refreshModels: async () => {
     try {
-      const [models, sensevoice, hardware, storage, qwen, demucs, splitter, voiceprint, nllb, voxcpm, voxcpmOnnx, gender, genderXlsr53, vocalEvents, cudaPack] = await Promise.all([
+      const [models, sensevoice, hardware, storage, qwen, demucs, splitter, voiceprint, gateways, nllb, voxcpm, voxcpmOnnx, gender, genderXlsr53, vocalEvents, cudaPack] = await Promise.all([
         readJson<WhisperModelInfo[]>('/api/models/faster-whisper'),
         readJson<WhisperModelInfo>('/api/models/sensevoice').catch(() => null),
         readJson<HardwareInfo>('/api/system/hardware'),
@@ -680,6 +690,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         readJson<WhisperModelInfo>('/api/models/demucs').catch(() => null),
         readJson<BgmSplitterInfo>('/api/models/splitter').catch(() => null),
         readJson<VoiceprintInfo>('/api/models/voiceprint').catch(() => null),
+        readJson<Record<'9router' | 'gemini_web2api', LocalGatewayInfo>>('/api/gateways/status').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/nllb').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/voxcpm').catch(() => null),
         readJson<WhisperModelInfo>('/api/models/voxcpm-onnx').catch(() => null),
@@ -688,7 +699,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         readJson<WhisperModelInfo>('/api/models/vocal-events').catch(() => null),
         readJson<CudaPackInfo>('/api/models/cuda-pack').catch(() => null),
       ]);
-      set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, splitterModel: splitter, voiceprintModel: voiceprint, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, genderXlsr53Model: genderXlsr53, vocalEventsModel: vocalEvents, nllbModel: nllb, cudaPack });
+      set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, splitterModel: splitter, voiceprintModel: voiceprint, gateways, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, genderXlsr53Model: genderXlsr53, vocalEventsModel: vocalEvents, nllbModel: nllb, cudaPack });
     } catch {
       // Backend offline; keep the last known state.
     }
@@ -750,7 +761,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (!response.ok) {
       throw new Error(`Unable to set STT engine (HTTP ${response.status})`);
     }
-    get().appendLog(`Transcription engine selected: ${engine === 'sensevoice' ? 'SenseVoiceSmall (ONNX)' : 'Faster-Whisper'}`, 'success');
+    const labels: Record<string, string> = {
+      'faster-whisper': 'Faster-Whisper',
+      sensevoice: 'SenseVoiceSmall (ONNX)',
+      '9router': '9Router AI Gateway (Port 20128)',
+      gemini_web2api: 'Gemini Web2API Bridge (Port 8007)',
+    };
+    get().appendLog(`Transcription engine selected: ${labels[engine] ?? engine}`, 'success');
     await get().refreshModels();
   },
   downloadSenseVoice: async () => {
@@ -977,6 +994,44 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       throw new Error(problem.detail ?? `Unable to copy CAM++ voiceprint model (HTTP ${response.status})`);
     }
     await get().refreshModels();
+  },
+  startGateway: async (id) => {
+    const response = await fetchWithTimeout(`${apiBase}/api/gateways/${encodeURIComponent(id)}/start`, { method: 'POST' }, 30000);
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to start ${id} (HTTP ${response.status})`);
+    }
+    get().appendLog(`${id === '9router' ? '9Router AI Gateway' : 'Gemini Web2API Bridge'} started.`, 'success');
+    await get().refreshModels();
+  },
+  stopGateway: async (id) => {
+    const response = await fetchWithTimeout(`${apiBase}/api/gateways/${encodeURIComponent(id)}/stop`, { method: 'POST' }, 15000);
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to stop ${id} (HTTP ${response.status})`);
+    }
+    get().appendLog(`${id === '9router' ? '9Router AI Gateway' : 'Gemini Web2API Bridge'} stopped.`, 'info');
+    await get().refreshModels();
+  },
+  saveGatewayConfig: async (id, patch) => {
+    const response = await fetchWithTimeout(`${apiBase}/api/gateways/${encodeURIComponent(id)}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.detail ?? `Unable to update ${id} settings (HTTP ${response.status})`);
+    }
+    await get().refreshModels();
+  },
+  testGateway: async (id) => {
+    const response = await fetchWithTimeout(`${apiBase}/api/gateways/${encodeURIComponent(id)}/test`, { method: 'POST' }, 35000);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.detail ?? `Gateway test failed (HTTP ${response.status})`);
+    }
+    return data;
   },
   downloadVocalEvents: async () => {
     const response = await fetchWithTimeout(`${apiBase}/api/models/vocal-events/download`, { method: 'POST' });

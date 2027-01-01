@@ -1745,9 +1745,68 @@ class CustomAPITranslationProvider(OnlineLLMTranslationProvider):
         return custom_api.is_configured()
 
 
+class _LocalGatewayTranslationProvider(OnlineLLMTranslationProvider):
+    """Translation via a local OpenAI-compatible AI gateway (9Router or Gemini Web2API)."""
+
+    GATEWAY_ID = '9router'
+    ENGINE = '9router'
+    LABEL = '9Router AI Gateway'
+
+    def _provider_label(self) -> str:
+        return self.LABEL
+
+    def _key(self) -> str:
+        return ''
+
+    def _complete(self, messages: list[dict], key: str) -> str:
+        del key
+        from . import local_gateways
+
+        return local_gateways.chat(self.GATEWAY_ID, messages)
+
+    def _batch_complete(self, system: str, user: str, max_tokens: int,
+                        usage: dict[str, int] | None = None,
+                        meta: dict[str, Any] | None = None) -> str:
+        from . import local_gateways
+
+        base_meta = dict(meta or {})
+        base_meta.setdefault('node_id', f'gateway:{self.GATEWAY_ID}')
+        messages = self._batch_messages(system, user)
+        tokens: dict[str, int] = {}
+        text = local_gateways.chat(
+            self.GATEWAY_ID,
+            messages,
+            max_tokens=int(max_tokens),
+            usage_out=tokens,
+            api_meta=base_meta,
+        )
+        if usage is not None:
+            for field in ('prompt_tokens', 'candidates_tokens', 'thoughts_tokens'):
+                usage[field] = int(usage.get(field, 0)) + int(tokens.get(field, 0))
+        return text
+
+    @classmethod
+    def is_available(cls) -> bool:
+        from . import local_gateways
+
+        return local_gateways.is_running(cls.GATEWAY_ID, timeout=1.0)
+
+
+class NineRouterTranslationProvider(_LocalGatewayTranslationProvider):
+    GATEWAY_ID = '9router'
+    ENGINE = '9router'
+    LABEL = '9Router AI Gateway'
+
+
+class GeminiWeb2ApiTranslationProvider(_LocalGatewayTranslationProvider):
+    GATEWAY_ID = 'gemini_web2api'
+    ENGINE = 'gemini_web2api'
+    LABEL = 'Gemini Web2API Bridge'
+
+
 # Every language the app offers is supported by the hosted LLMs (unlike their TTS
 # voices, which do not officially list Khmer).
-ONLINE_TRANSLATION_ENGINES = ('gemini', 'openai', 'codecraft', 'custom')
+ONLINE_TRANSLATION_ENGINES = ('gemini', 'openai', 'codecraft', 'custom', '9router', 'gemini_web2api')
 # Engines that need a browser instead of a key. They are never chosen by Auto:
 # each line costs seconds and a chat turn.
 BROWSER_TRANSLATION_ENGINES = ('gemini_web',)
@@ -1858,6 +1917,8 @@ class HybridTranslationProvider(TranslationProvider):
         self._openai: TranslationProvider | None = None
         self._codecraft: TranslationProvider | None = None
         self._custom: TranslationProvider | None = None
+        self._nine_router: TranslationProvider | None = None
+        self._gemini_web2api: TranslationProvider | None = None
         self._gemini_web: TranslationProvider | None = None
         self._mode: str = 'online'
         self._preference = preference if preference in (
@@ -1887,6 +1948,20 @@ class HybridTranslationProvider(TranslationProvider):
                 self._custom = CustomAPITranslationProvider(style_hint)
         except Exception as error:
             logger.info('Custom API translation unavailable: %s', error)
+
+        if self._preference == '9router':
+            try:
+                if NineRouterTranslationProvider.is_available():
+                    self._nine_router = NineRouterTranslationProvider(style_hint)
+            except Exception as error:
+                logger.info('9Router translation unavailable: %s', error)
+
+        if self._preference == 'gemini_web2api':
+            try:
+                if GeminiWeb2ApiTranslationProvider.is_available():
+                    self._gemini_web2api = GeminiWeb2ApiTranslationProvider(style_hint)
+            except Exception as error:
+                logger.info('Gemini Web2API translation unavailable: %s', error)
 
         try:
             if GeminiWebTranslationProvider.is_available():
@@ -1962,6 +2037,8 @@ class HybridTranslationProvider(TranslationProvider):
             'openai': self._openai,
             'codecraft': self._codecraft,
             'custom': self._custom,
+            '9router': self._nine_router,
+            'gemini_web2api': self._gemini_web2api,
             'gemini_web': self._gemini_web,
         }
         chain: list[tuple[str, TranslationProvider]] = []
@@ -1992,6 +2069,8 @@ class HybridTranslationProvider(TranslationProvider):
             from . import custom_api
 
             return 1 if custom_api.is_local() else 4
+        if first in ('9router', 'gemini_web2api'):
+            return 2
         return 4 if first in ONLINE_TRANSLATION_ENGINES else 1
 
     def check_preferred_engine(self, target_language: str, source_language: str = 'en') -> None:
@@ -2009,9 +2088,21 @@ class HybridTranslationProvider(TranslationProvider):
                 'openai': (self._openai, 'OpenAI'),
                 'codecraft': (self._codecraft, 'CodeCraft'),
                 'custom': (self._custom, 'Custom API'),
+                '9router': (self._nine_router, '9Router AI Gateway'),
+                'gemini_web2api': (self._gemini_web2api, 'Gemini Web2API Bridge'),
             }
             provider, label = online[self._preference]
             if provider is None:
+                if self._preference == '9router':
+                    raise RuntimeError(
+                        '9Router AI Gateway is not running on port 20128. '
+                        'Start it in AI Models -> Core AI Gateway, or choose another engine.'
+                    )
+                if self._preference == 'gemini_web2api':
+                    raise RuntimeError(
+                        'Gemini Web2API Bridge is not running on port 8007. '
+                        'Start it in AI Models -> Core AI Gateway, or choose another engine.'
+                    )
                 if self._preference == 'gemini_web':
                     raise RuntimeError(
                         'Gemini web needs a selected Chrome profile. Pick one in Chrome Profiles, '
@@ -2104,6 +2195,7 @@ class HybridTranslationProvider(TranslationProvider):
             'qwen': 'qwen', 'nllb': 'nllb', 'argos': 'offline', 'google': 'online',
             'gemini': 'gemini', 'openai': 'openai', 'codecraft': 'codecraft',
             'custom': 'custom', 'gemini_web': 'gemini_web',
+            '9router': '9router', 'gemini_web2api': 'gemini_web2api',
         }
         last_error: Exception | None = None
         for key, provider in self._chain():
@@ -2146,6 +2238,7 @@ class HybridTranslationProvider(TranslationProvider):
             'qwen': 'qwen', 'nllb': 'nllb', 'argos': 'offline', 'google': 'online',
             'gemini': 'gemini', 'openai': 'openai', 'codecraft': 'codecraft',
             'custom': 'custom', 'gemini_web': 'gemini_web',
+            '9router': '9router', 'gemini_web2api': 'gemini_web2api',
         }
         last_error: Exception | None = None
         for key, provider in self._chain():
