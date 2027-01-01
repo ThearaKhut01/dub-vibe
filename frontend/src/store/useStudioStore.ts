@@ -286,6 +286,7 @@ const initialWorkflowSteps: WorkflowStep[] = [
 const initialMedia: MediaAsset[] = [];
 const initialProjectList: ProjectSummary[] = [];
 const apiBase = import.meta.env.DEV ? '' : 'http://127.0.0.1:8001';
+let refreshModelsInFlight: Promise<void> | null = null;
 
 /** Most calls answer at once; past this the service is treated as not answering. */
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -680,29 +681,36 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
   refreshModels: async () => {
-    try {
-      const [models, sensevoice, hardware, storage, qwen, demucs, splitter, voiceprint, gateways, nllb, voxcpm, voxcpmOnnx, gender, genderXlsr53, vocalEvents, cudaPack] = await Promise.all([
-        readJson<WhisperModelInfo[]>('/api/models/faster-whisper'),
-        readJson<WhisperModelInfo>('/api/models/sensevoice').catch(() => null),
-        readJson<HardwareInfo>('/api/system/hardware'),
-        readJson<ModelStorageInfo>('/api/models/storage').catch(() => null),
-        readJson<WhisperModelInfo>('/api/models/qwen').catch(() => null),
-        readJson<WhisperModelInfo>('/api/models/demucs').catch(() => null),
-        readJson<BgmSplitterInfo>('/api/models/splitter').catch(() => null),
-        readJson<VoiceprintInfo>('/api/models/voiceprint').catch(() => null),
-        readJson<Record<'9router' | 'gemini_web2api', LocalGatewayInfo>>('/api/gateways/status').catch(() => null),
-        readJson<WhisperModelInfo>('/api/models/nllb').catch(() => null),
-        readJson<WhisperModelInfo>('/api/models/voxcpm').catch(() => null),
-        readJson<WhisperModelInfo>('/api/models/voxcpm-onnx').catch(() => null),
-        readJson<WhisperModelInfo>('/api/models/gender').catch(() => null),
-        readJson<WhisperModelInfo>('/api/models/gender-xlsr53').catch(() => null),
-        readJson<WhisperModelInfo>('/api/models/vocal-events').catch(() => null),
-        readJson<CudaPackInfo>('/api/models/cuda-pack').catch(() => null),
-      ]);
-      set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, splitterModel: splitter, voiceprintModel: voiceprint, gateways, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, genderXlsr53Model: genderXlsr53, vocalEventsModel: vocalEvents, nllbModel: nllb, cudaPack });
-    } catch {
-      // Backend offline; keep the last known state.
-    }
+    if (refreshModelsInFlight) return refreshModelsInFlight;
+    const task = (async () => {
+      try {
+        const [models, sensevoice, hardware, storage, qwen, demucs, splitter, voiceprint, gateways, nllb, voxcpm, voxcpmOnnx, gender, genderXlsr53, vocalEvents, cudaPack] = await Promise.all([
+          readJson<WhisperModelInfo[]>('/api/models/faster-whisper'),
+          readJson<WhisperModelInfo>('/api/models/sensevoice').catch(() => null),
+          readJson<HardwareInfo>('/api/system/hardware'),
+          readJson<ModelStorageInfo>('/api/models/storage').catch(() => null),
+          readJson<WhisperModelInfo>('/api/models/qwen').catch(() => null),
+          readJson<WhisperModelInfo>('/api/models/demucs').catch(() => null),
+          readJson<BgmSplitterInfo>('/api/models/splitter').catch(() => null),
+          readJson<VoiceprintInfo>('/api/models/voiceprint').catch(() => null),
+          readJson<Record<'9router' | 'gemini_web2api', LocalGatewayInfo>>('/api/gateways/status').catch(() => null),
+          readJson<WhisperModelInfo>('/api/models/nllb').catch(() => null),
+          readJson<WhisperModelInfo>('/api/models/voxcpm').catch(() => null),
+          readJson<WhisperModelInfo>('/api/models/voxcpm-onnx').catch(() => null),
+          readJson<WhisperModelInfo>('/api/models/gender').catch(() => null),
+          readJson<WhisperModelInfo>('/api/models/gender-xlsr53').catch(() => null),
+          readJson<WhisperModelInfo>('/api/models/vocal-events').catch(() => null),
+          readJson<CudaPackInfo>('/api/models/cuda-pack').catch(() => null),
+        ]);
+        set({ models, sensevoiceModel: sensevoice, hardware, modelStorage: storage, qwenModel: qwen, demucsModel: demucs, splitterModel: splitter, voiceprintModel: voiceprint, gateways, voxcpmModel: voxcpm, voxcpmOnnxModel: voxcpmOnnx, genderModel: gender, genderXlsr53Model: genderXlsr53, vocalEventsModel: vocalEvents, nllbModel: nllb, cudaPack });
+      } catch {
+        // Backend offline; keep the last known state.
+      } finally {
+        refreshModelsInFlight = null;
+      }
+    })();
+    refreshModelsInFlight = task;
+    return task;
   },
   downloadModel: async (modelId) => {
     const model = get().models.find((item) => item.id === modelId);

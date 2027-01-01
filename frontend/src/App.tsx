@@ -96,7 +96,9 @@ const trackLabels = ['Video', 'Original Speech', 'Translation', 'Dubbed Voice', 
 
 const apiBaseUrl = import.meta.env.DEV ? '' : 'http://127.0.0.1:8001';
 /** The health check answers at once when the service is up; polled every few seconds. */
-const HEALTH_TIMEOUT_MS = 5000;
+const HEALTH_TIMEOUT_MS = 8000;
+/** Require consecutive failed pings before flipping an already-connected UI to offline. */
+const HEALTH_OFFLINE_THRESHOLD = 3;
 
 /** Target languages with their ISO code (the code the capability tables use). */
 const TARGET_LANGUAGES: Array<{ name: string; code: string }> = [
@@ -1081,14 +1083,35 @@ function App() {
 
   useEffect(() => {
     let mounted = true;
+    let inFlight = false;
+    let consecutiveFailures = 0;
     const checkApi = () => {
+      if (inFlight) return;
+      inFlight = true;
       // Relative in dev (goes through the Vite proxy, so any port works);
-      // absolute sidecar address in the packaged app. It is polled, so it must
-      // give up: a service that stops answering would otherwise hold every
-      // connection the browser allows, and every other request with it.
+      // absolute sidecar address in the packaged app. Skip overlapping ticks
+      // and require consecutive failures before marking an active session
+      // offline so heavy CPU/disk bursts (e.g. end of audio separation) never
+      // flash a false "service is offline" banner.
       void fetchWithTimeout(`${apiBaseUrl}/health`, undefined, HEALTH_TIMEOUT_MS)
-        .then((response) => { if (mounted) setApiAvailable(response.ok); })
-        .catch(() => { if (mounted) setApiAvailable(false); });
+        .then((response) => {
+          if (!mounted) return;
+          if (response.ok) {
+            consecutiveFailures = 0;
+            setApiAvailable(true);
+            return;
+          }
+          consecutiveFailures += 1;
+          setApiAvailable((prev) => (prev === true && consecutiveFailures < HEALTH_OFFLINE_THRESHOLD ? prev : false));
+        })
+        .catch(() => {
+          if (!mounted) return;
+          consecutiveFailures += 1;
+          setApiAvailable((prev) => (prev === true && consecutiveFailures < HEALTH_OFFLINE_THRESHOLD ? prev : false));
+        })
+        .finally(() => {
+          inFlight = false;
+        });
     };
     checkApi();
     const interval = window.setInterval(checkApi, 5000);
@@ -1908,10 +1931,12 @@ function App() {
   };
 
   // Poll model status so download/load progress shows up everywhere — the
-  // manager and Provider health. Faster while the manager is open.
+  // manager and Provider health. Faster while the manager is open; relaxed when
+  // closed so 16 parallel status requests do not saturate the browser's
+  // connection pool during heavy audio separation or dubbing.
   useEffect(() => {
     void refreshModels();
-    const interval = window.setInterval(() => void refreshModels(), showModels ? 1500 : 3000);
+    const interval = window.setInterval(() => void refreshModels(), showModels ? 1500 : 10000);
     return () => window.clearInterval(interval);
   }, [showModels]);
 

@@ -589,12 +589,12 @@ async def system_hardware() -> dict[str, Any]:
 
 @app.get('/api/models/storage')
 async def models_storage() -> dict[str, Any]:
-    return model_manager.storage_info()
+    return await run_in_threadpool(model_manager.storage_info)
 
 
 @app.get('/api/models/faster-whisper')
 async def list_whisper_models() -> list[dict[str, Any]]:
-    return model_manager.whisper_models_status()
+    return await run_in_threadpool(model_manager.whisper_models_status)
 
 
 @app.get('/api/models/faster-whisper/{model_id}/status')
@@ -657,7 +657,7 @@ async def save_model_settings(payload: dict[str, Any]) -> dict[str, Any]:
 
 @app.get('/api/models/splitter')
 async def splitter_model_status() -> dict[str, Any]:
-    return model_manager.splitter_status()
+    return await run_in_threadpool(model_manager.splitter_status)
 
 
 @app.post('/api/models/splitter/import')
@@ -665,12 +665,12 @@ async def import_splitter_models() -> dict[str, Any]:
     from backend.app import bgm_splitter
 
     copied = await run_in_threadpool(bgm_splitter.import_shared_models_to_store)
-    return {'status': 'ok', 'imported': copied, 'splitter': model_manager.splitter_status()}
+    return {'status': 'ok', 'imported': copied, 'splitter': await run_in_threadpool(model_manager.splitter_status)}
 
 
 @app.get('/api/models/voiceprint')
 async def voiceprint_model_status() -> dict[str, Any]:
-    return model_manager.voiceprint_status()
+    return await run_in_threadpool(model_manager.voiceprint_status)
 
 
 @app.post('/api/models/voiceprint/import')
@@ -4242,14 +4242,13 @@ async def _separate_audio(
                                     list(project.get('segments') or []), False)
         except Exception as error:  # noqa: BLE001
             project['nonverbal_error'] = str(error)
-        persist_project(project_id)
+        await run_in_threadpool(update_project, project_id, status='Ready')
         final_message = (
             f"Voice and background music/SFX separated with {label} "
             f"({onnx_res['engine']} on {onnx_res['device']}). "
             'Exports replace original dialogue with the dub while keeping SFX/music intact.'
         )
         await emit_progress(project_id, 'Separating audio', 100, final_message, engine=candidate)
-        update_project(project_id, status='Ready')
         return {
             'project_id': project_id,
             'status': 'ok',
@@ -4419,12 +4418,11 @@ async def _separate_audio(
                                 list(project.get('segments') or []), False)
     except Exception as error:  # noqa: BLE001 — separation itself succeeded
         project['nonverbal_error'] = str(error)
-    persist_project(project_id)
+    await run_in_threadpool(update_project, project_id, status='Ready')
     final_message = ('Voice, music, and sound effects separated with the 4-stem studio separator. '
                      'Exports replace spoken dialogue with the dub while emotional vocalizations '
                      'are preserved and SFX/music stay on.')
     await emit_progress(project_id, 'Separating audio', 100, final_message, engine='demucs')
-    update_project(project_id, status='Ready')
     return {'project_id': project_id, 'status': 'ok', 'stems': project['stems'], 'message': final_message}
 
 
