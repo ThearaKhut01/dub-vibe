@@ -851,9 +851,295 @@ def test_gateway(gateway_id: str) -> dict[str, Any]:
 # Multimodal Audio Transcription via 9Router / Gemini Web2API
 # ---------------------------------------------------------------------------
 
-_ASR_CHUNK_SECONDS = 120.0
+_ASR_CHUNK_SECONDS = 45.0
 _TIME_STR_RE = re.compile(r'^(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)$')
 _FENCE_RE = re.compile(r'```(?:json)?\s*(.*?)```', re.DOTALL | re.IGNORECASE)
+_STRONG_PUNCT_SPLIT_RE = re.compile(r'(?<=[。！？!?…])[\s”"』」\)\]]*')
+_CLAUSE_PUNCT_SPLIT_RE = re.compile(r'(?<=[，,、；;：:])\s*')
+_CJK_CHAR_RE = re.compile(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]')
+
+
+def _is_cjk_heavy(text: str) -> bool:
+    stripped = re.sub(r'\s+', '', text)
+    if not stripped:
+        return False
+    cjk = len(_CJK_CHAR_RE.findall(stripped))
+    return (cjk / len(stripped)) >= 0.30
+
+
+def _split_text_for_subtitle_cues(text: str, *, max_cjk_chars: int = 16, max_other_chars: int = 56) -> list[str]:
+    """Split a long multi-clause LLM transcript line into short lip-syncable subtitle cues."""
+    cleaned = ' '.join(str(text or '').split()).strip()
+    if not cleaned:
+        return []
+    is_cjk = _is_cjk_heavy(cleaned)
+    max_len = max_cjk_chars if is_cjk else max_other_chars
+    min_len = 4 if is_cjk else 12
+    if len(cleaned) <= max_len:
+        return [cleaned]
+
+    # Stage 1: split on strong sentence boundaries first.
+    raw_parts = [p.strip() for p in _STRONG_PUNCT_SPLIT_RE.split(cleaned) if p.strip()]
+    if not raw_parts:
+        raw_parts = [cleaned]
+
+    # Stage 2: split any remaining long sentence on commas / clause pauses.
+    clauses: list[str] = []
+    for part in raw_parts:
+        if len(part) <= max_len:
+            clauses.append(part)
+            continue
+        sub = [p.strip() for p in _CLAUSE_PUNCT_SPLIT_RE.split(part) if p.strip()]
+        if len(sub) > 1:
+            clauses.extend(sub)
+        else:
+            clauses.append(part)
+
+    # Stage 3: greedily pack clauses up to max_len, avoiding tiny stubs.
+    packed: list[str] = []
+    joiner = '' if is_cjk else ' '
+    for clause in clauses:
+        if not packed:
+            packed.append(clause)
+            continue
+        candidate = f'{packed[-1]}{joiner}{clause}'
+        if len(candidate) <= max_len or len(packed[-1]) < min_len:
+            packed[-1] = candidate
+        else:
+            packed.append(clause)
+
+    # Merge a trailing tiny stub into the previous cue if it exists.
+    if len(packed) >= 2 and len(packed[-1]) < min_len:
+        packed[-2] = f'{packed[-2]}{joiner}{packed[-1]}'
+        packed.pop()
+
+    # Stage 4: if a single unpunctuated chunk is still far over max_len, split cleanly in half.
+    final: list[str] = []
+    for piece in packed:
+        if len(piece) <= int(max_len * 1.6):
+            final.append(piece)
+            continue
+        if is_cjk:
+            mid = len(piece) // 2
+            final.extend([piece[:mid].strip(), piece[mid:].strip()])
+        else:
+            words = piece.split()
+            if len(words) >= 4:
+                mid_w = len(words) // 2
+                final.extend([' '.join(words[:mid_w]), ' '.join(words[mid_w:])])
+            else:
+                final.append(piece)
+    return [p for p in final if p]
+
+
+def _vocal_rms_envelope(wav_path: str | Path, *, hop_s: float = 0.02) -> tuple[Any, float, float] | None:
+    """Return ``(rms_db_1d, hop_s, duration_s)`` from a vocal stem, or ``None`` if unavailable."""
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        data, sr = sf.read(str(wav_path), dtype='float32', always_2d=True)
+        if data.size == 0 or sr <= 0:
+            return None
+        mono = data.mean(axis=1)
+        hop = max(1, int(round(sr * hop_s)))
+        n_frames = max(1, mono.size // hop)
+        trimmed = mono[:n_frames * hop].reshape(n_frames, hop)
+        rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
+        rms_db = 20.0 * np.log10(rms)
+        return rms_db, hop / float(sr), mono.size / float(sr)
+    except Exception:
+        return None
+
+
+def _find_energy_valley(
+    rms_env: tuple[Any, float, float] | None,
+    target_t: float,
+    min_t: float,
+    max_t: float,
+    search_radius: float = 0.65,
+) -> float:
+    """Snap a split boundary near ``target_t`` to the center of the quietest pause inside bounds."""
+    clamped = max(min_t, min(max_t, target_t))
+    if rms_env is None or max_t <= min_t + 0.05:
+        return clamped
+    import numpy as np
+
+    rms_db, hop_s, _dur = rms_env
+    lo_t = max(min_t, target_t - search_radius)
+    hi_t = min(max_t, target_t + search_radius)
+    lo_idx = max(0, int(round(lo_t / hop_s)))
+    hi_idx = min(len(rms_db) - 1, int(round(hi_t / hop_s)))
+    if hi_idx <= lo_idx:
+        return clamped
+    window = rms_db[lo_idx:hi_idx + 1]
+    min_db = float(window.min())
+    # If there is a multi-frame quiet pause valley (within 4 dB of the minimum),
+    # pick the midpoint of the valley closest to target_t so neither cue clips a word.
+    quiet = np.flatnonzero(window <= min_db + 4.0)
+    if quiet.size > 1:
+        # Group contiguous quiet indices into runs and pick the run closest to target_t.
+        splits = np.where(np.diff(quiet) > 1)[0] + 1
+        runs = np.split(quiet, splits)
+        target_rel = (target_t / hop_s) - lo_idx
+        best_run = min(runs, key=lambda r: (abs(float(r.mean()) - target_rel), -len(r)))
+        best_rel = float(best_run.mean())
+    else:
+        best_rel = float(int(window.argmin()))
+    return max(min_t, min(max_t, (lo_idx + best_rel) * hop_s))
+
+
+def _snap_segment_to_voice(
+    start: float,
+    end: float,
+    rms_env: tuple[Any, float, float] | None,
+    *,
+    min_bound: float,
+    max_bound: float,
+) -> tuple[float, float]:
+    """Tighten LLM-estimated start/end to actual vocal activity in the separated vocal stem."""
+    if rms_env is None or end - start < 0.30:
+        return start, end
+    import numpy as np
+
+    rms_db, hop_s, total_dur = rms_env
+    max_bound = min(max_bound, total_dur) if total_dur > 0 else max_bound
+    if max_bound <= min_bound + 0.25:
+        return start, end
+
+    i0 = max(0, int(start / hop_s))
+    i1 = min(len(rms_db), max(i0 + 1, int(round(end / hop_s))))
+    if i1 - i0 < 4:
+        return start, end
+
+    seg_db = rms_db[i0:i1]
+    peak_db = float(np.percentile(seg_db, 95))
+    if peak_db < -48.0:
+        return start, end
+    thresh_db = max(-48.0, peak_db - 24.0)
+    active = np.flatnonzero(seg_db >= thresh_db)
+    if active.size == 0:
+        return start, end
+
+    new_start = start
+    new_end = end
+    first_active_t = (i0 + int(active[0])) * hop_s
+    last_active_t = (i0 + int(active[-1]) + 1) * hop_s
+
+    # Trim dead leading/trailing silence (up to 0.65 s each) so mouth opens right on cue.
+    if first_active_t - start > 0.08:
+        new_start = min(first_active_t - 0.04, start + 0.65)
+    elif int(active[0]) == 0:
+        # Speech was already active right at LLM start: gently expand up to 0.22 s back into free gap.
+        scan_lo = max(int(min_bound / hop_s), i0 - int(round(0.22 / hop_s)))
+        cursor = i0
+        while cursor > scan_lo and rms_db[cursor - 1] >= thresh_db:
+            cursor -= 1
+        new_start = max(min_bound, cursor * hop_s - 0.03)
+
+    if end - last_active_t > 0.10:
+        new_end = max(last_active_t + 0.06, end - 0.65)
+    elif int(active[-1]) >= (i1 - i0 - 1):
+        # Speech was still active at LLM end: gently expand up to 0.22 s into free gap.
+        scan_hi = min(len(rms_db), int(round(max_bound / hop_s)), i1 + int(round(0.22 / hop_s)))
+        cursor = i1
+        while cursor < scan_hi and rms_db[cursor] >= thresh_db:
+            cursor += 1
+        new_end = min(max_bound, cursor * hop_s + 0.04)
+
+    new_start = max(min_bound, new_start)
+    new_end = min(max_bound, new_end)
+    if new_end - new_start < 0.25:
+        return start, end
+    return round(new_start, 3), round(new_end, 3)
+
+
+def _refine_gateway_segments(
+    segments: list[dict[str, Any]],
+    wav_path: str | Path | None = None,
+    total_duration: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Split oversized multi-clause LLM segments on real vocal pauses and snap edges to speech."""
+    if not segments:
+        return []
+    rms_env = _vocal_rms_envelope(wav_path) if wav_path else None
+    expanded: list[dict[str, Any]] = []
+
+    for seg in segments:
+        start = float(seg['start'])
+        end = float(seg['end'])
+        if rms_env is not None:
+            bound_end = total_duration if total_duration > 0 else rms_env[2]
+            start, end = _snap_segment_to_voice(
+                start, end, rms_env, min_bound=max(0.0, start - 0.25), max_bound=min(bound_end, end + 0.25),
+            )
+        dur = max(0.0, end - start)
+        text = str(seg.get('text') or '').strip()
+        if not text:
+            continue
+        is_cjk = _is_cjk_heavy(text)
+        max_len = 16 if is_cjk else 56
+        max_dur = 3.2 if is_cjk else 3.4
+
+        pieces = [text]
+        if dur >= 1.2 and (dur > max_dur or len(text) > max_len):
+            pieces = _split_text_for_subtitle_cues(text)
+
+        if len(pieces) <= 1:
+            kept = dict(seg)
+            kept['start'] = round(start, 3)
+            kept['end'] = round(end, 3)
+            expanded.append(kept)
+            continue
+
+        weights = [max(1, len(re.sub(r'\s+', '', p))) for p in pieces]
+        total_w = float(sum(weights))
+        cuts = [start]
+        cum = 0.0
+        min_piece_s = 0.35
+        radius = max(0.55, min(1.0, dur * 0.22))
+        for idx in range(len(pieces) - 1):
+            cum += weights[idx]
+            target_t = start + dur * (cum / total_w)
+            min_t = cuts[-1] + min_piece_s
+            remaining_pieces = len(pieces) - 1 - idx
+            max_t = end - remaining_pieces * min_piece_s
+            if max_t <= min_t:
+                cut_t = min(end - 0.1, cuts[-1] + max(0.15, (end - cuts[-1]) / (remaining_pieces + 1)))
+            else:
+                cut_t = _find_energy_valley(rms_env, target_t, min_t, max_t, search_radius=radius)
+            cuts.append(round(cut_t, 3))
+        cuts.append(round(end, 3))
+
+        for piece, c0, c1 in zip(pieces, cuts[:-1], cuts[1:]):
+            if c1 <= c0:
+                c1 = round(c0 + 0.25, 3)
+            child = dict(seg)
+            child['start'] = round(c0, 3)
+            child['end'] = round(c1, 3)
+            child['text'] = piece
+            expanded.append(child)
+
+    expanded.sort(key=lambda item: (float(item['start']), float(item['end'])))
+
+    # Snap each cue's start/end to real voice energy without overlapping neighbors.
+    if rms_env is not None:
+        bound_end = total_duration if total_duration > 0 else rms_env[2]
+        for idx, seg in enumerate(expanded):
+            prev_end = float(expanded[idx - 1]['end']) + 0.02 if idx > 0 else 0.0
+            next_start = float(expanded[idx + 1]['start']) - 0.02 if idx + 1 < len(expanded) else bound_end
+            if next_start <= prev_end + 0.25:
+                continue
+            s_new, e_new = _snap_segment_to_voice(
+                float(seg['start']), float(seg['end']), rms_env,
+                min_bound=prev_end, max_bound=next_start,
+            )
+            seg['start'] = s_new
+            seg['end'] = e_new
+
+    for i, seg in enumerate(expanded, start=1):
+        seg['id'] = f'seg_{i}'
+    return expanded
 
 
 def _parse_seconds(value: Any) -> float | None:
@@ -951,14 +1237,19 @@ def _transcribe_mp3_bytes_via_gateway(
     lang_hint = f'Spoken language hint: {language}. ' if language else 'Auto-detect the spoken language. '
     dur_hint = f'This audio clip is {chunk_duration:.1f} seconds long. ' if chunk_duration > 0 else ''
     prompt = (
-        'You are a precise movie/video speech transcription engine. '
+        'You are a precision movie/drama subtitle transcription engine for lip-synced dubbing. '
         f'{lang_hint}{dur_hint}'
         'Transcribe EVERY spoken line verbatim in its original spoken language (do NOT translate). '
         'Return ONLY valid JSON with this exact schema:\n'
         '{"language": "<iso-639-1 code e.g. zh, en, km, th, vi, ja, ko>", '
-        '"segments": [{"start": 0.0, "end": 2.5, "speaker": "Speaker 1", "gender": "Male|Female", "text": "..."}]}\n'
-        'Rules: start and end MUST be numbers in seconds relative to the start of this clip; '
-        'keep segments natural sentence-length; omit pure silence/music; output JSON only.'
+        '"segments": [{"start": 0.12, "end": 1.85, "speaker": "Speaker 1", "gender": "Male|Female", "text": "..."}]}\n'
+        'CRITICAL TIMING & SPLITTING RULES:\n'
+        '- Keep EVERY segment SHORT like real drama subtitles: target 1.0-3.0 seconds per segment.\n'
+        '- NEVER merge multiple clauses or sentences into one long 4-9 second block.\n'
+        '- Split into a new segment at EVERY speaker change, natural pause/breath (>= 0.15s), or punctuation break (。！？，,.!?).\n'
+        '- Maximum ~14 Chinese/Japanese/Korean characters or ~10 English/Khmer words per segment.\n'
+        '- start and end MUST be precise numbers in seconds (e.g. 0.15, 2.34) matching when the voice actually starts and stops.\n'
+        '- Omit pure silence/music; output JSON only.'
     )
 
     # For Gemini Web2API, try native Gemini generateContent with inlineData first (cleanest audio support).
@@ -1134,9 +1425,7 @@ class GatewaySTTProvider:
                 if progress_callback is not None:
                     progress_callback(len(segments), offset + (dur if dur > 0 else 1.0))
 
-        segments.sort(key=lambda item: (float(item['start']), float(item['end'])))
-        for i, seg in enumerate(segments, start=1):
-            seg['id'] = f'seg_{i}'
+        segments = _refine_gateway_segments(segments, wav_path=file_path, total_duration=total_duration)
 
         return {
             'provider': cfg['name'],

@@ -194,3 +194,43 @@ def test_9router_picks_active_provider_model_when_default_provider_unconnected(t
     )
     assert eff_gid == '9router'
     assert eff_model == 'gc/gemini-2.5-flash'
+
+
+def test_split_long_chinese_drama_line_and_snap_to_real_vocal_pauses(tmp_path: Path):
+    import numpy as np
+    import soundfile as sf
+
+    # Build a 4.5s vocal stem with two distinct speech bursts separated by a real silence gap at 1.90s-2.20s,
+    # plus 0.30s leading silence (0.00-0.30s) and 0.30s trailing silence (4.20-4.50s).
+    sr = 16000
+    t = np.arange(int(4.5 * sr), dtype=np.float32) / sr
+    wav = np.zeros_like(t)
+    tone = 0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+    wav[(t >= 0.30) & (t <= 1.90)] = tone[(t >= 0.30) & (t <= 1.90)]
+    wav[(t >= 2.20) & (t <= 4.20)] = tone[(t >= 2.20) & (t <= 4.20)]
+    wav_path = tmp_path / 'vocals.wav'
+    sf.write(str(wav_path), wav, sr)
+
+    long_line = '仙侠，我知道你看不上我，咱俩搭伙过日子，我负责吃，你负责走。'
+    cues = local_gateways._split_text_for_subtitle_cues(long_line)
+    assert len(cues) >= 2
+    assert all(len(c) <= 22 for c in cues)
+
+    raw = [{
+        'id': 'seg_1',
+        'start': 0.0,
+        'end': 4.5,
+        'speaker': 'Speaker 1',
+        'gender': 'Female',
+        'text': '仙侠，我知道你看不上我，咱俩搭伙过日子。',
+    }]
+    refined = local_gateways._refine_gateway_segments(raw, wav_path=wav_path, total_duration=4.5)
+    assert len(refined) == 2
+    # First cue should trim the 0.30s leading silence and end inside the real silence valley (1.90-2.20s).
+    assert 0.20 <= refined[0]['start'] <= 0.34
+    assert 1.85 <= refined[0]['end'] <= 2.25
+    # Second cue should start near the second burst (2.20s) and trim trailing silence after 4.20s.
+    assert 1.90 <= refined[1]['start'] <= 2.28
+    assert 4.15 <= refined[1]['end'] <= 4.35
+    assert [s['id'] for s in refined] == ['seg_1', 'seg_2']
+    assert all(s['gender'] == 'Female' for s in refined)
