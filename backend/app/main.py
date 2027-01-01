@@ -5859,16 +5859,16 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         and payload.tts_provider in ('edge', 'auto')
         and tts_service.candidate_providers(payload.tts_provider, lang_code, None)[:1] == ['edge']
     )
-    # Edge TTS (WARP) cannot cut one batch back into per-line clips, so lines stay
-    # one request each — but the adaptive gate still governs them and must ramp
-    # back up after a retry instead of pinning a whole project to one line.
+    # Edge TTS (WARP) batches same-voice lines via WordBoundary cuts just like
+    # direct Edge (falling back cleanly to 1-by-1 when a voice/egress cannot
+    # supply word timings), and uses the adaptive gate to stay smooth under load.
     use_warp_edge = (
         clone_references is None
         and payload.tts_provider == 'edge_warp'
         and tts_service.candidate_providers(payload.tts_provider, lang_code, None)[:1] == ['edge_warp']
     )
     merge = payload.merge_lines and clone_references is None
-    if use_smart_edge and not merge:
+    if (use_smart_edge or use_warp_edge) and not merge:
         groups = segment_tts.smart_edge_groups(
             segments, voice_key_of,
             language=lang_code,
@@ -6095,36 +6095,47 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
             _gate_limit = 4 if _proxy_count == 1 else min(8 * _proxy_count, 32)
             _gate_max = 6 if _proxy_count == 1 else min(14 * _proxy_count, 48)
     elif use_warp_edge:
-        # WARP egress pool: scale with healthy egresses x per-egress cap. One
-        # WARP tunnel keeps the 4->8 gate; each extra egress adds its slots.
+        # WARP egress pool: honor the configured egresses x per-egress cap.
+        # On a single WARP IP, cap Khmer at 3 concurrent batches instead of
+        # overriding per_egress=3 up to 4->8, which caused close-1006 bursts.
         from backend.app import edge_warp as edge_warp_module
 
         _warp_egresses = max(1, edge_warp_module.configured_egress_count())
         _warp_per_egress = edge_warp_module.resolve_per_egress_concurrency()
         _warp_slots = max(1, _warp_egresses * _warp_per_egress)
-        _gate_limit = min(24, max(4, _warp_slots))
-        _gate_max = min(32, max(8, _warp_slots))
+        if _warp_egresses == 1 and lang_code == 'km':
+            _gate_limit = min(3, _warp_slots)
+            _gate_max = min(3, _warp_slots)
+        elif _warp_egresses == 1:
+            _gate_limit = min(4, _warp_slots)
+            _gate_max = min(4, max(3, _warp_slots))
+        else:
+            _gate_limit = min(24, max(4, _warp_slots))
+            _gate_max = min(32, max(8, _warp_slots))
     else:
         _gate_limit = (2 if _proxy_count == 1 else min(4 * _proxy_count, 32)) if use_smart_edge else TTS_CONCURRENCY
         _gate_max = (3 if _proxy_count == 1 else min(6 * _proxy_count, 48)) if use_smart_edge else TTS_CONCURRENCY
     _gate_clean = 0
     _gate_failed = False
 
-    def on_rate_limited(seconds: float) -> None:
+    def on_rate_limited(seconds: float, reason: str = '') -> None:
         """Heard from the voice engine: a pause of `seconds` has begun, or 0.0 once requests go through."""
         nonlocal rate_limited, _gate_limit, _gate_clean
         limited = seconds > 0
         if limited:
-            # WARP handles a transient retry per line with backoff; halving the
-            # gate keeps pressure while leaving throughput for the other lines.
-            _gate_limit = max(1, _gate_limit // 2) if use_warp_edge else 1
+            # WARP retries a transient drop per request with backoff; stepping
+            # the gate down by 1 keeps healthy sibling batches moving instead of
+            # collapsing throughput straight to 1.
+            _gate_limit = max(1, _gate_limit - 1) if use_warp_edge else 1
             _gate_clean = 0
         if limited == rate_limited:
             return
         rate_limited = limited
-        message = (f'Voice service asked for a pause; resuming in {seconds:.0f} s...'
+        reason_suffix = f' ({reason})' if reason else ''
+        message = (f'Voice service asked for a pause{reason_suffix}; resuming in {seconds:.0f} s...'
                    if limited else 'Voice service is answering again; continuing...')
         asyncio.create_task(announce(message))
+    on_rate_limited._accepts_reason = True  # type: ignore[attr-defined]
 
     async def finished(job: dict[str, Any]) -> None:
         nonlocal spoken, unsaved, cached, last_start
@@ -6429,7 +6440,8 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
                         await announce('Voice service recovered — continuing dub...')
                     if (use_smart_edge or use_warp_edge) and not rate_limited:
                         _gate_clean += 1
-                        if _gate_clean >= 3 and _gate_limit < _gate_max:
+                        ramp_threshold = 2 if use_warp_edge else 3
+                        if _gate_clean >= ramp_threshold and _gate_limit < _gate_max:
                             _gate_limit += 1
                             _gate_clean = 0
                     break

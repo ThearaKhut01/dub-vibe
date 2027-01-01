@@ -84,9 +84,14 @@ try:  # Imported as part of the backend package (normal app/test path).
         SpeechUnavailableError,
         TextToSpeechProvider,
         UnspeakableTextError,
+        _audio_has_sound,
+        _cut_mp3,
+        _dedupe_edge_lines,
+        _line_split_seconds,
         _text_speakable,
         get_app_root,
         get_storage_dir,
+        is_khmer_edge_voice,
     )
 except ImportError:  # pragma: no cover - direct `python backend/app/edge_warp.py`
     _backend_dir = Path(__file__).resolve().parents[1]
@@ -98,9 +103,14 @@ except ImportError:  # pragma: no cover - direct `python backend/app/edge_warp.p
         SpeechUnavailableError,
         TextToSpeechProvider,
         UnspeakableTextError,
+        _audio_has_sound,
+        _cut_mp3,
+        _dedupe_edge_lines,
+        _line_split_seconds,
         _text_speakable,
         get_app_root,
         get_storage_dir,
+        is_khmer_edge_voice,
     )
 
 try:
@@ -129,6 +139,9 @@ DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / '.tts_cache'
 SHARED_CONNECTOR_LIMIT = 32
 DEFAULT_PER_EGRESS_CONCURRENCY = 3
 MAX_PER_EGRESS_CONCURRENCY = 8
+DEFAULT_EGRESS_STAGGER_SECONDS = 0.20
+MAX_EGRESS_STAGGER_SECONDS = 2.0
+EGRESS_STAGGER_ENV = 'EDGE_WARP_EGRESS_STAGGER_MS'
 EGRESS_STATE_FILENAME = 'edge_warp_egress_state.json'
 COOLDOWN_403_429_SECONDS = 10 * 60
 COOLDOWN_1006_SECONDS = 5 * 60
@@ -143,6 +156,23 @@ _UNSET = object()
 _reconnect_lock: asyncio.Lock | None = None
 _reconnect_loop: asyncio.AbstractEventLoop | None = None
 _last_reconnect = 0.0
+# Voices observed to return no WordBoundary timings (or repeatedly fail cut
+# alignment) over WARP stop getting batched and go straight to 1-by-1.
+_WARP_VOICES_WITHOUT_WORD_TIMINGS: set[str] = set()
+_WARP_UNALIGNED_STREAK: dict[str, int] = {}
+_WARP_UNALIGNED_STREAK_LIMIT = 2
+
+
+def resolve_egress_stagger_seconds() -> float:
+    """Minimum gap between opening two sockets on the same WARP egress IP."""
+    raw = os.environ.get(EGRESS_STAGGER_ENV, '').strip()
+    if raw:
+        try:
+            ms = float(raw)
+        except ValueError:
+            ms = DEFAULT_EGRESS_STAGGER_SECONDS * 1000.0
+        return max(0.0, min(MAX_EGRESS_STAGGER_SECONDS, ms / 1000.0))
+    return DEFAULT_EGRESS_STAGGER_SECONDS
 
 
 class EdgeWarpError(RuntimeError):
@@ -811,6 +841,7 @@ class WarpEgressPool:
         *,
         per_egress_concurrency: int | None = None,
         state_path: Path | None = None,
+        stagger_seconds: float | None = None,
     ) -> None:
         self.entries = list(entries)
         if not self.entries:
@@ -820,12 +851,17 @@ class WarpEgressPool:
             else DEFAULT_PER_EGRESS_CONCURRENCY
         )
         self.state_path = Path(state_path) if state_path is not None else egress_state_path()
+        self.stagger_seconds = (
+            max(0.0, min(MAX_EGRESS_STAGGER_SECONDS, float(stagger_seconds)))
+            if stagger_seconds is not None else resolve_egress_stagger_seconds()
+        )
         # A single egress never rotates, so it needs no disk state; skipping it
         # also keeps standalone CLI runs and tests from writing into data/.
         self._persist = len(self.entries) > 1
         self._lock = threading.Lock()
         self._state: dict[str, dict[str, Any]] = {}
         self._in_flight: dict[str, int] = {entry.key: 0 for entry in self.entries}
+        self._last_dispatch: dict[str, float] = {}
         self._wake: asyncio.Event | None = None
         self._wake_loop: asyncio.AbstractEventLoop | None = None
         self.rotation_count = 0
@@ -893,15 +929,21 @@ class WarpEgressPool:
         for entry in self.entries:
             self._in_flight.setdefault(entry.key, 0)
 
-    async def acquire(self, *, exclude: set[str] | None = None) -> WarpEgress | None:
+    async def acquire(self, *, exclude: set[str] | None = None, stagger: bool = True) -> WarpEgress | None:
         """Pick the least-loaded healthy egress (LRU tiebreak) or wait for one.
 
         Returns None when every egress outside ``exclude`` is cooling down.
         Waits only while healthy egresses are all at their concurrency cap.
+        Applies a small per-egress dispatch stagger when ``stagger=True`` so
+        simultaneous sockets on the same WARP IP do not collide in the same
+        millisecond and trigger Microsoft close 1006 burst drops.
         """
         skip = set(exclude or ())
         while True:
             now = time.time()
+            now_mono = time.monotonic()
+            wait_s = 0.0
+            chosen: WarpEgress | None = None
             with self._lock:
                 self._sync_in_flight_locked()
                 candidates: list[tuple[int, float, int, WarpEgress]] = []
@@ -923,7 +965,24 @@ class WarpEgressPool:
                     chosen = candidates[0][3]
                     self._in_flight[chosen.key] = self._in_flight.get(chosen.key, 0) + 1
                     self._state[chosen.key]['last_used'] = now
-                    return chosen
+                    if stagger and self.stagger_seconds > 0.0 and not chosen.is_bridge:
+                        last_disp = self._last_dispatch.get(chosen.key, 0.0)
+                        if last_disp > 0.0:
+                            next_allowed = last_disp + self.stagger_seconds
+                            wait_s = max(0.0, next_allowed - now_mono)
+                            self._last_dispatch[chosen.key] = max(now_mono, next_allowed)
+                        else:
+                            self._last_dispatch[chosen.key] = now_mono
+                    else:
+                        self._last_dispatch[chosen.key] = now_mono
+            if chosen is not None:
+                if wait_s > 0.0:
+                    try:
+                        await asyncio.sleep(wait_s)
+                    except BaseException:
+                        self.release(chosen, success=False)
+                        raise
+                return chosen
             if not healthy_waiting:
                 return None
             await self._wait_for_change()
@@ -1421,6 +1480,48 @@ class NoAudioReceived(RuntimeError):
     """The service stream ended without any audio bytes."""
 
 
+async def stream_once_with_boundaries(
+    text: str,
+    args: argparse.Namespace,
+    connector: Any | None,
+    *,
+    boundary: str = 'WordBoundary',
+) -> tuple[bytes, list[tuple[int, int, str]]]:
+    """One attempt for one chunk, also capturing WordBoundary/SentenceBoundary events."""
+    options = normalize_options(args)
+    kwargs: dict[str, Any] = dict(
+        voice=options.voice,
+        rate=options.rate,
+        pitch=options.pitch,
+        volume=options.volume,
+        boundary=boundary,
+        connect_timeout=15,
+        receive_timeout=90,
+        max_retries=0,  # our own retry loop handles 403/429 with backoff
+    )
+    if connector is not None:
+        kwargs['connector'] = connector
+
+    tts = _load_edge_tts()
+    communicate = tts.Communicate(text, **kwargs)
+    audio = bytearray()
+    events: list[tuple[int, int, str]] = []
+    async for chunk in communicate.stream():
+        ctype = chunk.get('type')
+        if ctype == 'audio':
+            data = chunk.get('data') or b''
+            if data:
+                audio.extend(data)
+        elif ctype in ('WordBoundary', 'SentenceBoundary'):
+            try:
+                events.append((int(chunk['offset']), int(chunk['duration']), str(chunk['text'])))
+            except (KeyError, TypeError, ValueError):
+                continue
+    if not audio:
+        raise NoAudioReceived('service returned no audio')
+    return bytes(audio), events
+
+
 async def stream_once(text: str, args: argparse.Namespace,
                       connector: Any | None) -> bytes:
     """One attempt for one chunk.
@@ -1524,18 +1625,47 @@ async def maybe_reconnect_warp(args: argparse.Namespace, stats: dict,
         return ok
 
 
-def _notify_rate_limit(args: argparse.Namespace, seconds: float) -> None:
+def _short_pause_reason(exc: BaseException) -> str:
+    """Concise error code/label for UI pause notifications (e.g. HTTP 403, close 1006)."""
+    status = err_status(exc)
+    if status in (403, 429) or (status is not None and status >= 400):
+        return f'HTTP {status}'
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        close_code = getattr(current, 'close_code', None)
+        if isinstance(close_code, int) and close_code > 0:
+            return f'close {close_code}'
+        text = str(current)
+        if '1006' in text:
+            return 'close 1006'
+        if isinstance(current, (asyncio.TimeoutError, TimeoutError)):
+            return 'timeout'
+        if isinstance(current, ChunkCancelledError):
+            return 'connection reset'
+        if isinstance(current, NoAudioReceived) or type(current).__name__ == 'NoAudioReceived':
+            return 'no audio'
+        current = current.__cause__ or current.__context__
+    return ''
+
+
+def _notify_rate_limit(args: argparse.Namespace, seconds: float, reason: str = '') -> None:
     callback = getattr(args, 'on_rate_limited', None)
     if callback is None:
         return
     try:
-        callback(seconds)
+        if getattr(callback, '_accepts_reason', False):
+            callback(seconds, reason)
+        else:
+            callback(seconds)
     except Exception:  # noqa: BLE001 - progress callback must not break synthesis
         pass
 
 
 async def _stream_guarded(text: str, options: argparse.Namespace, connector: Any | None,
-                          owner_task: asyncio.Task[Any] | None) -> bytes:
+                          owner_task: asyncio.Task[Any] | None, *,
+                          boundary: str | None = None) -> tuple[bytes, list[tuple[int, int, str]]]:
     """Stream one chunk, treating a transport's own task cancellation as retryable.
 
     aiohttp/async-timeout can cancel the current task on a timeout race and leak
@@ -1543,7 +1673,9 @@ async def _stream_guarded(text: str, options: argparse.Namespace, connector: Any
     synthesis task is a real stop; anything else is a dropped connection.
     """
     try:
-        return await stream_once(text, options, connector)
+        if boundary is not None:
+            return await stream_once_with_boundaries(text, options, connector, boundary=boundary)
+        return await stream_once(text, options, connector), []
     except asyncio.CancelledError as exc:
         current = asyncio.current_task()
         if (owner_task is not None and owner_task is not current
@@ -1563,14 +1695,16 @@ async def _stream_guarded(text: str, options: argparse.Namespace, connector: Any
 
 async def _stream_via_entry(text: str, options: argparse.Namespace, entry: WarpEgress,
                             connector: Any | None,
-                            owner_task: asyncio.Task[Any] | None) -> bytes:
+                            owner_task: asyncio.Task[Any] | None, *,
+                            boundary: str | None = None) -> tuple[bytes, list[tuple[int, int, str]]]:
     """Run one chunk attempt through the egress: bridge hub or Edge WebSocket."""
     if entry.is_bridge:
-        return await edge_bridge.synthesize_via_bridge(
+        audio = await edge_bridge.synthesize_via_bridge(
             text, options.voice, rate=options.rate, pitch=options.pitch,
             volume=options.volume,
         )
-    return await _stream_guarded(text, options, connector, owner_task)
+        return audio, []
+    return await _stream_guarded(text, options, connector, owner_task, boundary=boundary)
 
 
 def _entries_from_options(options: argparse.Namespace) -> list[WarpEgress]:
@@ -1587,16 +1721,19 @@ def _entries_from_options(options: argparse.Namespace) -> list[WarpEgress]:
 async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
                       pool: WarpEgressPool, connectors: dict[str, Any],
                       sem: asyncio.Semaphore,
-                      stats: dict, owner_task: asyncio.Task[Any] | None = None) -> bytes:
+                      stats: dict, owner_task: asyncio.Task[Any] | None = None, *,
+                      boundary: str | None = None,
+                      events_out: list[tuple[int, int, str]] | None = None) -> bytes:
     options = normalize_options(args)
     cache_path = _cache_path(options, text)
-    if not options.no_cache and cache_path.is_file() and cache_path.stat().st_size > 0:
+    if (boundary is None and not options.no_cache
+            and cache_path.is_file() and cache_path.stat().st_size > 0):
         stats['cached'] = stats.get('cached', 0) + 1
         _log(options, f'[{idx}/{total}] cache hit')
         return cache_path.read_bytes()
 
     def save(audio: bytes) -> None:
-        if options.no_cache:
+        if options.no_cache or boundary is not None:
             return
         try:
             atomic_write_bytes(cache_path, audio)
@@ -1610,8 +1747,11 @@ async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
         rotations_used = 0
         free_rotations = max(0, len(pool.entries) - 1)
         exclude: set[str] = set()
+        if boundary is not None:
+            # Chrome VPN bridge returns raw audio without WordBoundary metadata.
+            exclude.update(entry.key for entry in pool.entries if entry.is_bridge)
         while True:
-            entry = await pool.acquire(exclude=exclude)
+            entry = await pool.acquire(exclude=exclude, stagger=(attempts_used == 0))
             if entry is None:
                 last_exc = AllEgressesCoolingError('all WARP egresses are cooling down')
                 break
@@ -1620,11 +1760,16 @@ async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
             )
             started = time.perf_counter()
             try:
-                audio = await _stream_via_entry(text, options, entry, connector, owner_task)
+                audio, events = await _stream_via_entry(
+                    text, options, entry, connector, owner_task, boundary=boundary,
+                )
                 if not audio:
                     raise NoAudioReceived('service returned no audio')
                 pool.report_success(entry)
                 save(audio)
+                if events_out is not None:
+                    events_out.clear()
+                    events_out.extend(events)
                 stats['net'] = stats.get('net', 0) + 1
                 _notify_rate_limit(options, 0.0)
                 _log(options, f'[{idx}/{total}] ok via {entry.label}  {len(audio) / 1024:.0f} KB in '
@@ -1650,7 +1795,7 @@ async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
                 if attempts_used >= options.retries:
                     break
                 delay = retry_delay(exc, attempts_used, options.retry_base)
-                _notify_rate_limit(options, delay)
+                _notify_rate_limit(options, delay, _short_pause_reason(exc))
                 _log(options, f'[{idx}/{total}] attempt {attempts_used}/{options.retries} failed '
                      f'({describe_error(exc)}) — retry in {delay:.1f}s')
                 await asyncio.sleep(delay)
@@ -1669,20 +1814,27 @@ async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
                 and stats.get('reconnects', 0) < options.max_reconnects):
             note: dict[str, str] = {}
             if await maybe_reconnect_warp(options, stats, note=note):
-                entry = await pool.acquire(exclude=set())
+                reconnect_exclude = (
+                    {e.key for e in pool.entries if e.is_bridge}
+                    if boundary is not None else set()
+                )
+                entry = await pool.acquire(exclude=reconnect_exclude, stagger=False)
                 if entry is not None:
                     connector = (
                         connectors.get(entry.key)
                         if entry.proxy and not entry.is_bridge else None
                     )
                     try:
-                        audio = await _stream_via_entry(
-                            text, options, entry, connector, owner_task,
+                        audio, events = await _stream_via_entry(
+                            text, options, entry, connector, owner_task, boundary=boundary,
                         )
                         if not audio:
                             raise NoAudioReceived('service returned no audio')
                         pool.report_success(entry)
                         save(audio)
+                        if events_out is not None:
+                            events_out.clear()
+                            events_out.extend(events)
                         stats['net'] = stats.get('net', 0) + 1
                         _notify_rate_limit(options, 0.0)
                         _log(options, f'[{idx}/{total}] ok after WARP reconnect '
@@ -1698,6 +1850,68 @@ async def synth_chunk(idx: int, total: int, text: str, args: argparse.Namespace,
                 reconnect_note = f' ({note["error"]})'
 
         raise RuntimeError(f'{describe_error(last_exc)}{reconnect_note}') from last_exc
+
+
+async def _run_core_with_boundaries(
+    args: argparse.Namespace,
+    text: str,
+    *,
+    boundary: str = 'WordBoundary',
+) -> tuple[bytes, list[tuple[int, int, str]], dict[str, Any]]:
+    """Synthesize a single joined batch with boundary timings using the WARP pool/session."""
+    options = normalize_options(args)
+    started = time.perf_counter()
+    entries = _entries_from_options(options)
+    session = _WARP_SESSION.get()
+    shared = (
+        session is not None
+        and session.get('pool') is not None
+        and session.get('entries') == _egress_signature(entries)
+    )
+    if shared and session is not None:
+        pool = session['pool']
+        connectors = session['connectors']
+        owns_connectors = False
+    else:
+        pool = WarpEgressPool(
+            entries,
+            per_egress_concurrency=options.per_egress_concurrency,
+        )
+        connectors = {}
+        owns_connectors = True
+        for entry in entries:
+            if entry.proxy is None or entry.is_bridge:
+                continue
+            limit = (options.concurrency * 2 + 4 if len(entries) == 1
+                     else max(4, options.per_egress_concurrency * 2 + 4))
+            connectors[entry.key] = make_connector(entry.proxy, limit)
+
+    sem = asyncio.Semaphore(1)
+    stats: dict[str, Any] = {
+        'cached': 0, 'net': 0, 'retries': 0, 'reconnects': 0, 'failovers': 0,
+    }
+    events: list[tuple[int, int, str]] = []
+    try:
+        owner_task = asyncio.current_task()
+        try:
+            audio = await synth_chunk(
+                1, 1, text, options, pool, connectors, sem, stats, owner_task,
+                boundary=boundary, events_out=events,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise EdgeWarpSynthesisError([(1, exc)], 1) from exc
+    finally:
+        if owns_connectors:
+            for connector in connectors.values():
+                try:
+                    await connector.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    stats['elapsed'] = time.perf_counter() - started
+    stats['chunks'] = 1
+    stats['bytes'] = len(audio)
+    stats['rotation_count'] = pool.rotation_count
+    return audio, events, stats
 
 
 async def _run_core(args: argparse.Namespace, chunks: list[str], *,
@@ -2190,6 +2404,11 @@ class EdgeWarpProvider(TextToSpeechProvider):
             data['volume'] = volume
         elif self.volume is not None:
             data['volume'] = self.volume
+        if is_khmer_edge_voice(selected_voice, language):
+            # Khmer Edge voices return 0-byte audio when sent custom prosody.
+            data['rate'] = '+0%'
+            data['pitch'] = '+0Hz'
+            data['volume'] = '+0%'
         if on_rate_limited is not None:
             data['on_rate_limited'] = on_rate_limited
         if self.log_fn is not None:
@@ -2204,6 +2423,34 @@ class EdgeWarpProvider(TextToSpeechProvider):
             if overrides and key in overrides and overrides[key] is not None:
                 data[key] = overrides[key]
         return normalize_options(data)
+
+    @staticmethod
+    async def _preflight_egresses(options_args: argparse.Namespace) -> None:
+        if options_args.no_proxy or not options_args.proxy:
+            return
+        session = _WARP_SESSION.get()
+        entries = _entries_from_options(options_args)
+        if session is not None and session.get('entries') == _egress_signature(entries):
+            return
+
+        async def egress_ready(entry: WarpEgress) -> bool:
+            if entry.is_direct:
+                return True
+            if entry.is_bridge:
+                return edge_bridge.bridge_available()
+            return await asyncio.to_thread(proxy_port_open, entry.proxy or '')
+
+        if len(entries) == 1:
+            if not await egress_ready(entries[0]):
+                raise WarpProxyUnavailableError(
+                    WarpConnectorSession._unavailable_message(entries)
+                )
+        else:
+            ready_checks = await asyncio.gather(*(egress_ready(entry) for entry in entries))
+            if not any(ready_checks):
+                raise WarpProxyUnavailableError(
+                    WarpConnectorSession._unavailable_message(entries)
+                )
 
     async def synthesize(
         self,
@@ -2241,33 +2488,8 @@ class EdgeWarpProvider(TextToSpeechProvider):
         if not chunks:
             raise ValueError(f'{NAME} needs non-empty text.')
 
-        if (not options_args.no_proxy and options_args.proxy
-                and not chunks_all_cached(chunks, options_args)):
-            session = _WARP_SESSION.get()
-            entries = _entries_from_options(options_args)
-            preflighted = (
-                session is not None
-                and session.get('entries') == _egress_signature(entries)
-            )
-            if not preflighted:
-                async def egress_ready(entry: WarpEgress) -> bool:
-                    if entry.is_direct:
-                        return True
-                    if entry.is_bridge:
-                        return edge_bridge.bridge_available()
-                    return await asyncio.to_thread(proxy_port_open, entry.proxy or '')
-
-                if len(entries) == 1:
-                    if not await egress_ready(entries[0]):
-                        raise WarpProxyUnavailableError(
-                            WarpConnectorSession._unavailable_message(entries)
-                        )
-                else:
-                    ready_checks = await asyncio.gather(*(egress_ready(entry) for entry in entries))
-                    if not any(ready_checks):
-                        raise WarpProxyUnavailableError(
-                            WarpConnectorSession._unavailable_message(entries)
-                        )
+        if not chunks_all_cached(chunks, options_args):
+            await self._preflight_egresses(options_args)
 
         try:
             audio, stats = await _run_core(options_args, chunks, announce=False)
@@ -2297,6 +2519,202 @@ class EdgeWarpProvider(TextToSpeechProvider):
             'failovers': stats.get('failovers', 0),
             'egresses': [entry.label for entry in _entries_from_options(options_args)],
         }
+
+    async def synthesize_lines(
+        self,
+        lines: list[str],
+        voice: str,
+        output_paths: list[str],
+        language: str = 'English',
+        *,
+        rate: str | None = None,
+        pitch: str | None = None,
+        volume: str | None = None,
+        normalize_loudness: bool = False,
+        target_lufs: float | None = None,
+        max_chunk_chars: int | None = None,
+        on_rate_limited: Callable[..., None] | None = None,
+        voice_lock: Any | None = None,
+        **options: Any,
+    ) -> list[dict] | None:
+        """Speak multiple same-voice lines in one WARP request and cut into per-line clips.
+
+        Uses ``WordBoundary`` timings (verified on Khmer neural voices over WARP)
+        and frame-aligned MP3 cuts (``_line_split_seconds`` + ``_cut_mp3``).
+        Returns one result dict per line, or ``None`` when the batch cannot be
+        cut cleanly — callers then fall back to 1-by-1 synthesis without losing
+        any words.
+        """
+        del normalize_loudness, target_lufs
+        if len(lines) != len(output_paths) or len(lines) < 2:
+            raise ValueError('synthesize_lines needs two or more lines and one output path per line')
+        selected_voice = (
+            voice_lock.voice_id if voice_lock is not None
+            else EdgeTTSProvider._select_voice(voice or 'auto', language)
+        )
+        for line in lines:
+            if not _text_speakable(line, language, selected_voice):
+                raise EdgeTTSProvider._unspeakable(line, language)
+        try:
+            EdgeTTSProvider._require_voice_for(voice or selected_voice, language)
+        except SpeechUnavailableError as error:
+            raise SpeechUnavailableError(f'{NAME}: {error}') from error
+
+        if selected_voice in _WARP_VOICES_WITHOUT_WORD_TIMINGS:
+            return None
+
+        eff_rate = '+0%' if is_khmer_edge_voice(selected_voice, language) else (rate or self.rate or '+0%')
+        eff_pitch = '+0Hz' if is_khmer_edge_voice(selected_voice, language) else (pitch or self.pitch or '+0Hz')
+        eff_volume = '+0%' if is_khmer_edge_voice(selected_voice, language) else (volume or self.volume or '+0%')
+
+        unique_lines, index_map, _ = _dedupe_edge_lines(lines, selected_voice, eff_rate, eff_pitch)
+        first = Path(output_paths[0])
+        first.parent.mkdir(parents=True, exist_ok=True)
+
+        if len(unique_lines) == 1:
+            tmp_clip = first.with_name(f'{first.stem}.warp_uniq0{first.suffix}')
+            try:
+                await self.synthesize(
+                    unique_lines[0], selected_voice, str(tmp_clip), language,
+                    rate=eff_rate, pitch=eff_pitch, volume=eff_volume,
+                    max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                    voice_lock=voice_lock, **options,
+                )
+                raw = tmp_clip.read_bytes()
+            finally:
+                tmp_clip.unlink(missing_ok=True)
+            for out_path in output_paths:
+                atomic_write_bytes(out_path, raw)
+                if not _audio_has_sound(out_path):
+                    for path in output_paths:
+                        Path(path).unlink(missing_ok=True)
+                    return None
+            return [
+                {
+                    'provider': NAME, 'engine_id': ENGINE_ID, 'id': ENGINE_ID,
+                    'voice': selected_voice, 'text': line, 'output': str(out_path), 'status': 'ok',
+                }
+                for line, out_path in zip(lines, output_paths)
+            ]
+
+        joined = ' '.join(unique_lines)
+        options_args = self._build_args(
+            joined, selected_voice, str(first), language,
+            rate=eff_rate, pitch=eff_pitch, volume=eff_volume,
+            max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+            voice_lock=voice_lock, overrides=options,
+        )
+        entries = _entries_from_options(options_args)
+        if all(entry.is_bridge for entry in entries):
+            # Chrome bridge does not stream WordBoundary metadata.
+            return None
+
+        # Keep each joined request safely within a single WebSocket turn so
+        # boundary offsets remain monotonic and never split across chunks.
+        if len(joined) > options_args.chunk_chars or len(joined.encode('utf-8')) > 3600:
+            if len(unique_lines) <= 2:
+                return None
+            mid = len(unique_lines) // 2
+            left_outs = [str(first.with_name(f'{first.stem}.wL{i}{first.suffix}')) for i in range(mid)]
+            right_outs = [str(first.with_name(f'{first.stem}.wR{i}{first.suffix}')) for i in range(len(unique_lines) - mid)]
+            try:
+                left_res = await self.synthesize_lines(
+                    unique_lines[:mid], selected_voice, left_outs, language,
+                    rate=eff_rate, pitch=eff_pitch, volume=eff_volume,
+                    max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                    voice_lock=voice_lock, **options,
+                )
+                right_res = await self.synthesize_lines(
+                    unique_lines[mid:], selected_voice, right_outs, language,
+                    rate=eff_rate, pitch=eff_pitch, volume=eff_volume,
+                    max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                    voice_lock=voice_lock, **options,
+                )
+                if left_res is None or right_res is None:
+                    return None
+                unique_pieces = [Path(p).read_bytes() for p in left_outs + right_outs]
+            finally:
+                for p in left_outs + right_outs:
+                    Path(p).unlink(missing_ok=True)
+        else:
+            await self._preflight_egresses(options_args)
+            can_shrink = len(unique_lines) >= 4
+            batch_args = argparse.Namespace(**vars(options_args))
+            if can_shrink:
+                # Try shrinking a large batch before burning 5 retries + a 42s WARP reconnect.
+                batch_args.retries = min(options_args.retries, 3)
+                batch_args.reconnect = False
+            try:
+                audio, events, _stats = await _run_core_with_boundaries(
+                    batch_args, joined, boundary='WordBoundary',
+                )
+            except EdgeWarpSynthesisError as error:
+                if can_shrink and error.transient:
+                    mid = max(2, len(unique_lines) // 2)
+                    logger.warning(
+                        '[edge_warp] Adaptive shrink: splitting %d-line batch (%d chars) into %d + %d',
+                        len(unique_lines), len(joined), mid, len(unique_lines) - mid,
+                    )
+                    left_outs = [str(first.with_name(f'{first.stem}.wsL{i}{first.suffix}')) for i in range(mid)]
+                    right_outs = [str(first.with_name(f'{first.stem}.wsR{i}{first.suffix}')) for i in range(len(unique_lines) - mid)]
+                    try:
+                        left_res = await self.synthesize_lines(
+                            unique_lines[:mid], selected_voice, left_outs, language,
+                            rate=eff_rate, pitch=eff_pitch, volume=eff_volume,
+                            max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                            voice_lock=voice_lock, **options,
+                        )
+                        right_res = await self.synthesize_lines(
+                            unique_lines[mid:], selected_voice, right_outs, language,
+                            rate=eff_rate, pitch=eff_pitch, volume=eff_volume,
+                            max_chunk_chars=max_chunk_chars, on_rate_limited=on_rate_limited,
+                            voice_lock=voice_lock, **options,
+                        )
+                        if left_res is None or right_res is None:
+                            return None
+                        unique_pieces = [Path(p).read_bytes() for p in left_outs + right_outs]
+                    finally:
+                        for p in left_outs + right_outs:
+                            Path(p).unlink(missing_ok=True)
+                else:
+                    message = f'{NAME} failed: {error}'
+                    if error.transient:
+                        raise SpeechRateLimitedError(message) from error
+                    raise RuntimeError(message) from error
+            else:
+                if not events:
+                    _WARP_VOICES_WITHOUT_WORD_TIMINGS.add(selected_voice)
+                    return None
+                cuts = _line_split_seconds(events, unique_lines)
+                if cuts is None:
+                    streak = _WARP_UNALIGNED_STREAK[selected_voice] = _WARP_UNALIGNED_STREAK.get(selected_voice, 0) + 1
+                    if streak >= _WARP_UNALIGNED_STREAK_LIMIT:
+                        _WARP_VOICES_WITHOUT_WORD_TIMINGS.add(selected_voice)
+                    return None
+                _WARP_UNALIGNED_STREAK.pop(selected_voice, None)
+                unique_pieces = _cut_mp3(audio, cuts)
+                if unique_pieces is None or len(unique_pieces) != len(unique_lines):
+                    return None
+
+        for orig_idx, out_path in enumerate(output_paths):
+            piece = unique_pieces[index_map[orig_idx]]
+            atomic_write_bytes(out_path, piece)
+            if not _audio_has_sound(out_path):
+                for path in output_paths:
+                    Path(path).unlink(missing_ok=True)
+                return None
+        return [
+            {
+                'provider': NAME,
+                'engine_id': ENGINE_ID,
+                'id': ENGINE_ID,
+                'voice': selected_voice,
+                'text': line,
+                'output': str(out_path),
+                'status': 'ok',
+            }
+            for line, out_path in zip(lines, output_paths)
+        ]
 
 
 # --------------------------------------------------------------------------- #
