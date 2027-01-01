@@ -1,7 +1,7 @@
 // DubVibe — persistent offscreen bridge worker.
 // Connects to the DubVibe backend hub and runs Edge-TTS WebSocket sessions
 // from inside this Chrome profile, so they egress through its VPN.
-const BRIDGE_URL = "ws://127.0.0.1:20199";
+let bridgeUrl = "ws://127.0.0.1:20199";
 const TTS_TIMEOUT_MS = 20000;
 const workerId = "chrome_" + Math.random().toString(36).slice(2, 8);
 let bridgeWs = null;
@@ -9,6 +9,19 @@ let geo = { country: "??", ip: "", colo: "" };
 let served = 0;
 let totalMs = 0;
 let lastErr = "";
+
+async function loadBridgeUrl() {
+  try {
+    const resp = await fetch(chrome.runtime.getURL("bridge_config.json"), { cache: "no-store" });
+    if (resp.ok) {
+      const cfg = await resp.json();
+      if (cfg && typeof cfg.url === "string" && cfg.url.startsWith("ws://")) {
+        bridgeUrl = cfg.url;
+      }
+    }
+  } catch {}
+  return bridgeUrl;
+}
 
 function pushState(connected) {
   try {
@@ -158,10 +171,11 @@ function runEdgeTtsInChrome(req) {
   });
 }
 
-function connectBridge() {
+async function connectBridge() {
   if (bridgeWs && (bridgeWs.readyState === WebSocket.OPEN || bridgeWs.readyState === WebSocket.CONNECTING)) return;
   try {
-    const ws = new WebSocket(BRIDGE_URL);
+    const url = await loadBridgeUrl();
+    const ws = new WebSocket(url);
     bridgeWs = ws;
     ws.onopen = () => {
       sendHello();

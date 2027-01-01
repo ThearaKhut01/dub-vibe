@@ -188,9 +188,32 @@ def test_bridge_server_bind_error_is_reported(tmp_path, monkeypatch):
     try:
         second = edge_bridge.ChromeBridgeServer(port=first.port)
         assert second.start(timeout=3.0) is False
-        assert 'already in use' in (second.status()['error'] or '')
+        err = second.status()['error'] or ''
+        assert 'already in use' in err
+        # Must never double-wrap the "Could not start Chrome bridge..." prefix.
+        assert err.count('Could not start Chrome bridge') == 1
     finally:
         first.stop()
+
+
+def test_bridge_server_falls_back_when_default_port_is_occupied(tmp_path, monkeypatch):
+    monkeypatch.setattr(edge_bridge, 'get_storage_dir', lambda *parts: tmp_path.joinpath(*parts))
+    blocker = edge_bridge.ChromeBridgeServer(port=0)
+    assert blocker.start(timeout=5.0) is True
+    try:
+        monkeypatch.setattr(edge_bridge, 'bridge_port', lambda: blocker.port)
+        monkeypatch.setattr(edge_bridge, 'BRIDGE_FALLBACK_PORTS', (blocker.port + 1, blocker.port + 2))
+        fallback = edge_bridge.ChromeBridgeServer()
+        assert fallback.start(timeout=5.0) is True
+        try:
+            assert fallback.port != blocker.port
+            cfg = json.loads((tmp_path / 'data' / 'chrome_bridge_extension' / 'bridge_config.json').read_text(encoding='utf-8'))
+            assert cfg['port'] == fallback.port
+            assert cfg['url'] == f'ws://127.0.0.1:{fallback.port}'
+        finally:
+            fallback.stop()
+    finally:
+        blocker.stop()
 
 
 def test_extension_files_bundled_and_copied(tmp_path, monkeypatch):

@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 BRIDGE_HOST = '127.0.0.1'
 BRIDGE_PORT = 20199
+BRIDGE_FALLBACK_PORTS = tuple(range(BRIDGE_PORT + 1, BRIDGE_PORT + 11))
 BRIDGE_SPEC = 'bridge://chrome'
 BRIDGE_LABEL = 'chrome-bridge'
 BRIDGE_TIMEOUT_SECONDS = 24.0
@@ -111,23 +112,30 @@ def bridge_profiles_root() -> Path:
     return get_storage_dir('data') / 'chrome_bridge_profiles'
 
 
-def ensure_extension_dir() -> Path:
-    """Copy the bundled extension into a writable, loadable folder."""
+def ensure_extension_dir(port: int | None = None) -> Path:
+    """Copy the bundled extension into a writable, loadable folder and sync bridge_config.json."""
     source = EXTENSION_SOURCE_DIR
     target = get_storage_dir('data') / 'chrome_bridge_extension'
     target.mkdir(parents=True, exist_ok=True)
-    if not source.is_dir():
-        return target
-    for item in source.iterdir():
-        if not item.is_file():
-            continue
-        destination = target / item.name
-        try:
-            if destination.is_file() and destination.read_bytes() == item.read_bytes():
+    if source.is_dir():
+        for item in source.iterdir():
+            if not item.is_file():
                 continue
-            shutil.copy2(item, destination)
-        except OSError as exc:  # pragma: no cover - permissions edge case
-            logger.warning('[edge_bridge] could not copy extension file %s: %s', item.name, exc)
+            destination = target / item.name
+            try:
+                if destination.is_file() and destination.read_bytes() == item.read_bytes():
+                    continue
+                shutil.copy2(item, destination)
+            except OSError as exc:  # pragma: no cover - permissions edge case
+                logger.warning('[edge_bridge] could not copy extension file %s: %s', item.name, exc)
+    active_port = port if port is not None and port > 0 else bridge_port()
+    config_file = target / 'bridge_config.json'
+    config_text = json.dumps({'port': active_port, 'url': bridge_url(active_port)}, indent=2) + '\n'
+    try:
+        if not config_file.is_file() or config_file.read_text(encoding='utf-8') != config_text:
+            config_file.write_text(config_text, encoding='utf-8')
+    except OSError as exc:  # pragma: no cover
+        logger.warning('[edge_bridge] could not write bridge_config.json: %s', exc)
     return target
 
 
@@ -361,6 +369,10 @@ class ChromeBridgeServer:
         asyncio.set_event_loop(loop)
         try:
             loop.run_until_complete(self._serve())
+        except _BridgeBindError as exc:
+            self._start_error = str(exc)
+            self._last_error = self._start_error
+            self._started.set()
         except Exception as exc:  # noqa: BLE001
             self._start_error = _describe_bind_error(exc, self.host, self.port)
             self._last_error = self._start_error
@@ -395,13 +407,34 @@ class ChromeBridgeServer:
         app.router.add_get('/status', self._handle_status)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
-        port = self._port_override if self._port_override is not None else bridge_port()
-        site = web.TCPSite(runner, self.host, port)
-        try:
-            await site.start()
-        except OSError as exc:
+        if self._port_override is not None:
+            candidate_ports = [self._port_override]
+        else:
+            preferred = bridge_port()
+            candidate_ports = [preferred, *(p for p in BRIDGE_FALLBACK_PORTS if p != preferred)]
+        site = None
+        bound_port = candidate_ports[0]
+        last_exc: OSError | None = None
+        for candidate in candidate_ports:
+            attempt_site = web.TCPSite(runner, self.host, candidate)
+            try:
+                await attempt_site.start()
+                site = attempt_site
+                bound_port = candidate
+                break
+            except OSError as exc:
+                last_exc = exc
+                if getattr(exc, 'errno', None) in (48, 98, 10048) and len(candidate_ports) > 1:
+                    logger.info(
+                        '[edge_bridge] port %s already in use; trying next fallback port',
+                        candidate,
+                    )
+                    continue
+                break
+        if site is None:
             await runner.cleanup()
-            raise _BridgeBindError(_describe_bind_error(exc, self.host, port)) from exc
+            err = last_exc or OSError(f'port {bound_port} is already in use')
+            raise _BridgeBindError(_describe_bind_error(err, self.host, bound_port)) from err
         # Resolve the real port (supports port=0 in tests).
         sockets = getattr(site._server, 'sockets', None) or []  # noqa: SLF001
         if sockets:
@@ -409,7 +442,8 @@ class ChromeBridgeServer:
             if isinstance(bound, tuple) and len(bound) >= 2:
                 self.port = int(bound[1])
         else:
-            self.port = port
+            self.port = bound_port
+        ensure_extension_dir(self.port)
         self._stop_event = asyncio.Event()
         self._running = True
         self._last_error = None
@@ -677,7 +711,7 @@ class ChromeBridgeServer:
             'url': bridge_url(port),
             'worker_count': worker_count,
             'workers': workers,
-            'extension_dir': str(ensure_extension_dir()) if running else str(
+            'extension_dir': str(ensure_extension_dir(port)) if running else str(
                 get_storage_dir('data') / 'chrome_bridge_extension'
             ),
             'extension_webstore_url': URBAN_VPN_WEBSTORE_URL,
@@ -834,7 +868,7 @@ def launch_chrome_bridge(
     """
     safe_region = re.sub(r'[^A-Z0-9_-]', '', str(region or 'US').upper()) or 'US'
     chrome = find_chrome_executable()
-    extension_dir = ensure_extension_dir()
+    extension_dir = ensure_extension_dir(bridge_server.port if bridge_server.running else None)
     if not chrome:
         return {
             'success': False,
