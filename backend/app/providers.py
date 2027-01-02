@@ -25,7 +25,6 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -86,12 +85,6 @@ class TextToSpeechProvider(ABC):
     @abstractmethod
     def synthesize(self, text: str, voice: str, output_path: str, language: str) -> dict:
         """Generate a TTS payload for the given segment."""
-
-
-class SpeakerDetectionProvider(ABC):
-    @abstractmethod
-    def detect(self, segments: list[dict]) -> list[dict]:
-        """Attach speaker labels to transcript segments."""
 
 
 # ---------------------------------------------------------------------------
@@ -4543,17 +4536,6 @@ def reset_edge_request_state() -> None:
         edge_fast.reset_fast_edge_state()
     except Exception:  # noqa: BLE001
         pass
-
-
-# ---------------------------------------------------------------------------
-# Speaker detection (stub)
-# ---------------------------------------------------------------------------
-
-class SpeakerDetector(SpeakerDetectionProvider):
-    def detect(self, segments: list[dict]) -> list[dict]:
-        for index, segment in enumerate(segments):
-            segment['speaker'] = segment.get('speaker') or f'Speaker {index + 1}'
-        return segments
 
 
 # ---------------------------------------------------------------------------

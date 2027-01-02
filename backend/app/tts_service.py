@@ -22,11 +22,11 @@ that has no audio for a language moves a line on to the next one.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
 import subprocess
-import hashlib
 import threading
 import time
 import unicodedata
@@ -37,16 +37,6 @@ from typing import Any
 from fastapi.concurrency import run_in_threadpool
 
 from . import acting, api_keys
-from .providers import (
-    SpeechRateLimitedError,
-    SpeechUnavailableError,
-    StrictVoiceLock,
-    UnspeakableTextError,
-    VoiceCatalog,
-    _frames_without_ffprobe,
-    _mp3_frame_length,
-    _mp3_frame_seconds,
-)
 from .online_providers import (
     GEMINI_DEFAULT_MODEL,
     GEMINI_VOICES,
@@ -56,6 +46,15 @@ from .online_providers import (
     gemini_synthesize,
     openai_capabilities,
     openai_synthesize,
+)
+from .providers import (
+    SpeechRateLimitedError,
+    SpeechUnavailableError,
+    StrictVoiceLock,
+    UnspeakableTextError,
+    _frames_without_ffprobe,
+    _mp3_frame_length,
+    _mp3_frame_seconds,
 )
 
 QUALITY_ORDER = ['gemini', 'openai', 'edge', 'voxcpm2', 'voxcpm_onnx']

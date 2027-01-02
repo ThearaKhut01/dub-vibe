@@ -507,7 +507,6 @@ def validate_reference_wav(path: Path) -> tuple[bool, list[str]]:
             f'duration is {duration:.2f}s (expected {REFERENCE_MIN_SECONDS:.0f}-{REFERENCE_MAX_SECONDS:.0f}s)'
         )
     mono = data[:, 0]
-    peak = float(np.max(np.abs(mono))) if mono.size else 0.0
     rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
     if rms < 1e-4:
         issues.append('reference audio is silent or near-silent')
@@ -515,36 +514,6 @@ def validate_reference_wav(path: Path) -> tuple[bool, list[str]]:
     if clipped_ratio >= 0.005:
         issues.append(f'reference audio is clipped ({clipped_ratio * 100:.1f}% samples at full scale)')
     return len(issues) == 0, issues
-
-
-def prepare_reference_wav(
-    source_path: Path,
-    target_path: Path | None = None,
-    *,
-    target_lufs: float = DEFAULT_TARGET_LUFS,
-) -> Path:
-    """Clean a reference clip: trim both-end silence, -16 LUFS loudnorm, 48 kHz mono WAV."""
-    dest = target_path or source_path
-    ffmpeg = _find_ffmpeg()
-    if not ffmpeg or not source_path.is_file():
-        return dest
-    tmp = dest.with_name(f'{dest.stem}.refclean{dest.suffix}')
-    af = (
-        'silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.03,'
-        'areverse,silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.05,'
-        f'areverse,loudnorm=I={target_lufs}:TP=-1.5:LRA=11'
-    )
-    cmd = [
-        ffmpeg, '-y', '-hide_banner', '-i', str(source_path),
-        '-t', f'{REFERENCE_MAX_SECONDS:.1f}', '-vn', '-af', af,
-        '-ac', '1', '-ar', str(REFERENCE_SAMPLE_RATE), '-acodec', 'pcm_s16le', str(tmp),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 44:
-        os.replace(tmp, dest)
-    else:
-        tmp.unlink(missing_ok=True)
-    return dest
 
 
 def _trim_and_fade_waveform(waveform, sample_rate: int, *, threshold_db: float = -45.0, fade_ms: float = 10.0):

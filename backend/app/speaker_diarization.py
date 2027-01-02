@@ -31,7 +31,6 @@ from .providers import get_storage_dir
 logger = logging.getLogger(__name__)
 
 _SIMILARITY_THRESHOLD = 0.70
-_MIN_SPEECH_SECONDS = 0.3
 # Median F0 split between typical adult female and male speech.
 _GENDER_F0_THRESHOLD_HZ = 160.0
 # Pitch is analyzed on at most this many windows per speaker — the median

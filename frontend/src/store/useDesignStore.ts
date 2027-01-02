@@ -458,19 +458,6 @@ export function captionCueAtTime(
   };
 }
 
-/**
- * The cue that should be on screen at `time`, given the line's own window.
- * Cues are spread evenly over the line, so the text advances while it plays and
- * the last word still lands before the line ends.
- */
-export function captionAtTime(text: string, words: number, time: number, start: number, end: number): string {
-  const chunks = splitCueWords(text, words);
-  if (chunks.length <= 1) return chunks[0] ?? '';
-  const duration = Math.max(0.001, end - start);
-  const ratio = Math.min(0.999, Math.max(0, (time - start) / duration));
-  return chunks[Math.min(chunks.length - 1, Math.floor(ratio * chunks.length))];
-}
-
 /** The payload sent to the backend export, with the same normalised numbers. */
 export function designPayload(state: DesignState): Record<string, unknown> {
   return {

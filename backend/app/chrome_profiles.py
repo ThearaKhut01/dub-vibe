@@ -95,11 +95,7 @@ def _apply_stealth(context: Any) -> None:
     except Exception:  # noqa: BLE001
         pass
 
-CHROME_EXECUTABLE_NAMES = ('chrome.exe', 'chrome-beta.exe', 'chrome-sxs.exe')
 CHROME_PROCESS_NAMES = {'chrome.exe', 'chrome-beta.exe', 'chrome-sxs.exe', 'chrome'}
-
-# Chrome refuses remote debugging on its default data directory from v136 on.
-CHROME_REMOTE_DEBUG_MIN_BLOCK = 136
 
 # Metadata + the cookie store Chrome itself reads. Never "Login Data",
 # never "Web Data", never a password database.
@@ -224,16 +220,6 @@ def chrome_executable() -> Path | None:
         if candidate.is_file():
             return candidate
     return None
-
-
-def chrome_major_version(root: Path) -> int | None:
-    """Chrome's own "Last Version" file, e.g. 155.0.8059.84 -> 155."""
-    try:
-        text = (root / 'Last Version').read_text(encoding='utf-8', errors='replace').strip()
-    except OSError:
-        return None
-    head = text.split('.', 1)[0]
-    return int(head) if head.isdigit() else None
 
 
 # --- JSON helpers ------------------------------------------------------------
@@ -406,30 +392,6 @@ def scan_profiles(roots: Iterable[Path | str] | None = None, errors: list[str] |
 # --- Chrome process / lock detection ----------------------------------------
 
 
-def _split_command_line(command_line: str) -> list[str]:
-    """Split a Windows command line into arguments, honouring quotes."""
-    tokens: list[str] = []
-    current: list[str] = []
-    quote = ''
-    for character in command_line:
-        if quote:
-            if character == quote:
-                quote = ''
-            else:
-                current.append(character)
-        elif character in ('"', "'"):
-            quote = character
-        elif character.isspace():
-            if current:
-                tokens.append(''.join(current))
-                current = []
-        else:
-            current.append(character)
-    if current:
-        tokens.append(''.join(current))
-    return tokens
-
-
 def _flag_value(command_line: str, flag: str) -> str:
     """Value of ``--flag=value``, ``--flag value`` or ``"--flag=value with spaces"``.
 
@@ -542,10 +504,6 @@ def _lock_state(folder: str, running: set[str] | None) -> tuple[bool, str]:
     if folder in running:
         return True, 'in_use'
     return False, ''
-
-
-def profile_locked(root: Path, folder: str) -> bool:
-    return _lock_state(folder, running_profile_folders(root))[0]
 
 
 # --- local config ------------------------------------------------------------

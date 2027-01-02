@@ -14,7 +14,6 @@ the feature off without touching the file.
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import sqlite3
 import threading
@@ -96,18 +95,6 @@ def _language(value: str) -> str:
         return _resolve_lang_code(str(value or ''))
     except Exception:
         return str(value or '').strip().lower()
-
-
-def make_key(text: str, source_lang: str, target_lang: str, style_hint: str = '') -> str:
-    """Key for the plain (model-less) cache used by older callers."""
-    payload = '\x1f'.join((
-        PROMPT_VERSION,
-        _language(source_lang),
-        _language(target_lang),
-        _normalise(style_hint),
-        _normalise(text),
-    ))
-    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
 def lookup(cache_key: str, ttl_days: int = 7) -> str | None:

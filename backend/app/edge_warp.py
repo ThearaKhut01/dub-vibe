@@ -366,10 +366,6 @@ def parse_egress_specs(raw: Any) -> list[WarpEgress]:
     return entries
 
 
-def _active_pool() -> 'WarpEgressPool | None':
-    return _WARP_POOL
-
-
 def resolve_egress_list(proxy: Any = _UNSET, *, direct: bool = False) -> list[WarpEgress]:
     """Resolve the WARP egress pool from explicit option, env, config, or default.
 

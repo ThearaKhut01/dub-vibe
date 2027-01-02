@@ -2,19 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
+import os
 import random
 import re
-import threading
-import uuid
-import json
-import os
-import sqlite3
 import shutil
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -1207,29 +1207,6 @@ async def delete_voxcpm_reference(project_id: str, speaker: str) -> dict[str, An
 
 # --- Online provider keys (stored in Windows Credential Manager, never sent
 # back to the browser) --------------------------------------------------------
-
-async def _provider_model_lists(provider: str, key: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """TTS and text model lists for a stored key (never raises)."""
-    try:
-        if provider == 'gemini':
-            from backend.app.online_providers import gemini_test, gemini_text_test
-
-            return (
-                await run_in_threadpool(gemini_test, key),
-                await run_in_threadpool(gemini_text_test, key),
-            )
-        if provider == 'codecraft':
-            from backend.app.online_providers import codecraft_text_test
-
-            return {'models': []}, await run_in_threadpool(codecraft_text_test, key)
-        from backend.app.online_providers import openai_test, openai_text_test
-
-        return (
-            await run_in_threadpool(openai_test, key),
-            await run_in_threadpool(openai_text_test, key),
-        )
-    except Exception:
-        return {'models': []}, {'models': []}
 
 @app.get('/api/providers/keys')
 async def provider_keys_status() -> dict[str, Any]:

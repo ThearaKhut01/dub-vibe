@@ -49,7 +49,6 @@ RESPONSE_SELECTORS = (
     'message-content',
     '.model-response-text',
 )
-POLL_INTERVAL_MS = 450
 POLL_INTERVAL_RANGE_MS = (380, 520)
 STABILITY_WINDOW_MS = (1200, 1600)
 HUMAN_TYPE_DELAY_MS = (40, 120)

@@ -1356,14 +1356,6 @@ def start_download(model_id: str) -> dict:
     return job
 
 
-def ensure_installed(model_id: str, progress_cb=None) -> None:
-    """Blocking: download the model if it is missing (used before transcription)."""
-    if is_installed(model_id):
-        return
-    _download_sync(model_id, progress_cb)
-    _validate_model(model_id)
-
-
 def delete_model(model_id: str) -> None:
     if model_id not in WHISPER_CATALOG:
         raise ValueError(f'Unknown model: {model_id}')

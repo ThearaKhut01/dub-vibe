@@ -107,11 +107,6 @@ def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
         return default
 
 
-def fast_edge_enabled() -> bool:
-    raw = os.environ.get('DUBVIBE_EDGE_FAST', '1').strip().lower()
-    return raw not in ('0', 'false', 'off', 'no', 'legacy', 'slow')
-
-
 def fast_edge_concurrency() -> int:
     return _env_int('DUBVIBE_EDGE_FAST_CONCURRENCY', FAST_EDGE_MAX_CONCURRENT, minimum=1)
 
@@ -242,17 +237,6 @@ def reset_fast_edge_state() -> None:
     _GATE_CONFIG = (FAST_EDGE_MAX_CONCURRENT, FAST_EDGE_DISPATCH_STAGGER_MS)
 
 
-async def close_fast_edge_sessions() -> None:
-    """Close idle HTTP sessions (call on app shutdown if the loop is still running)."""
-    for session in list(_SESSIONS.values()):
-        try:
-            if not session.closed:
-                await session.close()
-        except Exception:  # noqa: BLE001
-            pass
-    _SESSIONS.clear()
-
-
 def _timestamp() -> str:
     return time.strftime('%a, %d %b %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)', time.gmtime())
 
@@ -261,14 +245,6 @@ def _generate_gec() -> tuple[str, str]:
     from .providers import _generate_sec_ms_gec
 
     return _generate_sec_ms_gec()
-
-
-def _voice_language(voice: str) -> str:
-    match = _SHORT_VOICE_RE.match(voice or '')
-    if match:
-        lang, region, _name = match.groups()
-        return f'{lang}-{region}'
-    return 'en-US'
 
 
 def _format_voice(voice: str) -> str:

@@ -51,7 +51,6 @@ BRIDGE_LABEL = 'chrome-bridge'
 BRIDGE_TIMEOUT_SECONDS = 24.0
 # Slightly longer than the extension's own 20s WebSocket timeout so a slow
 # request gets the worker's descriptive error instead of a generic hub timeout.
-BRIDGE_EXTENSION_VERSION = '1.0.0'
 EXTENSION_SOURCE_DIR = Path(__file__).resolve().parent / 'chrome_bridge_extension'
 
 TRACE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
@@ -61,16 +60,6 @@ URBAN_VPN_WEBSTORE_URL = (
 )
 URBAN_VPN_EXTENSION_ID = 'eppiocemhmnlbhjplcgkofciiegomcon'
 
-BRIDGE_VERSION = '2-143.0.3650.75'
-TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4'
-WSS_BASE = (
-    'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
-    f'?TrustedClientToken={TRUSTED_CLIENT_TOKEN}'
-)
-EDGE_TTS_USER_AGENT = (
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-    '(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0'
-)
 SPEECH_CONFIG_FRAME = (
     'X-Timestamp:{timestamp}\r\n'
     'Content-Type:application/json; charset=utf-8\r\n'

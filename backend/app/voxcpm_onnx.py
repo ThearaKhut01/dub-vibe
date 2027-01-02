@@ -16,7 +16,6 @@ import hashlib
 import importlib.util
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -54,7 +53,6 @@ DEFAULT_CFG_VALUE = 2.0
 DEFAULT_SWAY_COEF = 1.0
 DEFAULT_TEMPERATURE = 1.0
 DEFAULT_MIN_LEN = 2
-STREAMING_PREFIX_LEN = 4
 MAX_PATCHES_APP = 1024
 DECODE_CHUNK_PATCHES = 150
 DECODE_CONTEXT_PATCHES = 8
@@ -1020,7 +1018,6 @@ class VoxCPMOnnxProvider(TextToSpeechProvider):
                 logger.warning('[voxcpm_onnx] Reference audio warnings (%s): %s', reference_wav_path, '; '.join(ref_issues))
 
         settings = get_settings()
-        is_khmer = (language or '').lower() == 'km' or _shared._has_khmer(cleaned)
         cfg = (
             float(cfg_value) if cfg_value is not None
             else (float(settings['cfg_value']) if settings['cfg_value'] is not None else DEFAULT_CFG_VALUE)

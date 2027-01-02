@@ -1,64 +1,51 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AudioLines,
+  BadgeCheck,
+  CheckCircle2,
+  ChevronDown,
   Clock3,
   Cog,
   Cpu,
   Download,
-  Languages,
-  Mic,
-  Play,
-  Pause,
-  Scissors,
-  Sparkles,
-  SplitSquareVertical,
-  Video,
+  FilePlus,
   FileVideo,
-  CheckCircle2,
-  BadgeCheck,
   FolderOpen,
-  Save,
+  Globe,
+  KeyRound,
+  Languages,
+  Layers,
+  Link2,
+  Loader2,
+  MessageSquare,
+  Mic,
+  Moon,
+  Pause,
+  Play,
   RefreshCw,
+  RotateCcw,
+  Save,
+  Scissors,
+  ShieldCheck,
   SkipBack,
   SkipForward,
-  FilePlus,
-  Trash2,
-  Wand2,
-  Link2,
-  RotateCcw,
+  Sparkles,
+  SplitSquareVertical,
   Sun,
-  Moon,
+  Trash2,
+  Video,
+  Wand2,
+  X,
   ZoomIn,
   ZoomOut,
-  ShieldCheck,
-  Layers,
-  ChevronDown,
-  Loader2,
-  KeyRound,
-  Globe,
-  Activity,
-  MessageSquare,
-  X,
 } from 'lucide-react';
-import { fetchWithTimeout, useStudioStore, type LocalPickedVideo } from './store/useStudioStore';
-import type { QualityReport } from './types';
-import { usePreviewLayout } from './store/usePreviewLayout';
-import { useDesignStore } from './store/useDesignStore';
-import { captionCueAtTime } from './store/useDesignStore';
-import { applyTheme, useThemeStore } from './store/useThemeStore';
-import { applyZoom, useZoomStore } from './store/useZoomStore';
-import { useDragResize } from './hooks/useDragResize';
-import ChromeProfilesPanel from './components/ChromeProfilesPanel';
 import ApiLiveView from './components/ApiLiveView';
-import StorageCleanerPanel from './components/StorageCleanerPanel';
-import EdgeWarpPoolPanel from './components/EdgeWarpPoolPanel';
-import { DesignBar } from './components/DesignBar';
-import { PreviewCanvas, DubbedPreviewFrame } from './components/PreviewCanvas';
-import { DubbingTrackEditor } from './components/DubbingTrackEditor';
-import { WebGeminiAssistDialog, type WebGeminiApplyRow } from './components/WebGeminiAssistDialog';
-import { TimelineEditor } from './components/TimelineEditor';
-import { VoxCpmGpuRuntimeCard, VoxCpmOnnxGpuRuntimeCard, VoxCpmStudioModal } from './components/VoxCpmStudioPanel';
+import ChromeProfilesPanel from './components/ChromeProfilesPanel';
 import { CoreGatewaySection } from './components/CoreGatewaySection';
+import { DesignBar } from './components/DesignBar';
+import { DubbingTrackEditor } from './components/DubbingTrackEditor';
+import EdgeWarpPoolPanel from './components/EdgeWarpPoolPanel';
 import {
   MultiVideoModal,
   extractDroppedVideos,
@@ -67,7 +54,18 @@ import {
   videoStem,
   type MultiVideoItem,
 } from './components/MultiVideoModal';
-import type { ProjectSummary, OverlapProposal, FixOverlapsResponse } from './types';
+import { DubbedPreviewFrame, PreviewCanvas } from './components/PreviewCanvas';
+import StorageCleanerPanel from './components/StorageCleanerPanel';
+import { TimelineEditor } from './components/TimelineEditor';
+import { VoxCpmGpuRuntimeCard, VoxCpmOnnxGpuRuntimeCard, VoxCpmStudioModal } from './components/VoxCpmStudioPanel';
+import { WebGeminiAssistDialog, type WebGeminiApplyRow } from './components/WebGeminiAssistDialog';
+import { useDragResize } from './hooks/useDragResize';
+import { captionCueAtTime, useDesignStore } from './store/useDesignStore';
+import { usePreviewLayout } from './store/usePreviewLayout';
+import { fetchWithTimeout, useStudioStore, type LocalPickedVideo } from './store/useStudioStore';
+import { applyTheme, useThemeStore } from './store/useThemeStore';
+import { applyZoom, useZoomStore } from './store/useZoomStore';
+import type { FixOverlapsResponse, OverlapProposal, ProjectSummary, QualityReport } from './types';
 
 const toolActions = [
   'Auto Dubbing',

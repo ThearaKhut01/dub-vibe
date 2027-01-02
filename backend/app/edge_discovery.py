@@ -11,17 +11,14 @@ import asyncio
 import os
 import re
 import socket
-import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlsplit
 
 from . import edge_bridge
-from .providers import get_storage_dir
 
 PROXY_SCHEMES = ('http', 'https', 'socks5', 'socks5h', 'socks4', 'socks4a')
-NO_PROXY_SCHEMES = ('direct', 'none', 'off')
 
 # (port, label) — cloudflare WARP first, then common local proxy clients, then
 # the Chrome bridge hub port.
@@ -454,10 +451,3 @@ def configured_proxy_ports() -> list[int]:
         if port:
             ports.append(int(port))
     return ports
-
-
-def storage_data_dir() -> str:
-    return str(get_storage_dir('data'))
-
-
-_ = subprocess  # kept for future launchers; avoids unused import in some linters
