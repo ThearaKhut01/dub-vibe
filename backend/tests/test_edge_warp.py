@@ -919,7 +919,7 @@ def test_synthesize_lines_returns_none_without_boundaries_and_skips_bridge_only(
     assert bridge_calls == []
 
 
-def test_synthesize_group_async_runs_edge_warp_one_by_one_and_reuses_trimmed_cache(tmp_path, monkeypatch):
+def test_synthesize_group_async_batches_edge_warp_and_reuses_trimmed_cache(tmp_path, monkeypatch):
     edge_dir = tmp_path / 'edge'
     edge_dir.mkdir()
     monkeypatch.setattr(tts_service, 'tts_cache_dir', lambda provider: edge_dir)
@@ -927,9 +927,18 @@ def test_synthesize_group_async_runs_edge_warp_one_by_one_and_reuses_trimmed_cac
     monkeypatch.setattr(tts_service, '_has_audio', lambda path: True)
     monkeypatch.setattr(tts_service, '_trim_and_measure', lambda path: 1.2)
 
+    batch_calls: list[tuple[list[str], str]] = []
     line_calls: list[str] = []
 
     class FakeWarpProvider:
+        async def synthesize_lines(self, lines, voice, output_paths, language, **options):
+            batch_calls.append((list(lines), voice))
+            from pathlib import Path
+            for out_path in output_paths:
+                Path(out_path).write_bytes(FRAME * 12)
+            return [{'provider': 'Edge TTS (WARP)', 'voice': voice, 'output': path, 'status': 'ok'}
+                    for path in output_paths]
+
         async def synthesize(self, text, voice, output_path, language, **options):
             line_calls.append(text)
             from pathlib import Path
@@ -941,6 +950,7 @@ def test_synthesize_group_async_runs_edge_warp_one_by_one_and_reuses_trimmed_cac
     lines = ['សួស្តី។', 'អរគុណ។']
     outs1 = [str(tmp_path / 'r1_0.mp3'), str(tmp_path / 'r1_1.mp3')]
     outs2 = [str(tmp_path / 'r2_0.mp3'), str(tmp_path / 'r2_1.mp3')]
+    outs3 = [str(tmp_path / 'r3_0.mp3'), str(tmp_path / 'r3_1.mp3')]
     analyses = [{'emotion': 'Neutral', 'intensity': 70, 'style': 'Natural', 'pacing': 'Natural'}] * 2
 
     res1 = asyncio.run(tts_service.synthesize_group_async(
@@ -948,7 +958,8 @@ def test_synthesize_group_async_runs_edge_warp_one_by_one_and_reuses_trimmed_cac
         voice_pref='Male Voice A', model_pref=None, speed=1.0, emotion='Auto', intensity=70,
         character_profile=None, analyses=analyses,
     ))
-    assert sorted(line_calls) == sorted(lines), 'edge_warp must synthesize each line individually for exact lip-sync'
+    assert batch_calls == [(lines, 'km-KH-PisethNeural')], 'the whole run of lines goes in ONE WARP request'
+    assert line_calls == []
     assert all(r['provider'] == 'edge_warp' and r['cached'] is False and r['clip_seconds'] == 1.2 for r in res1)
 
     res2 = asyncio.run(tts_service.synthesize_group_async(
@@ -956,8 +967,24 @@ def test_synthesize_group_async_runs_edge_warp_one_by_one_and_reuses_trimmed_cac
         voice_pref='Male Voice A', model_pref=None, speed=1.0, emotion='Auto', intensity=70,
         character_profile=None, analyses=analyses,
     ))
-    assert len(line_calls) == 2, 'second run must hit per-line trimmed clip cache without calling WARP again'
+    assert len(batch_calls) == 1 and line_calls == [], (
+        'second run must hit the saved trimmed run cache without calling WARP again'
+    )
     assert all(r['provider'] == 'edge_warp' and r['cached'] is True and r['clip_seconds'] == 1.2 for r in res2)
+
+    class NoBoundaryWarpProvider(FakeWarpProvider):
+        async def synthesize_lines(self, lines, voice, output_paths, language, **options):
+            batch_calls.append((list(lines), voice))
+            return None
+
+    monkeypatch.setattr(edge_warp, 'EdgeWarpProvider', NoBoundaryWarpProvider)
+    res3 = asyncio.run(tts_service.synthesize_group_async(
+        ['ទី១។', 'ទី២។'], outs3, provider_pref='edge_warp', language_name='Khmer', lang_code='km',
+        voice_pref='Male Voice A', model_pref=None, speed=1.0, emotion='Auto', intensity=70,
+        character_profile=None, analyses=analyses,
+    ))
+    assert sorted(line_calls) == ['ទី១។', 'ទី២។'], 'when WARP cannot cut the batch, lines fall back to 1-by-1'
+    assert all(r['provider'] == 'edge_warp' and r['cached'] is False for r in res3)
 
 
 def test_pool_dispatch_stagger_spaces_back_to_back_acquires_on_same_egress(tmp_path):
@@ -1009,6 +1036,10 @@ def test_process_tts_runs_edge_warp_one_line_per_request(tmp_path, monkeypatch):
     monkeypatch.setattr(main, 'DATA_ROOT', tmp_path / 'data')
     monkeypatch.setattr(main, 'find_media_tool', lambda name: None)
     monkeypatch.setattr(segment_tts, '_media_tool', lambda name: None)
+    monkeypatch.setattr(
+        segment_tts, 'smart_edge_groups',
+        lambda segments, voice_of, **kwargs: [[i] for i in range(len(segments))],
+    )
     monkeypatch.setattr(edge_warp, 'proxy_port_open', lambda proxy, timeout=1.5: True)
     connectors = []
     fake_connector_factory(monkeypatch, connectors)
@@ -1051,5 +1082,78 @@ def test_process_tts_runs_edge_warp_one_line_per_request(tmp_path, monkeypatch):
     finally:
         main.projects.pop(pid, None)
 
-    assert len(line_requests) == 9, 'edge_warp must speak 1 request per subtitle line for clean lip-sync'
+    assert len(line_requests) == 9, 'when lines are not batched, each one stays its own request'
     assert [e['id'] for e in result['segments']] == [f's{i + 1}' for i in range(9)]
+
+
+def test_process_tts_batches_edge_warp_same_voice_lines(tmp_path, monkeypatch):
+    from backend.app import main, segment_tts
+    from backend.app.models import ProcessingRequest
+
+    monkeypatch.setattr(main, 'DATA_ROOT', tmp_path / 'data')
+    monkeypatch.setattr(main, 'find_media_tool', lambda name: None)
+    monkeypatch.setattr(segment_tts, '_media_tool', lambda name: None)
+    connectors = []
+    fake_connector_factory(monkeypatch, connectors)
+
+    group_calls: list[list[str]] = []
+    line_calls: list[str] = []
+
+    async def fake_group(lines, out_paths, **kwargs):
+        group_calls.append(list(lines))
+        from pathlib import Path
+        results = []
+        for _text, out_path in zip(lines, out_paths):
+            Path(out_path).write_bytes(FRAME * 10)
+            results.append({
+                'provider': 'edge_warp', 'voice': kwargs['voice_lock'].voice_id,
+                'path': out_path, 'cached': False, 'trimmed': True, 'clip_seconds': 0.5,
+            })
+        return results
+
+    async def fake_line(text, out_path, **kwargs):
+        line_calls.append(text)
+        raise AssertionError('batched lines must not be synthesized one by one')
+
+    monkeypatch.setattr(tts_service, 'synthesize_group_async', fake_group)
+    monkeypatch.setattr(tts_service, 'synthesize_line_async', fake_line)
+
+    pid = 'warp-batched-khmer'
+    lines = [f'សួស្តី {i + 1}។' for i in range(6)]
+    main.projects[pid] = {
+        'id': pid, 'name': pid, 'mode': 'DUB', 'media_path': None, 'duration': '00:01:00',
+        'target_language': 'Khmer',
+        'segments': [
+            {
+                'id': f's{i + 1}', 'start': float(i), 'end': float(i) + 0.9,
+                'speaker': 'Speaker 1', 'gender': 'Male', 'text': f'src {i}',
+                'translation': lines[i],
+            }
+            for i in range(6)
+        ],
+        'audio_segments': [],
+    }
+    try:
+        req = ProcessingRequest(
+            project_id=pid, target_language='Khmer', tts_provider='edge_warp',
+            voice='Male Voice A', acting=False,
+        )
+        result = asyncio.run(main.process_tts(req))['result']
+    finally:
+        main.projects.pop(pid, None)
+
+    assert group_calls == [lines], 'same-voice Khmer lines must be batched into one synth group'
+    assert line_calls == []
+    assert [e['id'] for e in result['segments']] == [f's{i + 1}' for i in range(6)]
+
+
+def test_reachable_egress_count_ignores_closed_bridge_and_proxy(monkeypatch):
+    entries = edge_warp.parse_egress_specs([
+        'warp-a=socks5://127.0.0.1:41001', 'chrome-bridge', 'warp-b=socks5://127.0.0.1:41002',
+    ])
+    monkeypatch.setattr(edge_warp, 'resolve_egress_list', lambda: entries)
+    monkeypatch.setattr(edge_warp, 'proxy_port_open', lambda proxy, timeout=1.5: proxy.endswith('41001'))
+    monkeypatch.setattr(edge_bridge, 'bridge_available', lambda: False)
+    assert asyncio.run(edge_warp.reachable_egress_count()) == 1
+    monkeypatch.setattr(edge_bridge, 'bridge_available', lambda: True)
+    assert asyncio.run(edge_warp.reachable_egress_count()) == 2

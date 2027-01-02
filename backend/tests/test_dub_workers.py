@@ -293,6 +293,7 @@ def test_edge_warp_starts_parallel_and_gate_recovers_after_retries(dub, monkeypa
 
     monkeypatch.setattr(edge_warp, 'proxy_port_open', lambda proxy, timeout=1.5: True)
     monkeypatch.setattr(edge_warp, 'make_connector', lambda proxy, limit: _Connector())
+    monkeypatch.setattr(segment_tts, 'smart_edge_groups', _unbatched)
     _install('warp-recover', _spread(30))
     dub.delay = 0.02
     late_in_flight: list[int] = []

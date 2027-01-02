@@ -429,6 +429,21 @@ def configured_egress_count() -> int:
     return len(resolve_egress_list())
 
 
+async def reachable_egress_count() -> int:
+    """Count configured egresses that pass the same reachability check as a run session."""
+    entries = resolve_egress_list()
+
+    async def ready(entry: WarpEgress) -> bool:
+        if entry.is_direct:
+            return True
+        if entry.is_bridge:
+            return edge_bridge.bridge_available()
+        return await asyncio.to_thread(proxy_port_open, entry.proxy or '')
+
+    checks = await asyncio.gather(*(ready(entry) for entry in entries))
+    return max(1, sum(1 for is_ready in checks if is_ready))
+
+
 def _env_pool_override() -> str | None:
     for env_name in (
         'EDGE_WARP_PROXIES', 'WARP_PROXIES', 'WARP_PROXY', 'EDGE_WARP_PROXY',

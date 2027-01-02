@@ -5857,16 +5857,16 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         and payload.tts_provider in ('edge', 'auto')
         and tts_service.candidate_providers(payload.tts_provider, lang_code, None)[:1] == ['edge']
     )
-    # Edge TTS (WARP) speaks one request per subtitle line so every line keeps
-    # exact per-cue cadence and lip-sync, while the adaptive gate + per-egress
-    # stagger keep throughput smooth without close-1006 bursts.
+    # Edge TTS (WARP) batches same-voice lines into one request and cuts the
+    # per-line clips with WordBoundary timings, while the adaptive gate +
+    # per-egress stagger keep throughput smooth without close-1006 bursts.
     use_warp_edge = (
         clone_references is None
         and payload.tts_provider == 'edge_warp'
         and tts_service.candidate_providers(payload.tts_provider, lang_code, None)[:1] == ['edge_warp']
     )
     merge = payload.merge_lines and clone_references is None
-    if use_smart_edge and not merge:
+    if (use_smart_edge or use_warp_edge) and not merge:
         groups = segment_tts.smart_edge_groups(
             segments, voice_key_of,
             language=lang_code,
@@ -6098,7 +6098,7 @@ async def process_tts(payload: ProcessingRequest) -> dict[str, Any]:
         # overriding per_egress=3 up to 4->8, which caused close-1006 bursts.
         from backend.app import edge_warp as edge_warp_module
 
-        _warp_egresses = max(1, edge_warp_module.configured_egress_count())
+        _warp_egresses = await edge_warp_module.reachable_egress_count()
         _warp_per_egress = edge_warp_module.resolve_per_egress_concurrency()
         _warp_slots = max(1, _warp_egresses * _warp_per_egress)
         if _warp_egresses == 1 and lang_code == 'km':

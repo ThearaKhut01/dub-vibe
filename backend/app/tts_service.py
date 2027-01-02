@@ -740,6 +740,77 @@ async def synthesize_group_async(lines: list[str], out_paths: list[str], *, prov
         from .providers import logger as _prov_logger
         _prov_logger.warning('[edge_tts] Batch of %d lines fell back to 1-by-1 synthesis', len(lines))
 
+    warp_blocked = time.monotonic() < _unavailable_until.get(('edge_warp', lang_code), 0.0)
+    warp_recently_rate_limited = (
+        allow_fallback and time.monotonic() < _rate_limited_until.get('edge_warp', 0.0)
+    )
+    if (candidates[:1] == ['edge_warp'] and len(lines) > 1
+            and not warp_blocked and not warp_recently_rate_limited):
+        from .edge_warp import EdgeWarpProvider
+        from .providers import EdgeTTSProvider
+
+        if voice_lock is not None:
+            voice = voice_lock.voice_id
+            neural = voice_lock.voice_id
+        else:
+            voice = _default_voice('edge_warp', profile.get('voice') or voice_pref)
+            neural = EdgeTTSProvider._select_voice(voice, language_name)
+        spoken_as = '\n'.join(lines)
+        stem = edge_clip_name(neural, spoken_as)
+        saved = await run_in_threadpool(_edge_saved_clips, stem, len(lines))
+        if saved:
+            for clip, out_path in zip(saved, out_paths):
+                Path(out_path).parent.mkdir(parents=True, exist_ok=True)    # as a fresh request would
+                await run_in_threadpool(shutil.copy2, clip['path'], out_path)
+            return [
+                {'provider': 'edge_warp', 'voice': voice, 'model': None, 'path': out_path,
+                 'cached': True, 'attempts': [], 'trimmed': True,
+                 'trim_version': TRIM_VERSION, 'clip_seconds': clip['seconds']}
+                for clip, out_path in zip(saved, out_paths)
+            ]
+
+        options: dict[str, Any] = {}
+        if on_rate_limited is not None:
+            options['on_rate_limited'] = on_rate_limited
+        if voice_lock is not None:
+            options['voice_lock'] = voice_lock
+        try:
+            spoken = await EdgeWarpProvider().synthesize_lines(
+                lines, neural, out_paths, language_name, **options,
+            )
+        except SpeechRateLimitedError:
+            if not allow_fallback or len(candidates) <= 1:
+                raise
+            # WARP has had all its retries: the lines go to the next engine without repeating them.
+            return await one_by_one(candidates[1:])
+
+        def warp_line_result(out_path: str, seconds: float | None, cached: bool) -> dict:
+            return {'provider': 'edge_warp', 'voice': voice, 'model': None, 'path': out_path,
+                    'cached': cached, 'attempts': [], 'trimmed': True,
+                    'trim_version': TRIM_VERSION, 'clip_seconds': seconds}
+
+        all_audible = (
+            spoken is not None
+            and await run_in_threadpool(
+                lambda: all(Path(p).is_file() and Path(p).stat().st_size > 0 and _has_audio(Path(p)) for p in out_paths)
+            )
+        )
+        if all_audible:
+            lengths = list(await asyncio.gather(*(
+                run_in_threadpool(_trim_and_measure, out_path) for out_path in out_paths
+            )))
+            results = [warp_line_result(out_path, seconds, False)
+                       for out_path, seconds in zip(out_paths, lengths)]
+            await run_in_threadpool(
+                _edge_remember_run, stem, [Path(out_path) for out_path in out_paths], lengths,
+            )
+            return results
+        for out_path in out_paths:
+            Path(out_path).unlink(missing_ok=True)
+        # The lines could not be cut apart, or one of them came back silent.
+        from .providers import logger as _prov_logger
+        _prov_logger.warning('[edge_warp_tts] Batch of %d lines fell back to 1-by-1 synthesis', len(lines))
+
     return await one_by_one(candidates)
 
 
